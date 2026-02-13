@@ -433,6 +433,128 @@ class TestGatewayMessageBroadcasting:
         assert sent_data["type"] == "completed"
         assert sent_data["status"] == "completed"
 
+    @pytest.mark.asyncio
+    async def test_progress_broadcast_every_poll(self, clean_gateway):
+        """测试进度广播每轮询都会发送（无节流）"""
+        gateway = clean_gateway
+        session_id = "test_progress_freq"
+
+        gateway.register_session(session_id, {"test": True})
+        await asyncio.sleep(0.1)
+
+        # 添加 mock WebSocket
+        mock_ws = AsyncMock()
+        await gateway.add_websocket(session_id, mock_ws)
+
+        # 设置状态为 running
+        state = {
+            "status": "running",
+            "episode": 1,
+            "total_episodes": 100,
+            "current_reward": 0.1,
+            "best_reward": 0.1
+        }
+        gateway._sessions[session_id].update_from_state(state)
+
+        # 第一次广播
+        await gateway._broadcast_progress(session_id)
+        call_count_1 = mock_ws.send_json.call_count
+
+        # 更新 episode
+        state["episode"] = 2
+        gateway._sessions[session_id].update_from_state(state)
+
+        # 第二次广播 - 之前每3次才广播，现在应该每次都广播
+        await gateway._broadcast_progress(session_id)
+        call_count_2 = mock_ws.send_json.call_count
+
+        # 验证两次都发送了（无节流）
+        assert call_count_1 == 1
+        assert call_count_2 == 2
+
+    @pytest.mark.asyncio
+    async def test_terminal_event_sent_once(self, clean_gateway):
+        """测试终态事件只发送一次"""
+        gateway = clean_gateway
+        session_id = "test_terminal_once"
+
+        gateway.register_session(session_id, {})
+        await asyncio.sleep(0.1)
+
+        mock_ws = AsyncMock()
+        await gateway.add_websocket(session_id, mock_ws)
+
+        # 模拟完成状态
+        state = {
+            "status": "completed",
+            "episode": 100,
+            "total_episodes": 100,
+            "current_reward": 2.0,
+            "best_reward": 2.5,
+            "portfolio_value": 300000.0
+        }
+        gateway._sessions[session_id].update_from_state(state)
+
+        # 第一次广播
+        await gateway._broadcast_completion(session_id)
+        assert mock_ws.send_json.call_count == 1
+
+        # 第二次广播 - 应该被跳过
+        await gateway._broadcast_completion(session_id)
+        assert mock_ws.send_json.call_count == 1  # 仍然是1，没有重复发送
+
+    @pytest.mark.asyncio
+    async def test_dead_socket_cleanup_does_not_affect_others(self, clean_gateway):
+        """测试失效连接被清理且不影响其他连接"""
+        gateway = clean_gateway
+        session_id = "test_cleanup"
+
+        gateway.register_session(session_id, {})
+        await asyncio.sleep(0.1)
+
+        # 添加两个 mock WebSocket
+        mock_ws1 = AsyncMock()
+        mock_ws2 = AsyncMock()
+
+        # 模拟 ws2 发送时抛出异常（失效连接）
+        async def send_json_with_error(data):
+            if mock_ws2.send_json.call_count >= 1:
+                raise Exception("Connection closed")
+            return None
+
+        mock_ws2.send_json.side_effect = send_json_with_error
+
+        await gateway.add_websocket(session_id, mock_ws1)
+        await gateway.add_websocket(session_id, mock_ws2)
+
+        # 设置节流计数器使广播生效
+        gateway._poll_counter[session_id] = 0
+
+        # 模拟状态更新
+        state = {
+            "status": "running",
+            "episode": 5,
+            "total_episodes": 100,
+            "current_reward": 0.3,
+            "best_reward": 0.5
+        }
+        gateway._sessions[session_id].update_from_state(state)
+
+        # 广播 - ws2 会抛出异常，应该被清理
+        await gateway._broadcast_progress(session_id)
+
+        # ws1 应该正常收到消息
+        assert mock_ws1.send_json.call_count == 1
+
+        # ws2 应该被清理（不再接收消息）
+        # 再次广播，ws2 不应该再收到消息
+        state["episode"] = 6
+        gateway._sessions[session_id].update_from_state(state)
+        await gateway._broadcast_progress(session_id)
+
+        # ws1 应该有2次调用
+        assert mock_ws1.send_json.call_count == 2
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])

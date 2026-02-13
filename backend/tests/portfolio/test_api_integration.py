@@ -24,7 +24,7 @@ import pytest
 import asyncio
 import tempfile
 import shutil
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 
 from api.main import app
@@ -123,8 +123,9 @@ class TestTrainingAPI:
             }
             mock_get_manager.return_value = mock_manager
 
-            # Mock gateway
+            # Mock gateway - register_session is sync, start_watcher is async
             mock_gateway = Mock()
+            mock_gateway.start_watcher = AsyncMock()
             mock_get_gateway.return_value = mock_gateway
 
             response = client.post("/api/portfolio/training/start", json=valid_request)
@@ -269,8 +270,9 @@ class TestGatewayIntegration:
             }
             mock_get_manager.return_value = mock_manager
 
-            # 捕获 Gateway.register_session 的调用
+            # 捕获 Gateway.register_session 的调用 - register_session is sync, start_watcher is async
             mock_gateway = Mock()
+            mock_gateway.start_watcher = AsyncMock()
             def capture_register(session_id, config=None):
                 received.append({'session_id': session_id, 'config': config})
             mock_gateway.register_session = capture_register
@@ -332,7 +334,9 @@ class TestManagerIntegration:
             }
             mock_get_manager.return_value = mock_manager
 
+            # Mock gateway - register_session is sync, start_watcher is async
             mock_gateway = Mock()
+            mock_gateway.start_watcher = AsyncMock()
             mock_get_gateway.return_value = mock_gateway
 
             request = {

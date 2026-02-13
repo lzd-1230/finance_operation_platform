@@ -203,12 +203,16 @@ class PortfolioTrainingGateway:
         self._state_dir = get_state_dir()
 
         # Polling interval for file changes (seconds)
-        # Increased from 0.3 to 1.0 to reduce CPU contention and WebSocket load
+        # Keep at 1.0s for reasonable responsiveness without excessive CPU
         self._poll_interval = 1.0
 
-        # Batch broadcast interval - only broadcast every N polls to reduce WebSocket traffic
-        self._broadcast_interval = 3  # broadcast every 3 polls (every 3 seconds)
+        # Broadcast every poll during training (no throttling) for smooth progress updates
+        # The file watcher already checks mtime to avoid unnecessary processing
+        self._broadcast_interval = 1  # broadcast every poll for timely progress updates
         self._poll_counter = {}
+
+        # Track terminal state broadcasts to ensure exactly-once delivery
+        self._terminal_broadcasts: Dict[str, bool] = {}
 
         self._initialized = True
         print("[PortfolioTrainingGateway] Initialized")
@@ -357,17 +361,30 @@ class PortfolioTrainingGateway:
         print("[PortfolioTrainingGateway] File watcher loop stopped")
 
     async def _cleanup_session_delay(self, session_id: str, delay: float = 5):
-        """Cleanup session after delay (to allow final WebSocket messages to be received)."""
+        """Cleanup session after delay (to allow final WebSocket messages to be received).
+
+        For terminal sessions, we keep the session data for retrieval but ensure
+        the WebSocket connections are cleaned up properly.
+        """
         await asyncio.sleep(delay)
         async with (await self._get_lock()):
             if session_id in self._sessions:
-                # Only cleanup if status is terminal
                 session = self._sessions[session_id]
                 if session.status in (PortfolioGatewayStatus.COMPLETED,
                                       PortfolioGatewayStatus.FAILED,
                                       PortfolioGatewayStatus.CANCELLED):
-                    # Keep session but remove from active tracking
-                    pass  # Keep session data for now
+                    # Clean up WebSocket connections for terminal session
+                    # but keep session metadata for status retrieval
+                    if session_id in self._websockets:
+                        # Close all remaining WebSocket connections gracefully
+                        websockets = self._websockets[session_id].copy()
+                        for ws in websockets:
+                            try:
+                                await self.remove_websocket(session_id, ws)
+                            except Exception:
+                                pass
+                        self._websockets[session_id] = set()
+                    print(f"[PortfolioTrainingGateway] Cleaned up terminal session {session_id}")
 
     def register_session(self, session_id: str, config: Dict[str, Any] = None):
         """Register a new session for WebSocket tracking."""
@@ -442,10 +459,9 @@ class PortfolioTrainingGateway:
         if not websockets:
             return
 
-        # Throttle broadcasts - only broadcast every N polls
+        # Always broadcast progress updates (no throttling) for smooth real-time updates
+        # The file watcher already optimizes by checking mtime before processing
         self._poll_counter[session_id] = self._poll_counter.get(session_id, 0) + 1
-        if self._poll_counter[session_id] % self._broadcast_interval != 0:
-            return  # Skip this broadcast
 
         data = session.to_progress_dict()
 
@@ -461,24 +477,41 @@ class PortfolioTrainingGateway:
             await self.remove_websocket(session_id, ws)
 
     async def _broadcast_completion(self, session_id: str):
-        """Broadcast completion message to all connected WebSockets."""
+        """Broadcast completion message to all connected WebSockets.
+
+        Ensures terminal state events are sent exactly once to prevent duplicate messages.
+        """
         session = self._sessions.get(session_id)
         if not session:
+            return
+
+        # Check if we've already broadcast terminal state for this session
+        if self._terminal_broadcasts.get(session_id, False):
+            print(f"[PortfolioTrainingGateway] Terminal state already broadcast for session {session_id}, skipping")
             return
 
         websockets = self._websockets.get(session_id, set()).copy()
         if not websockets:
             return
 
+        # Mark as broadcast to prevent duplicates
+        self._terminal_broadcasts[session_id] = True
+
         data = session.to_complete_dict()
 
+        # Track dead sockets during broadcast
+        dead_sockets = []
         for ws in websockets:
             try:
                 await ws.send_json(data)
             except Exception:
-                pass
+                dead_sockets.append(ws)
 
-        print(f"[PortfolioTrainingGateway] Broadcast completion for session {session_id}")
+        # Clean up dead connections
+        for ws in dead_sockets:
+            await self.remove_websocket(session_id, ws)
+
+        print(f"[PortfolioTrainingGateway] Broadcast completion for session {session_id}, status={session.status.value}")
 
     async def broadcast_message(self, session_id: str, message: Dict[str, Any]):
         """Broadcast a custom message to all connected WebSockets."""
