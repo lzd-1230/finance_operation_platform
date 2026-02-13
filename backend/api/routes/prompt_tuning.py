@@ -965,7 +965,14 @@ async def event_loop_status():
 
 @router.websocket("/ws/{session_id}")
 async def tuning_websocket(websocket: WebSocket, session_id: str):
-    """WebSocket for real-time tuning progress."""
+    """WebSocket for real-time tuning progress.
+
+    Protocol:
+    1. On connect: Send 'init' message with current session compact state
+    2. During running: Send 'progress' updates periodically (0.5s interval)
+    3. On session end: Send 'session_ended' once, then close connection
+    4. Reconnection: Client reconnects and receives current state via 'init'
+    """
     print(f"[TuningWS] New WebSocket connection for session: {session_id}")
     await websocket.accept()
     print(f"[TuningWS] WebSocket accepted for session: {session_id}")
@@ -976,9 +983,13 @@ async def tuning_websocket(websocket: WebSocket, session_id: str):
         f"[TuningWS] WebSocket registered. Total connections for session {session_id}: {len(session_mgr._websockets.get(session_id, []))}"
     )
 
+    # Track if we've already sent session_ended to avoid duplicates
+    session_ended_sent = False
+    last_progress_signature = None
+
     try:
-        # Send initial state
-        session = session_mgr.get_session(session_id)
+        # Send initial state - ALWAYS send init, even if session doesn't exist yet
+        session = _load_session_with_refresh(session_id)
         if session:
             print(f"[TuningWS] Sending init message for session: {session_id}")
             await websocket.send_json(
@@ -988,22 +999,54 @@ async def tuning_websocket(websocket: WebSocket, session_id: str):
                     "session": session.to_compact_dict(),
                 }
             )
+            # Track initial progress signature
+            last_progress_signature = (
+                session.status,
+                session.current_round,
+                session.progress_detail,
+                session.overall_progress_percent,
+            )
+        else:
+            # Session not found - send init with null session
+            print(f"[TuningWS] Session {session_id} not found, sending init with null")
+            await websocket.send_json(
+                {
+                    "type": "init",
+                    "session_id": session_id,
+                    "session": None,
+                }
+            )
 
-        # Keep connection alive and broadcast incoming messages
+        # Keep connection alive and send progress updates
         while True:
             try:
                 # Wait for any message (heartbeat)
                 await asyncio.sleep(0.5)
 
-                # Send progress updates periodically
-                session = session_mgr.get_session(session_id)
-                if session and session.status == "running":
-                    await websocket.send_json(
-                        _progress_payload_from_session(session_id, session)
-                    )
+                # Refresh session state from disk for subprocess sessions
+                session = _load_session_with_refresh(session_id)
+                if not session:
+                    # Session was deleted, close connection
+                    print(f"[TuningWS] Session {session_id} deleted, closing")
+                    break
 
-                # Check if session has ended
-                if session and session.status not in ("running", "pending"):
+                current_progress_signature = (
+                    session.status,
+                    session.current_round,
+                    session.progress_detail,
+                    session.overall_progress_percent,
+                )
+
+                # Send progress updates only if state changed
+                if session.status in ("running", "pending"):
+                    if current_progress_signature != last_progress_signature:
+                        await websocket.send_json(
+                            _progress_payload_from_session(session_id, session)
+                        )
+                        last_progress_signature = current_progress_signature
+
+                # Check if session has ended - send session_ended ONLY ONCE
+                if session.status not in ("running", "pending") and not session_ended_sent:
                     # Send final status and close
                     try:
                         await websocket.send_json(
@@ -1015,10 +1058,14 @@ async def tuning_websocket(websocket: WebSocket, session_id: str):
                                 if session.best_score != float("-inf")
                                 else None,
                                 "best_round": session.best_round,
+                                "best_prompt": session.best_prompt if session.best_prompt else None,
                             }
                         )
-                    except Exception:
-                        pass
+                        session_ended_sent = True
+                        print(f"[TuningWS] Sent session_ended for {session_id}")
+                    except Exception as e:
+                        print(f"[TuningWS] Failed to send session_ended: {e}")
+                    # Break after sending session_ended once
                     break
 
             except WebSocketDisconnect:

@@ -442,5 +442,135 @@ class TestWebSocketConcurrency:
         assert mock_ws2.send_json.call_count == 2  # Received new message
 
 
+class TestSessionEndedOnce:
+    """Tests for session_ended being sent exactly once."""
+
+    @pytest.fixture
+    def app(self):
+        """Create test app with WebSocket route."""
+        app = FastAPI()
+        from backend.api.routes import prompt_tuning
+        app.include_router(prompt_tuning.router, prefix="/api/tuning")
+        return app
+
+    @patch('backend.api.routes.prompt_tuning._load_session_with_refresh')
+    @patch('backend.api.routes.prompt_tuning.get_tuning_session_manager')
+    def test_session_ended_sent_only_once(
+        self, mock_get_mgr, mock_load_session, app
+    ):
+        """Test session_ended is sent only once when session completes."""
+        # Create a completed session
+        completed_session = TuningSession(
+            session_id="completed-test",
+            status="completed",
+            config={"max_rounds": 3},
+            rounds=[],
+            current_round=3,
+            best_round=2,
+            best_score=0.85,
+            best_prompt="Optimized prompt",
+            created_at=datetime.now().isoformat(),
+        )
+
+        mock_mgr = MagicMock()
+        mock_mgr.add_websocket = AsyncMock()
+        mock_mgr.remove_websocket = AsyncMock()
+        mock_get_mgr.return_value = mock_mgr
+        mock_load_session.return_value = completed_session
+
+        client = TestClient(app)
+
+        # Connect to WebSocket
+        with client.websocket_connect("/api/tuning/ws/completed-test") as websocket:
+            # Should receive init first
+            init_msg = websocket.receive_json()
+            assert init_msg["type"] == "init"
+            assert init_msg["session"]["session_id"] == "completed-test"
+
+            # Should receive session_ended once
+            ended_msg = websocket.receive_json()
+            assert ended_msg["type"] == "session_ended"
+            assert ended_msg["status"] == "completed"
+            assert ended_msg["best_round"] == 2
+            assert ended_msg["best_score"] == 0.85
+            # Connection should close after session_ended
+
+    @patch('backend.api.routes.prompt_tuning._load_session_with_refresh')
+    @patch('backend.api.routes.prompt_tuning.get_tuning_session_manager')
+    def test_reconnect_to_completed_session_receives_init_and_ended(
+        self, mock_get_mgr, mock_load_session, app
+    ):
+        """Test reconnecting to a completed session receives init + session_ended."""
+        completed_session = TuningSession(
+            session_id="reconnect-completed",
+            status="completed",
+            config={"max_rounds": 3},
+            rounds=[],
+            current_round=3,
+            best_round=1,
+            best_score=0.75,
+            best_prompt="Best prompt",
+            created_at=datetime.now().isoformat(),
+        )
+
+        mock_mgr = MagicMock()
+        mock_mgr.add_websocket = AsyncMock()
+        mock_mgr.remove_websocket = AsyncMock()
+        mock_get_mgr.return_value = mock_mgr
+        mock_load_session.return_value = completed_session
+
+        client = TestClient(app)
+
+        # First connection
+        with client.websocket_connect("/api/tuning/ws/reconnect-completed") as ws:
+            init = ws.receive_json()
+            assert init["type"] == "init"
+            ended = ws.receive_json()
+            assert ended["type"] == "session_ended"
+
+        # Simulate reconnection
+        with client.websocket_connect("/api/tuning/ws/reconnect-completed") as ws:
+            # Should still receive init with current state
+            init = ws.receive_json()
+            assert init["type"] == "init"
+            assert init["session"]["status"] == "completed"
+            # And session_ended
+            ended = ws.receive_json()
+            assert ended["type"] == "session_ended"
+
+
+class TestNonExistentSession:
+    """Tests for WebSocket behavior with non-existent sessions."""
+
+    @pytest.fixture
+    def app(self):
+        """Create test app with WebSocket route."""
+        app = FastAPI()
+        from backend.api.routes import prompt_tuning
+        app.include_router(prompt_tuning.router, prefix="/api/tuning")
+        return app
+
+    @patch('backend.api.routes.prompt_tuning._load_session_with_refresh')
+    @patch('backend.api.routes.prompt_tuning.get_tuning_session_manager')
+    def test_non_existent_session_receives_init_with_null(
+        self, mock_get_mgr, mock_load_session, app
+    ):
+        """Test WebSocket connection to non-existent session receives init with null."""
+        mock_mgr = MagicMock()
+        mock_mgr.add_websocket = AsyncMock()
+        mock_mgr.remove_websocket = AsyncMock()
+        mock_get_mgr.return_value = mock_mgr
+        mock_load_session.return_value = None  # Session doesn't exist
+
+        client = TestClient(app)
+
+        with client.websocket_connect("/api/tuning/ws/non-existent") as websocket:
+            # Should receive init with null session
+            init_msg = websocket.receive_json()
+            assert init_msg["type"] == "init"
+            assert init_msg["session_id"] == "non-existent"
+            assert init_msg["session"] is None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
