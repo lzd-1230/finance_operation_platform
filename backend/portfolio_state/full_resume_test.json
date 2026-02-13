@@ -2,7 +2,7 @@
   "session_id": "full_resume_test",
   "status": "cancelled",
   "pid": 99999,
-  "start_time": "2026-02-12T21:28:13.332151",
+  "start_time": "2026-02-13T14:55:23.877410",
   "episode": 25,
   "total_episodes": 50,
   "current_reward": 0.5,
@@ -128,5 +128,5 @@
       "reward": 0.48
     }
   ],
-  "last_updated": 1770902893.332341
+  "last_updated": 1770965723.877486
 }

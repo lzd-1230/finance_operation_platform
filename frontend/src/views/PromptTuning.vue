@@ -830,7 +830,16 @@
           <div class="card-header">
             <span>历史调优会话</span>
             <div class="session-actions">
-              <el-button size="small" @click="recoverSessions" :loading="isRecoveringSessions" type="warning" plain>
+              <el-button
+                v-if="selectedSessionIds.length > 0"
+                size="small"
+                type="danger"
+                @click="batchDeleteSessions"
+                :loading="isBatchDeleting"
+              >
+                批量删除 ({{ selectedSessionIds.length }})
+              </el-button>
+              <el-button size="small" @click="recoverZombieSessions" :loading="isRecoveringSessions" type="warning" plain>
                 恢复中断会话
               </el-button>
               <el-button size="small" @click="loadSessions" :loading="isLoadingSessions">
@@ -856,7 +865,9 @@
           v-else-if="sessions.length > 0"
           :data="sessions"
           stripe
+          @selection-change="handleSessionSelectionChange"
         >
+          <el-table-column type="selection" width="55" />
           <el-table-column prop="session_id" label="会话ID" width="100" />
           <el-table-column prop="status" label="状态" width="100">
             <template #default="{ row }">
@@ -901,7 +912,7 @@
           <template #title>
             <div class="zombie-alert">
               <span>检测到 {{ zombieSessionCount }} 个中断的会话（服务器重启后任务丢失）</span>
-              <el-button size="small" type="warning" @click="recoverSessions">立即恢复</el-button>
+              <el-button size="small" type="warning" @click="recoverZombieSessions">立即恢复</el-button>
             </div>
           </template>
           <div>{{ zombieSessionMessage }}</div>
@@ -997,6 +1008,10 @@ const zombieSessionMessage = ref('')
 const wsConnectionError = ref(null)  // WebSocket 连接错误信息
 const isRetryingWs = ref(false)  // 是否正在重试 WebSocket 连接
 const applyDialogVisible = ref(false)
+
+// 批量删除相关
+const selectedSessionIds = ref([])
+const isBatchDeleting = ref(false)
 
 const applyForm = reactive({
   profileId: ''
@@ -2054,6 +2069,12 @@ async function stopTuning() {
 
 async function deleteSession(sessionId, sessionStatus) {
   try {
+    // 验证 sessionId 是否有效
+    if (!sessionId || sessionId === 'undefined' || sessionId === 'null') {
+      ElMessage.error(`无效的会话ID: "${sessionId}"，无法删除`)
+      return
+    }
+
     let forceDelete = false
 
     if (sessionStatus === 'running') {
@@ -2100,6 +2121,88 @@ async function deleteSession(sessionId, sessionStatus) {
       const errorMsg = e.response?.data?.message || e.response?.data?.detail || '删除失败'
       ElMessage.error(errorMsg)
     }
+  }
+}
+
+// 表格选择变化处理
+function handleSessionSelectionChange(selectedRows) {
+  selectedSessionIds.value = selectedRows.map(row => row.session_id).filter(id => id && id !== 'undefined' && id !== 'null')
+}
+
+// 批量删除会话
+async function batchDeleteSessions() {
+  if (selectedSessionIds.value.length === 0) {
+    ElMessage.warning('请先选择要删除的会话')
+    return
+  }
+
+  // 检查是否有 running 状态的会话
+  const selectedSessions = sessions.value.filter(s => selectedSessionIds.value.includes(s.session_id))
+  const runningCount = selectedSessions.filter(s => s.status === 'running' || s.status === 'pending').length
+
+  let forceDelete = false
+  let confirmMessage = `确定要删除选中的 ${selectedSessionIds.value.length} 个会话吗？`
+
+  if (runningCount > 0) {
+    confirmMessage = `选中的 ${selectedSessionIds.value.length} 个会话中有 ${runningCount} 个状态为"运行中"。\n如果这些会话实际已停止运行（僵尸会话），可以强制删除。\n\n确定要继续吗？`
+    await ElMessageBox.confirm(confirmMessage, '批量删除确认', {
+      type: 'warning',
+      confirmButtonText: '强制删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger'
+    })
+    forceDelete = true
+  } else {
+    await ElMessageBox.confirm(confirmMessage, '批量删除确认', { type: 'warning' })
+  }
+
+  isBatchDeleting.value = true
+  try {
+    const result = await tuningApi.batchDelete(selectedSessionIds.value, forceDelete)
+    const data = result.data || result
+
+    // 显示结果
+    if (data.success_count > 0) {
+      ElMessage.success(`成功删除 ${data.success_count} 个会话`)
+    }
+
+    if (data.failed_count > 0) {
+      const failedDetails = data.results
+        .filter(r => !r.success)
+        .map(r => `${r.session_id}: ${r.error}`)
+        .join('\n')
+      ElMessage.warning(`${data.failed_count} 个会话删除失败:\n${failedDetails}`)
+    }
+
+    // 清除选中状态
+    selectedSessionIds.value = []
+
+    // 如果删除的会话包含当前会话，清除相关状态
+    if (currentSession.value && selectedSessionIds.value.includes(currentSession.value.session_id)) {
+      currentSession.value = null
+      isRunning.value = false
+      clearSavedSessionId()
+      if (currentWs.value) {
+        currentWs.value.disconnect()
+        currentWs.value = null
+      }
+    }
+
+    // 如果删除的会话包含快速测试会话，也清除
+    if (quickTestSessionId.value && selectedSessionIds.value.includes(quickTestSessionId.value)) {
+      quickTestSessionId.value = null
+    }
+
+    // 刷新列表
+    loadSessions()
+  } catch (e) {
+    if (e !== 'cancel') {
+      console.error('Failed to batch delete sessions:', e)
+      const errorMsg = e.response?.data?.message || e.response?.data?.detail || '批量删除失败'
+      ElMessage.error(errorMsg)
+    }
+  } finally {
+    isBatchDeleting.value = false
   }
 }
 

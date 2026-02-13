@@ -1,0 +1,808 @@
+// Color palette
+$primary: #6366f1;
+$primary-light: #818cf8;
+$primary-dark: #4f46e5;
+$secondary: #10b981;
+$warning: #f59e0b;
+$danger: #ef4444;
+$info: #3b82f6;
+
+$bg-dark: #0f172a;
+$bg-card: #1e293b;
+$bg-hover: #334155;
+$text-primary: #f8fafc;
+$text-secondary: #94a3b8;
+$border-color: #334155;
+
+// Global styles
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: $bg-dark;
+  color: $text-primary;
+  min-height: 100vh;
+}
+
+/* ========================================
+   Prompt Tuning Page Styles
+   ======================================= */
+
+.prompt-tuning-page {
+  padding: 20px;
+  box-sizing: border-box;
+}
+
+/* ========================================
+    Page Header with Gradient Background
+    ======================================= */
+.page-header {
+  padding: 32px 40px;
+  margin-bottom: 24px;
+  background: linear-gradient(135deg, $bg-dark 0%, darken($bg-card, 3%) 50%, $bg-card 100%);
+  border-radius: 16px;
+  border: 1px solid rgba($primary, 0.15);
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.3), 0 0 40px rgba($primary, 0.05);
+
+  // Decorative gradient overlay
+  &::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: linear-gradient(135deg, rgba($primary, 0.08) 0%, rgba($secondary, 0.05) 50%, rgba($primary-light, 0.03) 100%);
+    pointer-events: none;
+  }
+
+  // Decorative accent line
+  &::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, $primary 0%, $primary-light 50%, $secondary 100%);
+    box-shadow: 0 2px 12px rgba($primary, 0.5);
+  }
+}
+
+.page-header h1 {
+  font-size: 28px;
+  margin: 0 0 12px 0;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  position: relative;
+  z-index: 1;
+
+  // Gradient text effect with high contrast
+  background: linear-gradient(135deg, #ffffff 0%, $primary-light 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  color: #ffffff; // Fallback
+  text-shadow: 0 0 40px rgba($primary, 0.3);
+}
+
+.page-header .subtitle {
+  color: rgba(255, 255, 255, 0.85);
+  margin: 0;
+  font-size: 15px;
+  font-weight: 400;
+  letter-spacing: 0.3px;
+  position: relative;
+  z-index: 1;
+  line-height: 1.6;
+}
+
+/* ========================================
+    Card Enhancements
+    ======================================= */
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 20px;
+  margin-bottom: 12px;
+  transition: all 0.3s ease;
+}
+
+.card-header:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 24px rgba($primary, 0.8);
+}
+
+/* ========================================
+   Status Badges with Color Coding
+   ======================================= */
+.status-badge {
+  padding: 4px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+}
+
+.status-badge.success {
+  background: $secondary;
+  color: white;
+}
+
+.status-badge.primary {
+  background: $primary;
+  color: white;
+}
+
+.status-badge.warning {
+  background: $warning;
+  color: white;
+}
+
+.status-badge.info {
+  background: $info;
+  color: $text-primary;
+}
+
+/* ========================================
+   Score Colors
+   ======================================= */
+.positive {
+  color: $secondary;
+}
+
+.negative {
+  color: $danger;
+}
+
+.best-row {
+  color: $primary;
+  font-weight: bold;
+}
+
+.best-score {
+  color: $primary;
+  font-weight: bold;
+}
+
+/* ========================================
+   Enhanced Cards with Hover Effects
+   ======================================= */
+.card {
+  background: $bg-card;
+  border-radius: 12px;
+  border: 1px solid $border-color;
+  padding: 20px;
+  margin-bottom: 20px;
+  transition: all 0.3s ease;
+}
+
+.card:hover {
+  border-color: rgba($primary, 0.3);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.2);
+  transform: translateY(-2px);
+}
+
+/* ========================================
+   Enhanced Status Cards with Gradients
+   ======================================= */
+.status-card {
+  background: linear-gradient(135deg, $bg-dark, $primary-light);
+  border-radius: 12px;
+  border: 1px solid rgba($primary, 0.3);
+  padding: 24px;
+  margin-bottom: 20px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.2);
+}
+
+.status-card .card-header {
+  background: rgba(255, 255, 255, 0.1);
+  padding: 16px 20px;
+  border-radius: 8px 8px;
+}
+
+.status-card .icon-wrapper {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.status-card .status-content {
+  padding: 24px;
+}
+
+// Layout
+.app-container {
+  display: flex;
+  min-height: 100vh;
+}
+
+.sidebar {
+  width: 240px;
+  background: linear-gradient(180deg, $bg-card 0%, darken($bg-card, 5%) 100%);
+  border-right: 1px solid $border-color;
+  padding: 20px 0;
+  position: fixed;
+  height: 100vh;
+  overflow-y: auto;
+
+  .logo {
+    padding: 0 20px 20px;
+    border-bottom: 1px solid $border-color;
+    margin-bottom: 20px;
+
+    h1 {
+      font-size: 20px;
+      font-weight: 700;
+      background: linear-gradient(135deg, $primary 0%, $secondary 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    span {
+      font-size: 12px;
+      color: $text-secondary;
+    }
+  }
+
+  .nav-menu {
+    list-style: none;
+
+    li {
+      a {
+        display: flex;
+        align-items: center;
+        padding: 12px 20px;
+        color: $text-secondary;
+        text-decoration: none;
+        transition: all 0.3s ease;
+        border-left: 3px solid transparent;
+
+        .icon {
+          margin-right: 12px;
+          font-size: 18px;
+        }
+
+        &:hover {
+          background: $bg-hover;
+          color: $text-primary;
+        }
+
+        &.router-link-active {
+          background: rgba($primary, 0.1);
+          color: $primary;
+          border-left-color: $primary;
+        }
+      }
+    }
+  }
+}
+
+.main-content {
+  flex: 1;
+  margin-left: 240px;
+  padding: 24px;
+  min-height: 100vh;
+}
+
+// Cards
+.card {
+  background: $bg-card;
+  border-radius: 12px;
+  border: 1px solid $border-color;
+  padding: 20px;
+  margin-bottom: 20px;
+  transition: all 0.3s ease;
+
+  &:hover {
+    border-color: rgba($primary, 0.3);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
+  }
+
+  .card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid $border-color;
+
+    h3 {
+      font-size: 16px;
+      font-weight: 600;
+      color: $text-primary;
+    }
+  }
+}
+
+// Stat cards
+.stat-card {
+  background: linear-gradient(135deg, rgba($primary, 0.1) 0%, rgba($secondary, 0.1) 100%);
+  border: 1px solid rgba($primary, 0.2);
+  border-radius: 12px;
+  padding: 20px;
+  text-align: center;
+
+  .stat-value {
+    font-size: 28px;
+    font-weight: 700;
+    color: $primary;
+    margin-bottom: 8px;
+  }
+
+  .stat-label {
+    font-size: 14px;
+    color: $text-secondary;
+  }
+
+  &.positive .stat-value {
+    color: $secondary;
+  }
+
+  &.negative .stat-value {
+    color: $danger;
+  }
+}
+
+// Buttons
+.btn {
+  padding: 10px 20px;
+  border-radius: 8px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  border: none;
+  font-size: 14px;
+
+  &.btn-primary {
+    background: linear-gradient(135deg, $primary 0%, $primary-dark 100%);
+    color: white;
+
+    &:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba($primary, 0.4);
+    }
+  }
+
+  &.btn-secondary {
+    background: $bg-hover;
+    color: $text-primary;
+    border: 1px solid $border-color;
+
+    &:hover {
+      background: lighten($bg-hover, 5%);
+    }
+  }
+
+  &.btn-danger {
+    background: $danger;
+    color: white;
+
+    &:hover {
+      background: darken($danger, 10%);
+    }
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+// Charts
+.chart-container {
+  width: 100%;
+  height: 400px;
+  background: rgba(0, 0, 0, 0.2);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+// Grid
+.grid {
+  display: grid;
+  gap: 20px;
+
+  &.grid-2 {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  &.grid-3 {
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  &.grid-4 {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}
+
+// Table
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+
+  th, td {
+    padding: 12px;
+    text-align: left;
+    border-bottom: 1px solid $border-color;
+  }
+
+  th {
+    background: rgba(0, 0, 0, 0.2);
+    color: $text-secondary;
+    font-weight: 500;
+    font-size: 12px;
+    text-transform: uppercase;
+  }
+
+  tr:hover {
+    background: $bg-hover;
+  }
+}
+
+// Forms
+.form-group {
+  margin-bottom: 16px;
+
+  label {
+    display: block;
+    margin-bottom: 8px;
+    color: $text-secondary;
+    font-size: 14px;
+  }
+
+  input, select {
+    width: 100%;
+    padding: 10px 14px;
+    background: $bg-dark;
+    border: 1px solid $border-color;
+    border-radius: 8px;
+    color: $text-primary;
+    font-size: 14px;
+    transition: border-color 0.3s ease;
+
+    &:focus {
+      outline: none;
+      border-color: $primary;
+    }
+  }
+}
+
+// Status badges
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 20px;
+  font-size: 12px;
+  font-weight: 500;
+
+  &.running {
+    background: rgba($info, 0.2);
+    color: $info;
+  }
+
+  &.completed {
+    background: rgba($secondary, 0.2);
+    color: $secondary;
+  }
+
+  &.failed {
+    background: rgba($danger, 0.2);
+    color: $danger;
+  }
+
+  &.pending {
+    background: rgba($warning, 0.2);
+    color: $warning;
+  }
+}
+
+// Animations
+@keyframes pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.pulse {
+  animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+// Responsive
+@media (max-width: 1200px) {
+  .grid-4 {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (max-width: 768px) {
+  .sidebar {
+    width: 60px;
+
+    .logo h1, .logo span, .nav-menu li a span {
+      display: none;
+    }
+
+    .nav-menu li a {
+      justify-content: center;
+      padding: 16px;
+
+      .icon {
+        margin: 0;
+        font-size: 20px;
+      }
+    }
+  }
+
+  .main-content {
+    margin-left: 60px;
+  }
+
+  .grid-2, .grid-3, .grid-4 {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ========================================
+   Prompt Tuning Specific Styles
+   ======================================= */
+
+// Core Metric Cards Extensions
+.stat-card {
+  // Ensure relative positioning for any absolute badges
+  position: relative;
+  overflow: hidden;
+
+  &.highlight-best {
+    background: linear-gradient(135deg, rgba($primary, 0.2) 0%, rgba($secondary, 0.2) 100%);
+    border: 1px solid rgba($primary, 0.5);
+    box-shadow: 0 0 15px rgba($primary, 0.2);
+  }
+
+  .stat-value {
+    &.best-score {
+      background: linear-gradient(135deg, $primary-light, $secondary);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      font-size: 32px; // Slightly larger for emphasis
+      text-shadow: 0 2px 10px rgba($primary, 0.3);
+    }
+  }
+}
+
+// Status Badges Extensions
+.status-badge {
+  &.best {
+    background: linear-gradient(135deg, $primary, $secondary);
+    color: white;
+    box-shadow: 0 2px 8px rgba($primary, 0.4);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  &.analyzing {
+    background: rgba($info, 0.2);
+    color: $info;
+    border: 1px solid rgba($info, 0.3);
+    animation: pulse 2s infinite;
+
+    &::before {
+      content: '';
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: $info;
+      margin-right: 6px;
+    }
+  }
+}
+
+// Judge Evaluation Section
+.judge-analysis-section {
+  background: rgba($bg-card, 0.5);
+  border-radius: 12px;
+  padding: 20px;
+  margin-top: 20px;
+  border: 1px solid rgba($border-color, 0.5);
+
+  h3 {
+    margin-bottom: 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: $primary-light;
+  }
+}
+
+.judge-diagnosis {
+  background: rgba($warning, 0.1);
+  border-left: 4px solid $warning;
+  padding: 16px;
+  border-radius: 0 8px 8px 0;
+  margin-bottom: 16px;
+  color: lighten($warning, 10%);
+  line-height: 1.6;
+}
+
+.judge-issues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+
+  .issue-tag {
+    background: rgba($danger, 0.15);
+    color: lighten($danger, 10%);
+    padding: 4px 12px;
+    border-radius: 20px;
+    font-size: 12px;
+    border: 1px solid rgba($danger, 0.3);
+  }
+}
+
+// Prompt Diff Collapse Panel
+.prompt-diff-container {
+  margin-top: 24px;
+  background: darken($bg-card, 2%);
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid $border-color;
+}
+
+.diff-panel {
+  padding: 0;
+
+  .diff-header {
+    padding: 12px 20px;
+    background: rgba($primary, 0.05);
+    border-bottom: 1px solid $border-color;
+    font-weight: 600;
+    color: $text-secondary;
+  }
+
+  .diff-content {
+    padding: 16px;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 13px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    color: $text-secondary;
+
+    .diff-added {
+      background: rgba($secondary, 0.15);
+      color: lighten($secondary, 10%);
+      padding: 2px 0;
+    }
+
+    .diff-removed {
+      background: rgba($danger, 0.15);
+      color: lighten($danger, 10%);
+      text-decoration: line-through;
+      padding: 2px 0;
+    }
+  }
+}
+
+/* ========================================
+   Element Plus Dark Theme Overrides
+   ======================================= */
+
+// Card Overrides
+.el-card {
+  background-color: $bg-card !important;
+  border-color: $border-color !important;
+  color: $text-primary !important;
+  transition: all 0.3s ease;
+
+  &.is-hover-shadow:hover {
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3) !important;
+    border-color: rgba($primary, 0.3) !important;
+  }
+
+  .el-card__header {
+    border-bottom-color: $border-color !important;
+    padding: 16px 20px !important;
+  }
+
+  .el-card__body {
+    padding: 20px !important;
+  }
+}
+
+// Button Overrides
+.el-button {
+  &--primary {
+    background: linear-gradient(135deg, $primary 0%, $primary-dark 100%) !important;
+    border: none !important;
+    font-weight: 500;
+
+    &:hover, &:focus {
+      opacity: 0.9;
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px rgba($primary, 0.4);
+    }
+
+    &.is-disabled {
+      background: $bg-hover !important;
+      opacity: 0.5;
+    }
+  }
+  
+  &--success {
+    background: linear-gradient(135deg, $secondary 0%, darken($secondary, 5%) 100%) !important;
+    border: none !important;
+    
+    &:hover, &:focus {
+        box-shadow: 0 4px 12px rgba($secondary, 0.4);
+    }
+  }
+}
+
+// Collapse Overrides
+.el-collapse {
+  border-top: none !important;
+  border-bottom: none !important;
+  --el-collapse-header-bg-color: transparent;
+  --el-collapse-content-bg-color: transparent;
+  --el-collapse-border-color: #{$border-color};
+  --el-collapse-header-text-color: #{$text-primary};
+  --el-collapse-content-text-color: #{$text-secondary};
+
+  .el-collapse-item__header {
+    background-color: transparent !important;
+    border-bottom-color: $border-color !important;
+    color: $text-primary !important;
+    font-size: 15px;
+    font-weight: 500;
+    height: 56px;
+
+    &.is-active {
+      color: $primary !important;
+    }
+  }
+
+  .el-collapse-item__wrap {
+    background-color: transparent !important;
+    border-bottom: none !important;
+  }
+
+  .el-collapse-item__content {
+    color: $text-secondary !important;
+    padding-bottom: 25px !important;
+  }
+}
+
+// Tag Overrides
+.el-tag {
+  border: none !important;
+  
+  &--dark {
+    &.el-tag--success {
+      background: linear-gradient(135deg, $secondary, darken($secondary, 10%)) !important;
+    }
+    &.el-tag--primary {
+        background: linear-gradient(135deg, $primary, $primary-dark) !important;
+    }
+  }
+}
+
+// Timeline Overrides
+.el-timeline-item__content {
+    color: $text-secondary !important;
+}
+.el-timeline-item__timestamp {
+    color: darken($text-secondary, 20%) !important;
+}

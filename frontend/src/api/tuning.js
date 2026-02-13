@@ -36,6 +36,12 @@ export const tuningApi = {
         }
         return api.delete(`/tuning/sessions/${id}`, { params: { force } })
     },
+    batchDelete: (sessionIds, force = false) => {
+        if (!sessionIds || sessionIds.length === 0) {
+            return Promise.reject(new Error('Session IDs are required'))
+        }
+        return api.post('/tuning/sessions/batch-delete', { session_ids: sessionIds, force })
+    },
     getBestPrompt: (id) => {
         if (!id) {
             return Promise.reject(new Error('Session ID is required'))

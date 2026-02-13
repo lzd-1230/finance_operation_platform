@@ -2,7 +2,7 @@
   "session_id": "test_history_session",
   "status": "running",
   "pid": 12345,
-  "start_time": "2026-02-12T21:28:12.840888",
+  "start_time": "2026-02-13T14:55:23.510628",
   "episode": 25,
   "total_episodes": 50,
   "current_reward": 0.5,
@@ -40,5 +40,5 @@
       "reward": 0.5
     }
   ],
-  "last_updated": 1770902892.8409884
+  "last_updated": 1770965723.510713
 }

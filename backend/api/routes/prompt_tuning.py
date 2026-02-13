@@ -609,6 +609,136 @@ async def list_sessions():
     }
 
 
+class BatchDeleteRequest(BaseModel):
+    """Request for batch deleting tuning sessions."""
+
+    session_ids: List[str] = Field(..., description="List of session IDs to delete")
+    force: bool = Field(default=False, description="Force delete running/zombie sessions")
+
+
+class BatchDeleteResult(BaseModel):
+    """Result of a single session deletion in batch operation."""
+
+    session_id: str
+    success: bool
+    error: Optional[str] = None
+
+
+@router.post("/sessions/batch-delete")
+async def batch_delete_sessions(request: BatchDeleteRequest):
+    """Batch delete multiple tuning sessions.
+
+    This endpoint allows deleting multiple sessions at once. It handles each session
+    independently and returns detailed results for each deletion attempt.
+
+    Args:
+        request: BatchDeleteRequest containing session_ids and force flag
+
+    Returns:
+        Dict with success count, failed count, and detailed results
+    """
+    if not request.session_ids:
+        raise HTTPException(status_code=400, detail="session_ids cannot be empty")
+
+    results = []
+    success_count = 0
+    failed_count = 0
+
+    for session_id in request.session_ids:
+        try:
+            # Validate session_id
+            if not session_id or session_id == "undefined" or session_id == "null":
+                results.append(
+                    BatchDeleteResult(
+                        session_id=session_id,
+                        success=False,
+                        error=f"Invalid session_id: '{session_id}'",
+                    )
+                )
+                failed_count += 1
+                continue
+
+            session_mgr = get_tuning_session_manager()
+            session = _load_session_with_refresh(session_id)
+
+            if not session:
+                results.append(
+                    BatchDeleteResult(
+                        session_id=session_id,
+                        success=False,
+                        error=f"Session not found: {session_id}",
+                    )
+                )
+                failed_count += 1
+                continue
+
+            # Check if session is still running
+            if session.status in ("running", "pending"):
+                is_alive = session_mgr.is_task_alive(session_id)
+
+                if is_alive and not request.force:
+                    results.append(
+                        BatchDeleteResult(
+                            session_id=session_id,
+                            success=False,
+                            error=f"Session is running. Use force=true to delete.",
+                        )
+                    )
+                    failed_count += 1
+                    continue
+                elif is_alive and request.force:
+                    # Terminate running session
+                    request_stop_signal(TUNING_STATE_DIR, session_id)
+                    proc = session_mgr._subprocesses.get(session_id)
+                    if proc and proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                    # Cancel the poller task
+                    task = session_mgr._running_tasks.get(session_id)
+                    if task and not task.done():
+                        task.cancel()
+                        try:
+                            await asyncio.wait_for(task, timeout=2.0)
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            pass
+                else:
+                    # Zombie session - mark as failed
+                    session.status = "failed"
+                    session.error_message = "Session deleted (was zombie)"
+                    state_mgr = get_tuning_state_manager()
+                    state_mgr.save_session(session)
+
+            # Delete session
+            clear_stop_signal(TUNING_STATE_DIR, session_id)
+            session_mgr.remove_session(session_id)
+            state_mgr = get_tuning_state_manager()
+            state_mgr.delete_session(session_id)
+
+            results.append(
+                BatchDeleteResult(session_id=session_id, success=True, error=None)
+            )
+            success_count += 1
+
+        except Exception as e:
+            results.append(
+                BatchDeleteResult(
+                    session_id=session_id, success=False, error=str(e)
+                )
+            )
+            failed_count += 1
+
+    return {
+        "success_count": success_count,
+        "failed_count": failed_count,
+        "total": len(request.session_ids),
+        "results": [r.model_dump() for r in results],
+        "message": f"Successfully deleted {success_count}/{len(request.session_ids)} sessions",
+    }
+
+
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str, view: str = Query(default="compact")):
     """Get session details."""
@@ -656,6 +786,13 @@ async def delete_session(session_id: str, force: bool = Query(default=False)):
         session_id: The session ID to delete
         force: If True, allow deleting even if status is 'running' (for zombie sessions)
     """
+    # Validate session_id - reject invalid IDs
+    if not session_id or session_id == "undefined" or session_id == "null":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid session_id: '{session_id}'. Session ID cannot be empty, 'undefined', or 'null'."
+        )
+
     session_mgr = get_tuning_session_manager()
     session = _load_session_with_refresh(session_id)
     if not session:

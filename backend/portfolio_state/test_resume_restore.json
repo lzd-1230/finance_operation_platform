@@ -2,7 +2,7 @@
   "session_id": "test_resume_restore",
   "status": "cancelled",
   "pid": 12345,
-  "start_time": "2026-02-12T21:28:12.967204",
+  "start_time": "2026-02-13T14:55:23.618973",
   "episode": 25,
   "total_episodes": 50,
   "current_reward": 0.5,
@@ -128,5 +128,5 @@
       "reward": 0.48
     }
   ],
-  "last_updated": 1770902892.9672809
+  "last_updated": 1770965723.6190498
 }
