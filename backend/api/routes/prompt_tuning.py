@@ -185,7 +185,7 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
         judge_config_raw = session.config.get("judge_config", {})
         judge_config = resolve_judge_config(judge_config_raw)
 
-        # 2. Write launch config to file
+        # 2. Write launch config to file (run in executor to avoid blocking)
         TUNING_STATE_DIR.mkdir(parents=True, exist_ok=True)
         launch_config = {
             "config": session.config,
@@ -197,9 +197,14 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
         launch_config["config"]["created_at"] = session.created_at
 
         config_path = TUNING_STATE_DIR / f"{session_id}_launch.json"
-        atomic_write_json(config_path, launch_config, indent=2)
 
-        # 3. Spawn subprocess
+        # Use executor for file I/O to avoid blocking event loop
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(
+            None, atomic_write_json, config_path, launch_config
+        )
+
+        # 3. Spawn subprocess (run in executor to avoid blocking)
         backend_dir = os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         )
@@ -225,17 +230,22 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
         log_dir = TUNING_STATE_DIR / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_file = log_dir / f"{session_id}.log"
-        log_fh = open(log_file, "w", encoding="utf-8")
 
-        process = subprocess.Popen(
-            cmd,
-            cwd=backend_dir,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            **kwargs,
-        )
-        log_fh.close()
+        def _spawn_subprocess():
+            """Spawn subprocess in a thread to avoid blocking."""
+            log_fh = open(log_file, "w", encoding="utf-8")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=backend_dir,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                **kwargs,
+            )
+            log_fh.close()
+            return proc
+
+        process = await loop.run_in_executor(None, _spawn_subprocess)
 
         print(
             f"[Tuning] Started subprocess: session={session_id}, pid={process.pid}, log={log_file}"
@@ -263,9 +273,12 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
             # Check if subprocess is still running
             proc_status = process.poll()
 
-            # Read state from file
-            session_data = read_json_with_retry(
-                state_file, retries=3, delay_ms=50, context=f"tuning-poll-{session_id}"
+            # Read state from file (run in executor to avoid blocking)
+            session_data = await loop.run_in_executor(
+                None,
+                lambda: read_json_with_retry(
+                    state_file, retries=3, delay_ms=50, context=f"tuning-poll-{session_id}"
+                ),
             )
 
             if session_data:
@@ -311,12 +324,15 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
                 print(
                     f"[Tuning] Subprocess exited (code={proc_status}) for {session_id}"
                 )
-                # Read one more time to get final state
-                final_data = read_json_with_retry(
-                    state_file,
-                    retries=5,
-                    delay_ms=100,
-                    context=f"tuning-final-{session_id}",
+                # Read one more time to get final state (run in executor to avoid blocking)
+                final_data = await loop.run_in_executor(
+                    None,
+                    lambda: read_json_with_retry(
+                        state_file,
+                        retries=5,
+                        delay_ms=100,
+                        context=f"tuning-final-{session_id}",
+                    ),
                 )
                 if final_data:
                     try:
