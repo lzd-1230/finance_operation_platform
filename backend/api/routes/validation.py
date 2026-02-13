@@ -6,10 +6,11 @@ import os
 import sys
 import time
 import json
+import asyncio
 import subprocess
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any, Literal
-from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, Request
 from pydantic import BaseModel
 import pandas as pd
 import numpy as np
@@ -30,6 +31,16 @@ from agents.ppo import PPOAgent
 from data_sources.preprocessor import prepare_data_for_prediction, TRAINING_INDICATORS, DataPreprocessor, NON_NUMERIC_COLUMNS
 from data_sources.akshare_source import AKShareDataSource
 from envs.stock_day_env import SingleStockDayEnv
+
+# Import SSE streaming modules
+from streaming.event_bus import get_event_bus
+from streaming.sse_endpoint import (
+    create_sse_response,
+    SSEConfig,
+    EventDomain,
+    EventType,
+    get_last_event_id_from_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -779,6 +790,21 @@ def _atomic_write_json(file_path, data) -> None:
                 pass
 
 
+# ==================== SSE Event Queues ====================
+
+_validation_event_queues: Dict[str, asyncio.Queue] = {}
+
+
+def _publish_validation_event(session_id: str, event_type: str, data: dict):
+    """Publish validation event to SSE subscribers."""
+    queue = _validation_event_queues.get(session_id)
+    if queue:
+        try:
+            queue.put_nowait({"type": event_type, "payload": data})
+        except asyncio.QueueFull:
+            pass
+
+
 # ==================== LLM Validation API ====================
 
 # Import session manager for validation sessions
@@ -956,7 +982,8 @@ async def start_validation(request: ValidationRequest) -> Dict:
         "status": "started",
         "session_id": session.session_id,
         "process_type": "subprocess",
-        "message": "LLM Validation started as independent process. Connect to WebSocket for progress updates.",
+        "message": "LLM Validation started as independent process. Connect to SSE for progress updates.",
+        "sse_url": f"/api/validation/stream/{session.session_id}",
         "config": {
             "stock_code": request.stock_code,
             "start_date": request.start_date,
@@ -1232,3 +1259,57 @@ async def validation_websocket(websocket: WebSocket, session_id: str):
         print(f"[Validation WS] Error: session={session_id}, error={e}")
     finally:
         print(f"[Validation WS] Connection closed: session={session_id}")
+
+
+# SSE Endpoint for validation real-time progress
+
+@router.get("/stream/{session_id}")
+async def validation_stream(request: Request, session_id: str):
+    """
+    SSE endpoint for validation real-time updates.
+
+    Features:
+    - Real-time progress updates
+    - Event types: init, progress, step_action, step_result, completed, error
+    - Last-Event-ID header for reconnection recovery
+    - 15-second heartbeat
+    - Automatic event replay on reconnection
+    """
+    # Get session
+    manager = get_session_manager()
+    session = manager.get_session(session_id)
+
+    # If session not in memory, try to restore from file
+    if not session:
+        session = manager.restore_session_from_file(session_id)
+
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+
+    # Get event bus
+    event_bus = get_event_bus()
+
+    # Get last event id for replay
+    last_event_id = get_last_event_id_from_request(request)
+
+    # Create event queue for this connection
+    event_queue = asyncio.Queue()
+    _validation_event_queues[session_id] = event_queue
+
+    # Create SSE response
+    response = create_sse_response(
+        session_id=session_id,
+        domain=EventDomain.VALIDATION.value,
+        request=request,
+        event_bus=event_bus,
+        config=SSEConfig(heartbeat_interval=15),
+        last_event_id=last_event_id,
+        event_queue=event_queue
+    )
+
+    # Clean up queue when done
+    def cleanup():
+        _validation_event_queues.pop(session_id, None)
+
+    # Return response with cleanup
+    return response

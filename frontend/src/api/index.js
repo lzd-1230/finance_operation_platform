@@ -418,6 +418,105 @@ export const createValidationWebSocket = (sessionId, callbacks = {}) => {
     return manager
 }
 
+// Validation SSE connection - alternative to WebSocket
+export const createValidationSSE = (sessionId, callbacks = {}) => {
+    const baseUrl = window.location.origin
+    const url = `${baseUrl}/api/validation/stream/${sessionId}`
+
+    let eventSource = null
+    let lastEventId = null
+    let isConnected = false
+
+    const connect = () => {
+        // Add Last-Event-ID header for reconnection recovery
+        if (lastEventId) {
+            eventSource = new EventSource(`${url}?since_event_id=${encodeURIComponent(lastEventId)}`)
+        } else {
+            eventSource = new EventSource(url)
+        }
+
+        eventSource.onopen = () => {
+            isConnected = true
+            console.log('[Validation SSE] Connected:', sessionId)
+            callbacks.onOpen?.()
+        }
+
+        eventSource.onmessage = (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+
+                // Handle different event types
+                if (data.type === 'progress') {
+                    callbacks.onProgress?.(data.payload)
+                } else if (data.type === 'completed') {
+                    callbacks.onComplete?.(data.payload)
+                } else if (data.type === 'error') {
+                    callbacks.onError?.(new Error(data.payload.message || 'SSE error'))
+                }
+            } catch (e) {
+                console.error('[Validation SSE] Parse error:', e)
+            }
+        }
+
+        // Handle named events
+        eventSource.addEventListener('progress', (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                callbacks.onProgress?.(data.payload)
+            } catch (e) {
+                console.error('[Validation SSE] Progress parse error:', e)
+            }
+        })
+
+        eventSource.addEventListener('completed', (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                callbacks.onComplete?.(data.payload)
+            } catch (e) {
+                console.error('[Validation SSE] Completed parse error:', e)
+            }
+        })
+
+        eventSource.addEventListener('error', (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                callbacks.onError?.(new Error(data.payload?.message || 'SSE error'))
+            } catch (e) {
+                console.error('[Validation SSE] Error event:', e)
+            }
+        })
+
+        eventSource.onerror = (e) => {
+            isConnected = false
+            console.log('[Validation SSE] Error:', e)
+            callbacks.onError?.(new Error('SSE connection error'))
+
+            // Reconnect after delay
+            if (callbacks.onReconnecting) {
+                callbacks.onReconnecting()
+                setTimeout(connect, 3000)
+            }
+        }
+    }
+
+    connect()
+
+    return {
+        close: () => {
+            if (eventSource) {
+                eventSource.close()
+                eventSource = null
+                isConnected = false
+            }
+        },
+        isConnected: () => isConnected,
+        getLastEventId: () => lastEventId
+    }
+}
+
 // Portfolio Training WebSocket connection - use WebSocketManager for stability
 export const createPortfolioTrainingWebSocket = (sessionId, callbacks = {}) => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
