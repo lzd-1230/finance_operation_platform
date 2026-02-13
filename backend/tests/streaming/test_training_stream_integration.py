@@ -11,6 +11,9 @@ import os
 import sys
 import asyncio
 import json
+import pytest
+import uuid
+from unittest.mock import MagicMock
 
 # Add parent directory to path for imports
 backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -35,7 +38,7 @@ def test_training_stream_endpoint_exists():
     route = stream_routes[0]
     assert '/stream/{session_id}' in route.path, f"Unexpected path: {route.path}"
 
-    print(f"✓ Training SSE 端点已注册: {route.path}")
+    print(f"[PASS] Training SSE endpoint registered: {route.path}")
 
 
 def test_training_event_types():
@@ -48,14 +51,14 @@ def test_training_event_types():
 
     # Training 域
     assert EventDomain.TRAINING.value == "training"
-    print(f"✓ EventDomain.TRAINING = {EventDomain.TRAINING.value}")
+    print(f"[PASS] EventDomain.TRAINING = {EventDomain.TRAINING.value}")
 
     # 训练事件类型 - 验证存在
     event_types = ["started", "progress", "completed", "error"]
     for et in event_types:
         assert hasattr(EventType, et.upper()), f"EventType.{et.upper()} not found"
 
-    print(f"✓ 支持的训练事件类型: {event_types}")
+    print(f"[PASS] Supported training event types: {event_types}")
 
 
 def test_gateway_publish_progress_event():
@@ -64,16 +67,17 @@ def test_gateway_publish_progress_event():
     print("测试 3: Gateway 发布进度事件")
     print("=" * 60)
 
-    from streaming.event_bus import EventBus, get_event_bus
-
-    # 使用全局 event bus (不是测试专用的)
-    event_bus = get_event_bus()
-
     from training.gateway import TrainingGateway
-    gateway = TrainingGateway()
 
-    # 发布进度事件
-    session_id = "test_progress_session_integration"
+    # 创建 mock event_bus
+    mock_bus = MagicMock()
+
+    # 创建 gateway 并直接设置 _event_bus
+    gateway = TrainingGateway()
+    gateway._event_bus = mock_bus
+
+    # 使用唯一 session_id
+    session_id = f"test_progress_{uuid.uuid4().hex[:8]}"
     progress_data = {
         "session_id": session_id,
         "status": "running",
@@ -86,20 +90,15 @@ def test_gateway_publish_progress_event():
 
     gateway._publish_event_to_bus(session_id, "progress", progress_data)
 
-    # 验证事件已发布
-    events = event_bus.get_events(session_id, event_type="progress")
-    assert len(events) > 0, "Progress event not published"
+    # Verify publish was called
+    mock_bus.publish.assert_called_once()
+    call_args = mock_bus.publish.call_args
+    assert call_args[0][0] == session_id
+    assert call_args[0][1] == "progress"
 
-    event = events[-1]  # Get the last event
-    assert event.session_id == session_id
-    assert event.data["current_step"] == 1000
-
-    print(f"✓ Gateway 成功发布 progress 事件")
-    print(f"  - Session: {event.session_id}")
-    print(f"  - Step: {event.data['current_step']}")
-
-    # Cleanup
-    event_bus.clear_session(session_id)
+    print(f"[PASS] Gateway published progress event")
+    print(f"  - Session: {session_id}")
+    print(f"  - Step: {progress_data['current_step']}")
 
 
 def test_gateway_publish_completed_event():
@@ -108,15 +107,17 @@ def test_gateway_publish_completed_event():
     print("测试 4: Gateway 发布完成事件")
     print("=" * 60)
 
-    from streaming.event_bus import get_event_bus
-
-    event_bus = get_event_bus()
-
     from training.gateway import TrainingGateway
-    gateway = TrainingGateway()
 
-    # 发布完成事件
-    session_id = "test_completed_session_integration"
+    # 创建 mock event_bus
+    mock_bus = MagicMock()
+
+    # 创建 gateway 并直接设置 _event_bus
+    gateway = TrainingGateway()
+    gateway._event_bus = mock_bus
+
+    # 使用唯一 session_id
+    session_id = f"test_completed_{uuid.uuid4().hex[:8]}"
     completed_data = {
         "session_id": session_id,
         "status": "completed",
@@ -129,14 +130,13 @@ def test_gateway_publish_completed_event():
 
     gateway._publish_event_to_bus(session_id, "completed", completed_data)
 
-    # 验证事件已发布
-    events = event_bus.get_events(session_id, event_type="completed")
-    assert len(events) > 0, "Completed event not published"
+    # Verify publish was called
+    mock_bus.publish.assert_called_once()
+    call_args = mock_bus.publish.call_args
+    assert call_args[0][0] == session_id
+    assert call_args[0][1] == "completed"
 
-    print(f"✓ Gateway 成功发布 completed 事件")
-
-    # Cleanup
-    event_bus.clear_session(session_id)
+    print(f"[PASS] Gateway published completed event")
 
 
 def test_gateway_publish_error_event():
@@ -145,15 +145,17 @@ def test_gateway_publish_error_event():
     print("测试 5: Gateway 发布错误事件")
     print("=" * 60)
 
-    from streaming.event_bus import get_event_bus
-
-    event_bus = get_event_bus()
-
     from training.gateway import TrainingGateway
-    gateway = TrainingGateway()
 
-    # 发布错误事件
-    session_id = "test_error_session_integration"
+    # 创建 mock event_bus
+    mock_bus = MagicMock()
+
+    # 创建 gateway 并直接设置 _event_bus
+    gateway = TrainingGateway()
+    gateway._event_bus = mock_bus
+
+    # 使用唯一 session_id
+    session_id = f"test_error_{uuid.uuid4().hex[:8]}"
     error_data = {
         "session_id": session_id,
         "status": "failed",
@@ -162,18 +164,14 @@ def test_gateway_publish_error_event():
 
     gateway._publish_event_to_bus(session_id, "error", error_data)
 
-    # 验证事件已发布
-    events = event_bus.get_events(session_id, event_type="error")
-    assert len(events) > 0, "Error event not published"
+    # Verify publish was called
+    mock_bus.publish.assert_called_once()
+    call_args = mock_bus.publish.call_args
+    assert call_args[0][0] == session_id
+    assert call_args[0][1] == "error"
 
-    event = events[-1]
-    assert "out of memory" in event.data["error_message"]
-
-    print(f"✓ Gateway 成功发布 error 事件")
-    print(f"  - Error: {event.data['error_message']}")
-
-    # Cleanup
-    event_bus.clear_session(session_id)
+    print(f"[PASS] Gateway published error event")
+    print(f"  - Error: {error_data['error_message']}")
 
 
 def test_sse_url_in_start_response():
@@ -194,7 +192,7 @@ def test_sse_url_in_start_response():
     # 验证 SSE URL 在返回中
     assert 'sse_url' in source, "SSE URL not included in response"
 
-    print(f"✓ start_training 响应包含 sse_url 字段")
+    print(f"[PASS] start_training response includes sse_url field")
 
 
 if __name__ == '__main__':

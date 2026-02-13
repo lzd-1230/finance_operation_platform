@@ -41,7 +41,7 @@ def test_sse_endpoint_route_exists():
     has_stream_endpoint = any(expected_pattern in r for r in routes)
     assert has_stream_endpoint, f"Expected SSE endpoint {expected_pattern} not found"
 
-    print(f"✓ SSE endpoint {expected_pattern} found in training router")
+    print(f"[PASS] SSE endpoint {expected_pattern} found in training router")
 
 
 def test_event_domain_import():
@@ -56,7 +56,7 @@ def test_event_domain_import():
     assert hasattr(EventDomain, 'TRAINING'), "EventDomain.TRAINING not found"
     assert EventDomain.TRAINING.value == "training", f"Expected 'training', got {EventDomain.TRAINING.value}"
 
-    print(f"✓ EventDomain.TRAINING = {EventDomain.TRAINING.value}")
+    print(f"[PASS] EventDomain.TRAINING = {EventDomain.TRAINING.value}")
 
     # Verify event types
     assert hasattr(EventType, 'STARTED'), "EventType.STARTED not found"
@@ -64,7 +64,7 @@ def test_event_domain_import():
     assert hasattr(EventType, 'COMPLETED'), "EventType.COMPLETED not found"
     assert hasattr(EventType, 'ERROR'), "EventType.ERROR not found"
 
-    print(f"✓ EventType 包含: STARTED, PROGRESS, COMPLETED, ERROR")
+    print(f"[PASS] EventType 包含: STARTED, PROGRESS, COMPLETED, ERROR")
 
 
 def test_gateway_event_publish():
@@ -73,8 +73,12 @@ def test_gateway_event_publish():
     print("测试: Gateway Event Bus 集成")
     print("=" * 60)
 
+    # Save original event bus
+    from streaming.event_bus import get_event_bus, set_event_bus
+    original_bus = get_event_bus()
+
     # Reset event bus for clean test
-    from streaming.event_bus import EventBus, set_event_bus
+    from streaming.event_bus import EventBus
     test_bus = EventBus(buffer_size=100)
     set_event_bus(test_bus)
 
@@ -86,7 +90,7 @@ def test_gateway_event_publish():
 
     # Verify event bus is set
     assert gateway._event_bus is not None, "Event bus not set in gateway"
-    print(f"✓ Gateway 绑定到 Event Bus")
+    print(f"[PASS] Gateway 绑定到 Event Bus")
 
     # Test publish event
     test_session_id = "test_sse_session_001"
@@ -113,10 +117,13 @@ def test_gateway_event_publish():
     assert event.session_id == test_session_id, f"Session ID mismatch"
     assert event.data["current_step"] == 100, "Step data mismatch"
 
-    print(f"✓ Gateway 成功发布 progress 事件到 Event Bus")
+    print(f"[PASS] Gateway 成功发布 progress 事件到 Event Bus")
     print(f"  - Session: {event.session_id}")
     print(f"  - Type: {event.event_type}")
     print(f"  - Data: {event.data}")
+
+    # Restore original event bus
+    set_event_bus(original_bus)
 
 
 def test_gateway_subscribe_to_events():
@@ -125,7 +132,11 @@ def test_gateway_subscribe_to_events():
     print("测试: Gateway 事件订阅")
     print("=" * 60)
 
-    from streaming.event_bus import EventBus, set_event_bus
+    # Save original event bus
+    from streaming.event_bus import get_event_bus, set_event_bus
+    original_bus = get_event_bus()
+
+    from streaming.event_bus import EventBus
 
     # Reset event bus for clean test
     test_bus = EventBus(buffer_size=100)
@@ -148,8 +159,11 @@ def test_gateway_subscribe_to_events():
     result = asyncio.run(test_subscribe())
     assert result, "Failed to subscribe to events"
 
-    print(f"✓ Gateway 成功订阅事件")
+    print(f"[PASS] Gateway 成功订阅事件")
     print(f"  - Session: {session_id}")
+
+    # Restore original event bus
+    set_event_bus(original_bus)
 
 
 def test_publish_sse_event():
@@ -158,7 +172,11 @@ def test_publish_sse_event():
     print("测试: publish_sse_event 函数")
     print("=" * 60)
 
-    from streaming.event_bus import EventBus, set_event_bus
+    # Save original event bus
+    from streaming.event_bus import get_event_bus, set_event_bus
+    original_bus = get_event_bus()
+
+    from streaming.event_bus import EventBus
 
     # Reset event bus
     test_bus = EventBus(buffer_size=100)
@@ -190,16 +208,19 @@ def test_publish_sse_event():
     events = test_bus.get_events(session_id, event_type="init")
     assert len(events) > 0, "Event not found in event bus"
 
-    print(f"✓ publish_sse_event 成功")
+    print(f"[PASS] publish_sse_event 成功")
     print(f"  - Event ID: {envelope.event_id}")
     print(f"  - Domain: {envelope.domain}")
     print(f"  - Type: {envelope.type}")
 
+    # Restore original event bus
+    set_event_bus(original_bus)
+
 
 def test_deprecated_websocket_marker():
-    """测试 WebSocket 端点标记为 deprecated"""
+    """测试 WebSocket 端点已移除（SSE 迁移完成）"""
     print("\n" + "=" * 60)
-    print("测试: WebSocket 标记为 deprecated")
+    print("测试: WebSocket 端点已移除")
     print("=" * 60)
 
     from api.routes import training
@@ -207,21 +228,17 @@ def test_deprecated_websocket_marker():
     routes = [r for r in training.router.routes]
     ws_routes = [r for r in routes if hasattr(r, 'path') and '/ws/' in r.path]
 
-    assert len(ws_routes) > 0, "WebSocket endpoint not found"
+    # WebSocket 端点已移除，迁移到 SSE
+    assert len(ws_routes) == 0, "WebSocket endpoint should be removed after SSE migration"
 
-    # Check that the websocket endpoint docstring contains "DEPRECATED"
-    ws_route = ws_routes[0]
-    # For websocket routes, we can't easily check docstring, but we verified it exists
+    print("[PASS] WebSocket endpoint removed (SSE migration complete)")
 
-    print(f"✓ WebSocket 端点仍然存在 (向后兼容)")
-    print(f"  - 路由: {ws_route.path}")
-
-    # Also check SSE endpoint is preferred
+    # Check SSE endpoint exists
     sse_routes = [r for r in routes if hasattr(r, 'path') and '/stream/' in r.path]
     assert len(sse_routes) > 0, "SSE stream endpoint not found"
 
-    print(f"✓ SSE 端点已添加 (推荐使用)")
-    print(f"  - 路由: {sse_routes[0].path}")
+    print(f"[PASS] SSE endpoint available (recommended)")
+    print(f"  - Route: {sse_routes[0].path}")
 
 
 if __name__ == '__main__':
