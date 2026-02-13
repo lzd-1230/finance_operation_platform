@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 # Schema 版本
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
 
 
 def get_migration_sql() -> List[str]:
@@ -139,6 +139,52 @@ def get_migration_sql() -> List[str]:
             INDEX idx_last_heartbeat (last_heartbeat)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Prompt调优会话表';
         """,
+
+        # 5. 创建 Portfolio 会话表 (portfolio_sessions)
+        """
+        CREATE TABLE IF NOT EXISTS portfolio_sessions (
+            session_id VARCHAR(64) PRIMARY KEY COMMENT '会话唯一标识',
+
+            -- 状态信息
+            status ENUM('pending', 'running', 'completed', 'failed', 'stopped', 'cancelled') DEFAULT 'pending' COMMENT '会话状态',
+            pid INT DEFAULT NULL COMMENT '进程ID',
+
+            -- 配置信息
+            config_json JSON NOT NULL COMMENT '完整配置JSON',
+
+            -- 训练进度
+            episode INT DEFAULT 0 COMMENT '当前Episode',
+            total_episodes INT DEFAULT 0 COMMENT '总Episode数',
+
+            -- 训练指标
+            current_reward DOUBLE DEFAULT 0 COMMENT '当前奖励',
+            best_reward DOUBLE DEFAULT 0 COMMENT '最佳奖励',
+            curriculum_phase ENUM('A', 'B') DEFAULT 'A' COMMENT '课程阶段',
+
+            -- 组合状态
+            portfolio_value DOUBLE DEFAULT 0 COMMENT '组合价值',
+            portfolio_return DOUBLE DEFAULT 0 COMMENT '组合收益率',
+            cash_ratio DOUBLE DEFAULT 0 COMMENT '现金比例',
+
+            -- 历史记录
+            episode_history_json JSON COMMENT 'Episode历史',
+            metrics_history_json JSON COMMENT '指标历史',
+
+            -- 元数据
+            error_message TEXT COMMENT '错误信息',
+            model_path VARCHAR(512) COMMENT '模型路径',
+
+            -- 时间戳
+            start_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '开始时间',
+            end_time DATETIME DEFAULT NULL COMMENT '结束时间',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+
+            INDEX idx_status (status),
+            INDEX idx_start_time (start_time),
+            INDEX idx_updated_at (updated_at),
+            INDEX idx_curriculum_phase (curriculum_phase)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Portfolio训练会话表';
+        """,
     ]
 
 
@@ -187,7 +233,7 @@ def apply_migrations():
         # 记录版本
         pool.execute_update(
             "INSERT INTO schema_version (version, description) VALUES (%s, %s)",
-            (SCHEMA_VERSION, "Added prompt_tuning_sessions table for dedicated prompt tuning state management")
+            (SCHEMA_VERSION, "Added portfolio_sessions table for dedicated portfolio training state management")
         )
 
         logger.info(f"Schema migrations completed successfully, version: {SCHEMA_VERSION}")
@@ -204,7 +250,7 @@ def verify_schema():
         pool = get_db_pool()
 
         # 检查必需的表
-        required_tables = ["training_sessions", "session_events", "schema_version", "prompt_tuning_sessions"]
+        required_tables = ["training_sessions", "session_events", "schema_version", "prompt_tuning_sessions", "portfolio_sessions"]
         result = pool.execute_query("SHOW TABLES")
         existing_tables = [list(row.values())[0] for row in result]
 

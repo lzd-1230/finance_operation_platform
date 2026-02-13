@@ -2,6 +2,8 @@
 Portfolio State I/O - Robust JSON state-file I/O utilities for portfolio training.
 
 复用 training/state_io.py 的模式，提供线程安全的文件操作和停止信号机制。
+
+现在优先使用数据库存储，JSON 作为回退和导入源。
 """
 
 from __future__ import annotations
@@ -13,11 +15,21 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-
 # Resolve absolute path to portfolio_state directory
 # state_io.py is in backend/portfolio/, so we go up to backend/
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = BACKEND_ROOT / "portfolio_state"
+
+# 导入数据库状态管理器
+try:
+    from backend.portfolio.db_state_manager import get_db_portfolio_state_manager
+    DB_STATE_MANAGER_AVAILABLE = True
+except ImportError:
+    try:
+        from portfolio.db_state_manager import get_db_portfolio_state_manager
+        DB_STATE_MANAGER_AVAILABLE = True
+    except ImportError:
+        DB_STATE_MANAGER_AVAILABLE = False
 
 
 def get_state_dir() -> Path:
@@ -145,7 +157,17 @@ def is_stop_requested(state_dir: Path, session_id: str) -> bool:
 
 
 def load_state(session_id: str) -> Optional[dict]:
-    """Load session state from file."""
+    """Load session state (优先数据库，回退到文件)."""
+    if DB_STATE_MANAGER_AVAILABLE:
+        try:
+            manager = get_db_portfolio_state_manager()
+            state = manager.load_state(session_id)
+            if state:
+                return state
+        except Exception as e:
+            print(f"[{session_id}] WARNING: Failed to load state from database: {e}")
+
+    # Fallback to JSON file
     state_file = get_state_file(session_id)
     return read_json_with_retry(
         state_file,
@@ -156,7 +178,68 @@ def load_state(session_id: str) -> Optional[dict]:
 
 
 def save_state(session_id: str, state: dict) -> None:
-    """Save session state to file."""
-    state_file = get_state_file(session_id)
+    """Save session state (优先数据库，回退到文件)."""
     state['last_updated'] = time.time()
+
+    if DB_STATE_MANAGER_AVAILABLE:
+        try:
+            manager = get_db_portfolio_state_manager()
+            if manager.save_state(session_id, state):
+                return  # Database save successful
+        except Exception as e:
+            print(f"[{session_id}] WARNING: Failed to save state to database: {e}, falling back to JSON")
+
+    # Fallback to JSON file
+    state_file = get_state_file(session_id)
     atomic_write_json(state_file, state, indent=2)
+
+
+def delete_state(session_id: str) -> bool:
+    """Delete session state (从数据库和文件同时删除)."""
+    success = True
+
+    if DB_STATE_MANAGER_AVAILABLE:
+        try:
+            manager = get_db_portfolio_state_manager()
+            if not manager.delete_state(session_id):
+                success = False
+        except Exception as e:
+            print(f"[{session_id}] WARNING: Failed to delete state from database: {e}")
+            success = False
+
+    # Also delete JSON file
+    state_file = get_state_file(session_id)
+    try:
+        if state_file.exists():
+            state_file.unlink()
+    except Exception as e:
+        print(f"[{session_id}] WARNING: Failed to delete state file: {e}")
+        success = False
+
+    return success
+
+
+def list_all_sessions() -> list:
+    """List all sessions (优先数据库)."""
+    if DB_STATE_MANAGER_AVAILABLE:
+        try:
+            manager = get_db_portfolio_state_manager()
+            return manager.list_sessions()
+        except Exception as e:
+            print(f"[list_all_sessions] WARNING: Failed to list from database: {e}")
+
+    # Fallback to JSON files
+    state_dir = get_state_dir()
+    sessions = []
+    for state_file in state_dir.glob("*.json"):
+        try:
+            state = read_json_with_retry(state_file, retries=2, delay_ms=20)
+            if state:
+                sessions.append(state)
+        except Exception:
+            pass
+
+    # Sort by last_updated descending
+    sessions.sort(key=lambda s: s.get('last_updated', 0) or 0, reverse=True)
+    return sessions
+

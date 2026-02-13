@@ -19,7 +19,7 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from portfolio.state_io import read_json_with_retry, get_state_dir
+from portfolio.state_io import read_json_with_retry, get_state_dir, load_state
 
 # Import Event Bus for SSE support
 try:
@@ -317,8 +317,9 @@ class PortfolioTrainingGateway:
 
                 for session_id in session_ids:
                     try:
-                        state_file = self._state_dir / f"{session_id}.json"
-                        if not state_file.exists():
+                        # Use load_state which prefers database over JSON
+                        state = load_state(session_id)
+                        if not state:
                             continue
 
                         # Get session
@@ -354,30 +355,23 @@ class PortfolioTrainingGateway:
                             except Exception:
                                 pass
 
-                        # Check file modification time
-                        mtime = state_file.stat().st_mtime
-                        if mtime > session.last_state_update:
-                            # File has been modified, read new state
-                            state = read_json_with_retry(
-                                state_file,
-                                retries=3,
-                                delay_ms=20,
-                                context=session_id
-                            )
-                            if state:
-                                updated = session.update_from_state(state)
+                        # Check if state has been updated (use last_updated timestamp)
+                        state_last_updated = state.get('last_updated', 0)
+                        if state_last_updated > session.last_state_update:
+                            # State has been modified, update session
+                            updated = session.update_from_state(state)
 
-                                # Broadcast if significant update
-                                if updated:
-                                    await self._broadcast_progress(session_id)
+                            # Broadcast if significant update
+                            if updated:
+                                await self._broadcast_progress(session_id)
 
-                                # Check for completion
-                                if session.status in (PortfolioGatewayStatus.COMPLETED,
-                                                      PortfolioGatewayStatus.FAILED,
-                                                      PortfolioGatewayStatus.CANCELLED):
-                                    await self._broadcast_completion(session_id)
-                                    # Remove from active sessions after a delay
-                                    asyncio.create_task(self._cleanup_session_delay(session_id, delay=5))
+                            # Check for completion
+                            if session.status in (PortfolioGatewayStatus.COMPLETED,
+                                                  PortfolioGatewayStatus.FAILED,
+                                                  PortfolioGatewayStatus.CANCELLED):
+                                await self._broadcast_completion(session_id)
+                                # Remove from active sessions after a delay
+                                asyncio.create_task(self._cleanup_session_delay(session_id, delay=5))
                     except Exception as e:
                         # Log but continue watching other sessions
                         print(f"[PortfolioTrainingGateway] Error checking session {session_id}: {e}")
@@ -449,17 +443,13 @@ class PortfolioTrainingGateway:
         async with (await self._get_lock()):
             # Ensure session exists
             if session_id not in self._sessions:
-                # Try to load from state file
-                state_file = self._state_dir / f"{session_id}.json"
-                if state_file.exists():
-                    state = read_json_with_retry(state_file, retries=3, delay_ms=20, context=session_id)
-                    if state:
-                        session = PortfolioGatewaySession(session_id=session_id, config=state.get('config', {}))
-                        session.update_from_state(state)
-                        self._sessions[session_id] = session
-                        print(f"[PortfolioTrainingGateway] Loaded existing session: {session_id}")
-                    else:
-                        return False
+                # Try to load from state (prefers database over JSON)
+                state = load_state(session_id)
+                if state:
+                    session = PortfolioGatewaySession(session_id=session_id, config=state.get('config', {}))
+                    session.update_from_state(state)
+                    self._sessions[session_id] = session
+                    print(f"[PortfolioTrainingGateway] Loaded existing session: {session_id}")
                 else:
                     return False
 

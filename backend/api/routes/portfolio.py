@@ -769,7 +769,7 @@ async def delete_session(session_id: str):
 
     运行中会话请先停止再删除。
     """
-    from portfolio.state_io import get_state_dir, get_stop_signal_file, load_state
+    from portfolio.state_io import get_state_dir, get_stop_signal_file, load_state, delete_state
     from portfolio.state_io import read_json_with_retry
     import shutil
     import time
@@ -794,34 +794,24 @@ async def delete_session(session_id: str):
         )
         pid = session.pid
 
-    # 尝试从状态文件读取状态（即使损坏也要获取pid）
+    # 尝试从状态读取（优先数据库）
     state_data = None
-    if state_file_exists:
-        try:
-            state_data = load_state(session_id)
-        except Exception as e:
-            # 文件损坏时记录警告，但继续尝试删除
-            print(
-                f"[Portfolio Delete] Warning: Failed to load state file for {session_id}: {e}"
-            )
-            # 尝试直接读取原始内容获取pid
-            try:
-                raw_data = read_json_with_retry(
-                    state_file, retries=2, delay_ms=20, context=f"delete_{session_id}"
-                )
-                if raw_data:
-                    pid = raw_data.get("pid")
-            except Exception as e2:
-                print(f"[Portfolio Delete] Warning: Failed to read raw state: {e2}")
+    try:
+        state_data = load_state(session_id)
+    except Exception as e:
+        # 状态读取失败时记录警告，但继续尝试删除
+        print(
+            f"[Portfolio Delete] Warning: Failed to load state for {session_id}: {e}"
+        )
 
-    terminal_statuses = {"completed", "cancelled", "failed", "stale"}
+    terminal_statuses = {"completed", "cancelled", "failed", "stopped", "stale"}
 
-    # 状态文件不存在 -> 尝试删除孤儿文件
-    if not state_file_exists and not session:
+    # 状态不存在 -> 尝试删除孤儿文件
+    if not state_data and not session:
         return {
             "status": "deleted",
             "files": [],
-            "message": "Session state file not found (may already be deleted)",
+            "message": "Session state not found (may already be deleted)",
         }
 
     # 运行态保护：running/pending状态不允许直接删除
@@ -862,24 +852,18 @@ async def delete_session(session_id: str):
                 print(f"[Portfolio Delete] Stopped training for session {session_id}")
             time.sleep(0.5)
 
-    deleted_files = []
-    max_retries = 5
-    retry_delay = 0.1
+    # 从数据库和文件删除状态
+    delete_state(session_id)
 
-    # 删除状态文件（即使损坏也要尝试）
-    for attempt in range(max_retries):
+    deleted_files = []
+
+    # 删除文件（如果有）
+    if state_file.exists():
         try:
-            if state_file.exists():
-                state_file.unlink()
-                deleted_files.append(str(state_file))
-            break
+            state_file.unlink()
+            deleted_files.append(str(state_file))
         except Exception as e:
-            if attempt < max_retries - 1:
-                time.sleep(retry_delay)
-                continue
-            print(
-                f"[Portfolio Delete] Failed to delete state file after {max_retries} attempts: {e}"
-            )
+            print(f"[Portfolio Delete] Failed to delete state file: {e}")
 
     # 删除其他文件
     files_to_delete = [

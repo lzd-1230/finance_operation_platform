@@ -852,7 +852,7 @@
           "title": "迁移 Prompt Tuning 状态存储到 MySQL",
           "description": "将 prompt_tuning 的 session 状态读写从 tuning_state/*.json 迁移为 DB 优先，保留一次性历史导入能力。",
           "priority": "high",
-          "status": "in_progress",
+          "status": "completed",
           "dependencies": [
             "phase3-001"
           ],
@@ -880,7 +880,7 @@
           "title": "迁移 Portfolio 训练状态存储到 MySQL",
           "description": "将 portfolio_state 文件依赖迁移为数据库持久化，覆盖会话元数据、进度、metrics_history 与 episode_history。",
           "priority": "high",
-          "status": "pending",
+          "status": "in_progress",
           "dependencies": [
             "phase3-002"
           ],
@@ -1038,7 +1038,7 @@
     "estimated_total_sessions": 49,
     "actual_sessions_used": 0,
     "current_focus": "phase1-001",
-    "last_updated": "2026-02-13T21:50:47.391897",
+    "last_updated": "2026-02-13T22:08:07.105981",
     "in_progress_features": 1
   }
 }

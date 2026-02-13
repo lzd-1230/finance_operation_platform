@@ -196,13 +196,58 @@ class PortfolioTrainingManager:
         self._recover_sessions()
 
     def _recover_sessions(self):
-        """Recover sessions from state files on startup."""
+        """Recover sessions from database or state files on startup."""
+        # 尝试从数据库加载所有会话
+        try:
+            from portfolio.db_state_manager import get_db_portfolio_state_manager
+            manager = get_db_portfolio_state_manager()
+            sessions = manager.list_sessions()
+
+            for state in sessions:
+                session_id = state.get('session_id')
+                if not session_id:
+                    continue
+
+                try:
+                    session = PortfolioTrainingSession(
+                        id=session_id,
+                        config_dict=state.get('config', {})
+                    )
+                    session.update_from_state_file()
+
+                    # Check if process is still running
+                    if session.status == PortfolioTrainingStatus.RUNNING:
+                        if session.pid and is_process_running(session.pid):
+                            print(f"[Portfolio Recovery] Session {session_id} still running (PID: {session.pid})")
+                        else:
+                            # Process died, mark as failed
+                            session.status = PortfolioTrainingStatus.FAILED
+                            session.error_message = "Process terminated unexpectedly"
+                            state['status'] = 'failed'
+                            state['error_message'] = session.error_message
+                            save_state(session_id, state)
+                            print(f"[Portfolio Recovery] Session {session_id} was running but process died")
+
+                    self.sessions[session_id] = session
+                    print(f"[Portfolio Recovery] Loaded session {session_id} from database: {session.status.value}")
+                except Exception as e:
+                    print(f"[Portfolio Recovery] Failed to recover session {session_id}: {e}")
+
+            if sessions:
+                return  # 数据库中有数据，不再扫描文件
+        except Exception as e:
+            print(f"[Portfolio Recovery] Database recovery failed, falling back to files: {e}")
+
+        # Fallback: scan JSON files
         state_dir = get_state_dir()
         state_dir.mkdir(exist_ok=True)
 
         for state_file in state_dir.glob("*.json"):
             try:
                 session_id = state_file.stem
+                if session_id in self.sessions:
+                    continue  # Already loaded from database
+
                 state = load_state(session_id)
 
                 if state:
@@ -226,13 +271,43 @@ class PortfolioTrainingManager:
                             print(f"[Portfolio Recovery] Session {session_id} was running but process died")
 
                     self.sessions[session_id] = session
-                    print(f"[Portfolio Recovery] Loaded session {session_id}: {session.status.value}")
+                    print(f"[Portfolio Recovery] Loaded session {session_id} from file: {session.status.value}")
 
             except Exception as e:
                 print(f"[Portfolio Recovery] Failed to recover session from {state_file}: {e}")
 
     def _scan_for_new_sessions(self):
-        """Scan disk for sessions that are not in memory."""
+        """Scan disk and database for sessions that are not in memory."""
+        # 先尝试从数据库获取
+        try:
+            from portfolio.db_state_manager import get_db_portfolio_state_manager
+            manager = get_db_portfolio_state_manager()
+            sessions = manager.list_sessions()
+
+            for state in sessions:
+                session_id = state.get('session_id')
+                if not session_id:
+                    continue
+
+                # If session exists in memory, skip
+                if session_id in self.sessions:
+                    continue
+
+                # Found a new/missing session
+                try:
+                    print(f"[Portfolio Scanner] Found session in database: {session_id}")
+                    session = PortfolioTrainingSession(
+                        id=session_id,
+                        config_dict=state.get('config', {})
+                    )
+                    session.update_from_state_file()
+                    self.sessions[session_id] = session
+                except Exception as e:
+                    print(f"[Portfolio Scanner] Failed to load session {session_id}: {e}")
+        except Exception as e:
+            print(f"[Portfolio Scanner] Database scan failed: {e}")
+
+        # Also scan JSON files for any sessions not in database
         state_dir = get_state_dir()
         if not state_dir.exists():
             return
