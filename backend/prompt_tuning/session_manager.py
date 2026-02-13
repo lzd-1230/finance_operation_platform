@@ -15,7 +15,7 @@ from typing import Optional, Dict, List
 from fastapi import WebSocket
 
 from .models import TuningSession
-from .state_manager import get_tuning_state_manager
+from .db_state_manager import get_db_tuning_state_manager
 
 
 class TuningSessionManager:
@@ -40,7 +40,7 @@ class TuningSessionManager:
         当服务器重启时，后台任务已丢失，需要将所有running状态的会话标记为failed。
         """
         try:
-            state_mgr = get_tuning_state_manager()
+            state_mgr = get_db_tuning_state_manager()
             disk_sessions = state_mgr.list_sessions()
             recovered_count = 0
 
@@ -66,10 +66,10 @@ class TuningSessionManager:
             print(f"[SessionMgr] Startup recovery failed: {e}")
 
     def get_session(self, session_id: str) -> Optional[TuningSession]:
-        """Get session from memory, falling back to disk."""
+        """Get session from memory, falling back to database."""
         session = self._sessions.get(session_id)
         if session is None:
-            session = get_tuning_state_manager().load_session(session_id)
+            session = get_db_tuning_state_manager().load_session(session_id)
             if session:
                 self._sessions[session_id] = session
         return session
@@ -101,7 +101,7 @@ class TuningSessionManager:
                     return True
 
         try:
-            state_mgr = get_tuning_state_manager()
+            state_mgr = get_db_tuning_state_manager()
             disk_sessions = state_mgr.list_sessions()
             for s in disk_sessions:
                 if s.session_id in self._sessions:
@@ -158,12 +158,12 @@ class TuningSessionManager:
         return False
 
     def list_all_sessions(self) -> List[TuningSession]:
-        """List all sessions (memory + disk) with zombie detection and state sync.
+        """List all sessions (memory + database) with zombie detection and state sync.
 
         Returns:
             List of all sessions, sorted by created_at descending
         """
-        state_mgr = get_tuning_state_manager()
+        state_mgr = get_db_tuning_state_manager()
 
         # First, perform zombie detection and mark sessions as failed
         disk_sessions = state_mgr.list_sessions()
@@ -183,7 +183,7 @@ class TuningSessionManager:
                             f"[SessionMgr] Failed to save zombie session {s.session_id}: {e}"
                         )
 
-        # Reload sessions from disk to get the latest state
+        # Reload sessions from database to get the latest state
         disk_sessions = state_mgr.list_sessions()
 
         # Merge: memory sessions take priority
@@ -228,7 +228,7 @@ class TuningSessionManager:
                 continue
 
         try:
-            state_mgr = get_tuning_state_manager()
+            state_mgr = get_db_tuning_state_manager()
             disk_sessions = state_mgr.list_sessions()
             for s in disk_sessions:
                 if s.session_id in sessions_copy:
@@ -330,9 +330,9 @@ class TuningSessionManager:
                 session.status = "failed"
                 session.error_message = error_message
                 session.updated_at = datetime.now().isoformat()
-                # Save to disk
+                # Save to database
                 try:
-                    state_mgr = get_tuning_state_manager()
+                    state_mgr = get_db_tuning_state_manager()
                     state_mgr.save_session(session)
                 except Exception as e:
                     print(f"[SessionMgr] Failed to save failed session: {e}")
@@ -344,7 +344,7 @@ class TuningSessionManager:
             List of recovered session IDs
         """
         recovered = []
-        state_mgr = get_tuning_state_manager()
+        state_mgr = get_db_tuning_state_manager()
         disk_sessions = state_mgr.list_sessions()
 
         for s in disk_sessions:

@@ -150,7 +150,7 @@ class TestMarkSessionFailed:
         mgr.set_session(session)
 
         with patch(
-            "backend.prompt_tuning.session_manager.get_tuning_state_manager"
+            "backend.prompt_tuning.session_manager.get_db_tuning_state_manager"
         ) as mock_state:
             mock_state.return_value = MagicMock()
             mgr.mark_session_failed("test-1", "Test failure reason")

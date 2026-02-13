@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 # Schema 版本
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 
 def get_migration_sql() -> List[str]:
@@ -98,6 +98,47 @@ def get_migration_sql() -> List[str]:
             UNIQUE KEY uk_version (version)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Schema版本管理表';
         """,
+
+        # 4. 创建 Prompt Tuning 会话表 (prompt_tuning_sessions)
+        """
+        CREATE TABLE IF NOT EXISTS prompt_tuning_sessions (
+            session_id VARCHAR(64) PRIMARY KEY COMMENT '会话唯一标识',
+
+            -- 状态信息
+            status ENUM('pending', 'running', 'completed', 'failed', 'stopped', 'cancelled') DEFAULT 'pending' COMMENT '会话状态',
+            process_type ENUM('subprocess', 'task') DEFAULT 'subprocess' COMMENT '进程类型',
+            pid INT DEFAULT NULL COMMENT '进程ID',
+
+            -- 配置信息
+            config_json JSON NOT NULL COMMENT '完整配置JSON',
+            initial_prompt TEXT COMMENT '初始Prompt',
+
+            -- Round 信息
+            current_round INT DEFAULT 0 COMMENT '当前Round',
+            best_round INT DEFAULT -1 COMMENT '最佳Round',
+            best_score DOUBLE DEFAULT NULL COMMENT '最佳分数',
+            best_prompt TEXT COMMENT '最佳Prompt',
+            rounds_json JSON COMMENT '所有Round数据',
+
+            -- 进度信息
+            progress_detail TEXT COMMENT '进度详情',
+            overall_progress_percent DOUBLE DEFAULT 0.0 COMMENT '总体进度百分比',
+
+            -- 错误处理
+            error_message TEXT COMMENT '错误信息',
+            cancel_requested BOOLEAN DEFAULT FALSE COMMENT '是否请求取消',
+
+            -- 时间戳
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+            last_heartbeat DATETIME DEFAULT NULL COMMENT '最后心跳时间',
+
+            INDEX idx_status (status),
+            INDEX idx_created_at (created_at),
+            INDEX idx_updated_at (updated_at),
+            INDEX idx_last_heartbeat (last_heartbeat)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Prompt调优会话表';
+        """,
     ]
 
 
@@ -146,7 +187,7 @@ def apply_migrations():
         # 记录版本
         pool.execute_update(
             "INSERT INTO schema_version (version, description) VALUES (%s, %s)",
-            (SCHEMA_VERSION, "Initial schema with training_sessions and session_events tables")
+            (SCHEMA_VERSION, "Added prompt_tuning_sessions table for dedicated prompt tuning state management")
         )
 
         logger.info(f"Schema migrations completed successfully, version: {SCHEMA_VERSION}")
@@ -163,7 +204,7 @@ def verify_schema():
         pool = get_db_pool()
 
         # 检查必需的表
-        required_tables = ["training_sessions", "session_events", "schema_version"]
+        required_tables = ["training_sessions", "session_events", "schema_version", "prompt_tuning_sessions"]
         result = pool.execute_query("SHOW TABLES")
         existing_tables = [list(row.values())[0] for row in result]
 

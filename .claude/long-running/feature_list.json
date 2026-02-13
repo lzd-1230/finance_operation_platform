@@ -824,7 +824,7 @@
           "title": "建立 MySQL 持久化基础设施与连接配置",
           "description": "新增数据库连接层、配置管理、建表/迁移脚本，为状态数据迁移做基础设施准备。",
           "priority": "critical",
-          "status": "in_progress",
+          "status": "completed",
           "dependencies": [
             "sse-012"
           ],
@@ -852,7 +852,7 @@
           "title": "迁移 Prompt Tuning 状态存储到 MySQL",
           "description": "将 prompt_tuning 的 session 状态读写从 tuning_state/*.json 迁移为 DB 优先，保留一次性历史导入能力。",
           "priority": "high",
-          "status": "pending",
+          "status": "in_progress",
           "dependencies": [
             "phase3-001"
           ],
@@ -1038,7 +1038,7 @@
     "estimated_total_sessions": 49,
     "actual_sessions_used": 0,
     "current_focus": "phase1-001",
-    "last_updated": "2026-02-13T21:34:05.435965",
+    "last_updated": "2026-02-13T21:50:47.391897",
     "in_progress_features": 1
   }
 }

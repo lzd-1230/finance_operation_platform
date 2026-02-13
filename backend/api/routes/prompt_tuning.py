@@ -40,6 +40,7 @@ from backend.prompt_tuning.models import (
 )
 from backend.prompt_tuning.session_manager import get_tuning_session_manager
 from backend.prompt_tuning.state_manager import get_tuning_state_manager
+from backend.prompt_tuning.db_state_manager import get_db_tuning_state_manager
 from backend.prompt_tuning.mcp_server import (
     get_case_metrics,
     get_underperform_steps,
@@ -881,6 +882,42 @@ async def recover_sessions():
         "recovered_ids": recovered,
         "message": f"已恢复 {len(recovered)} 个中断的会话",
     }
+
+
+class ImportRequest(BaseModel):
+    """Request for importing JSON sessions to database."""
+
+    session_id: Optional[str] = Field(
+        default=None, description="Specific session ID to import, or None for all"
+    )
+
+
+@router.post("/sessions/import-from-json")
+async def import_sessions_from_json(request: ImportRequest):
+    """Import historical JSON tuning sessions to database.
+
+    This endpoint allows one-time migration of JSON-based session history to MySQL.
+    It checks for existing sessions and skips duplicates.
+
+    Args:
+        request: ImportRequest with optional session_id
+
+    Returns:
+        Dict with import count and status
+    """
+    try:
+        db_state_mgr = get_db_tuning_state_manager()
+        imported_count = db_state_mgr.import_from_json(request.session_id)
+
+        return {
+            "imported_count": imported_count,
+            "session_id": request.session_id,
+            "message": f"Successfully imported {imported_count} sessions from JSON to database",
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to import sessions: {str(e)}"
+        )
 
 
 @router.get("/sessions/{session_id}/best-prompt")
