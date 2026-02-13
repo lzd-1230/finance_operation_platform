@@ -940,7 +940,7 @@
           "title": "清理剩余本地状态写入并提供兼容回退开关",
           "description": "完成全链路数据库主存储后，禁用默认 JSON 状态写入，保留可控的短期回退读取能力与迁移脚本。",
           "priority": "medium",
-          "status": "in_progress",
+          "status": "completed",
           "dependencies": [
             "phase3-004"
           ],
