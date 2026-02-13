@@ -474,43 +474,55 @@ class LLMClient:
 
         full_content = ""
 
-        async def _stream_with_timeout():
-            """Async wrapper for streaming with timeout."""
-            nonlocal full_content
-            for chunk in stream:
-                self._check_cancelled()
-                if chunk.choices[0].delta.content:
-                    content = chunk.choices[0].delta.content
-                    full_content += content
-                    yield content
-                    if on_chunk:
-                        on_chunk(content)
-
-        async def _timeout_wrapper():
-            """Run the streaming generator with timeout protection."""
-            return await asyncio.wait_for(
-                _stream_with_timeout().__anext__()
-                if full_content == ""
-                else asyncio.coroutine(lambda: None)(),
-                timeout=30.0,
-            )
-
         try:
-            # Run the streaming with timeout control
-            import asyncio
+            # OpenAI SDK's stream=True returns a synchronous iterator,
+            # not an async generator. We iterate it directly with timeout control via thread.
+            import threading
+            import queue
 
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+            # Queue to signal timeout
+            timeout_queue = queue.Queue(max_size=1)
+            iteration_done = threading.Event()
+
+            def timeout_monitor():
+                """Monitor thread that signals timeout after 30 seconds."""
+                import time
+                time.sleep(30.0)
+                if not iteration_done.is_set():
+                    try:
+                        timeout_queue.put_nowait(True)
+                    except queue.Full:
+                        pass
+
+            # Start timeout monitor thread
+            monitor_thread = threading.Thread(target=timeout_monitor, daemon=True)
+            monitor_thread.start()
+
             try:
-                for content in _stream_with_timeout():
-                    yield content
-            except asyncio.TimeoutError:
-                print(
-                    f"[LLMClient] Stream timeout after 30 seconds, returning partial content: {full_content[:200]}..."
-                )
-                raise TimeoutException("Streaming timed out after 30 seconds")
+                for chunk in stream:
+                    # Check for cancellation
+                    self._check_cancelled()
+
+                    # Check for timeout
+                    try:
+                        timeout_queue.get_nowait()
+                        # Timeout reached
+                        print(
+                            f"[LLMClient] Stream timeout after 30 seconds, returning partial content: {full_content[:200]}..."
+                        )
+                        raise TimeoutException("Streaming timed out after 30 seconds")
+                    except queue.Empty:
+                        pass
+
+                    if chunk.choices[0].delta.content:
+                        content = chunk.choices[0].delta.content
+                        full_content += content
+                        yield content
+                        if on_chunk:
+                            on_chunk(content)
             finally:
-                loop.close()
+                iteration_done.set()
+                # Don't join the monitor thread - it's a daemon thread
 
         except TimeoutException:
             raise
