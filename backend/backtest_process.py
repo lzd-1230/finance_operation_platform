@@ -564,7 +564,10 @@ def run_backtest(session_id: str, config_dict: dict, resume: bool = False):
     state['llm_fallback_hold_count'] = 0
     state['llm_last_error'] = ""
 
-    update_state(session_id, state)
+    # 注意：延迟 update_state 调用直到 total_steps 计算完毕
+    # 原因：在数据加载之前，start_idx 和 end_idx 尚未计算，无法得知 total_steps
+    # 这确保前端在会话启动后立即能看到正确的 total_steps，而不是先显示 0/0
+    # update_state(session_id, state)  # 注释掉，稍后在 total_steps 计算后调用
 
     # Save metadata
     llm_saver.save_metadata({

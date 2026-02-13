@@ -653,19 +653,53 @@ class BacktestStateManager:
             True if lock released successfully
         """
         lock_path = self._get_lock_file_path(session_id)
-        try:
-            if lock_path.exists():
-                lock_path.unlink()
-            return True
-        except FileNotFoundError:
-            # 锁文件已被删除，正常情况
-            return True
-        except PermissionError as e:
-            print(f"[BacktestStateManager] Failed to release lock {session_id}: {e}")
-            return False
-        except Exception as e:
-            print(f"[BacktestStateManager] Unexpected error releasing lock {session_id}: {e}")
-            return False
+        pid = os.getpid()
+
+        # 首先检查锁文件是否由当前进程持有
+        # 如果不是由当前进程持有，则不尝试删除（可能是其他进程的锁）
+        lock_info = self._read_lock_info(lock_path)
+        if lock_info:
+            if lock_info.get('pid') != pid:
+                # 锁不是由当前进程持有的，忽略
+                return True
+
+        # 重试删除锁文件（Windows 上可能因为文件句柄未关闭而失败）
+        max_retries = 3
+        retry_delay = 0.1  # 100ms
+
+        for attempt in range(max_retries):
+            try:
+                if lock_path.exists():
+                    lock_path.unlink()
+                return True
+            except FileNotFoundError:
+                # 锁文件已被删除，正常情况
+                return True
+            except PermissionError as e:
+                # Windows: 文件可能被其他进程或句柄占用
+                if attempt < max_retries - 1:
+                    time.sleep(retry_delay)
+                    continue
+                print(f"[BacktestStateManager] Failed to release lock {session_id} after {max_retries} retries: {e}")
+                # 在 Windows 上，如果删除失败，尝试静默忽略
+                # 因为锁文件最终会被清理任务清理
+                return True  # 返回 True 以避免阻塞会话
+            except OSError as e:
+                # 处理其他 OS 错误（如 WinError 32）
+                if sys.platform == 'win32' and e.winerror == 32:
+                    # WinError 32: 另一个进程仍在使用该文件
+                    if attempt < max_retries - 1:
+                        time.sleep(retry_delay)
+                        continue
+                    print(f"[BacktestStateManager] Lock file in use by another process: {lock_path}")
+                    return True  # 返回 True 以避免阻塞会话
+                print(f"[BacktestStateManager] OS error releasing lock {session_id}: {e}")
+                return False
+            except Exception as e:
+                print(f"[BacktestStateManager] Unexpected error releasing lock {session_id}: {e}")
+                return False
+
+        return True
 
     @contextmanager
     def _cross_process_lock(self, session_id: str, timeout: float = 3.0):
