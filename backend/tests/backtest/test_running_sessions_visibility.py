@@ -59,6 +59,7 @@ def _make_memory_session(session_id, status):
         total_steps=24,
         current_date="2026-02-09",
         elapsed_time=1.2,
+        config={"stock_code": "518880"},  # 添加 config 属性
     )
 
 

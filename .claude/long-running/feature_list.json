@@ -880,7 +880,7 @@
           "title": "迁移 Portfolio 训练状态存储到 MySQL",
           "description": "将 portfolio_state 文件依赖迁移为数据库持久化，覆盖会话元数据、进度、metrics_history 与 episode_history。",
           "priority": "high",
-          "status": "in_progress",
+          "status": "completed",
           "dependencies": [
             "phase3-002"
           ],
@@ -909,7 +909,7 @@
           "title": "迁移 Training/Backtest/Validation 状态存储到 MySQL",
           "description": "将 training_state/backtest_state/validation 状态写入迁移到数据库，统一状态查询与会话恢复行为。",
           "priority": "high",
-          "status": "pending",
+          "status": "in_progress",
           "dependencies": [
             "phase3-003"
           ],
@@ -1038,7 +1038,7 @@
     "estimated_total_sessions": 49,
     "actual_sessions_used": 0,
     "current_focus": "phase1-001",
-    "last_updated": "2026-02-13T22:08:07.105981",
+    "last_updated": "2026-02-13T22:28:44.196877",
     "in_progress_features": 1
   }
 }

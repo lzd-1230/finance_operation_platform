@@ -5,14 +5,22 @@
 """
 
 import logging
+import sys
+import os
 from typing import List
-from backend.core.db_pool import get_db_pool
+
+# 添加项目根目录到路径
+backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if backend_dir not in sys.path:
+    sys.path.insert(0, backend_dir)
+
+from core.db_pool import get_db_pool
 
 logger = logging.getLogger(__name__)
 
 
 # Schema 版本
-SCHEMA_VERSION = "1.2.0"
+SCHEMA_VERSION = "1.3.0"
 
 
 def get_migration_sql() -> List[str]:
@@ -185,6 +193,104 @@ def get_migration_sql() -> List[str]:
             INDEX idx_curriculum_phase (curriculum_phase)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Portfolio训练会话表';
         """,
+
+        # 6. 创建 Backtest 会话表 (backtest_sessions)
+        """
+        CREATE TABLE IF NOT EXISTS backtest_sessions (
+            session_id VARCHAR(64) PRIMARY KEY COMMENT '会话唯一标识',
+            agent_type ENUM('ppo', 'llm') DEFAULT 'ppo' COMMENT 'Agent类型',
+
+            -- 配置信息
+            config_json JSON NOT NULL COMMENT '完整配置JSON',
+            stock_code VARCHAR(20) COMMENT '股票代码',
+            start_date DATE COMMENT '回测开始日期',
+            end_date DATE COMMENT '回测结束日期',
+
+            -- 状态信息
+            status ENUM('pending', 'running', 'completed', 'failed', 'stopped', 'cancelled') DEFAULT 'pending' COMMENT '会话状态',
+            pid INT DEFAULT NULL COMMENT '进程ID',
+
+            -- 进度信息
+            current_step INT DEFAULT 0 COMMENT '当前Step',
+            total_steps INT DEFAULT 0 COMMENT '总Step数',
+            progress_percent DOUBLE DEFAULT 0.0 COMMENT '进度百分比',
+            current_date DATE COMMENT '当前回测日期',
+
+            -- 回测指标
+            metrics_json JSON COMMENT '回测指标JSON',
+            results_json JSON COMMENT '回测结果JSON',
+
+            -- LLM特定字段
+            system_prompt TEXT COMMENT 'LLM系统Prompt',
+            streaming_chunks_json JSON COMMENT '流式推理数据',
+            logs_json JSON COMMENT '调试日志',
+
+            -- 检查点（用于恢复）
+            account_state_json JSON COMMENT '账户状态快照',
+            data_checkpoint_json JSON COMMENT '数据检查点',
+            stop_requested BOOLEAN DEFAULT FALSE COMMENT '是否请求停止',
+
+            -- 元数据
+            error_message TEXT COMMENT '错误信息',
+            latest_step_data_json JSON COMMENT '最新一步数据',
+
+            -- 时间戳
+            start_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '开始时间',
+            end_time DATETIME DEFAULT NULL COMMENT '结束时间',
+            elapsed_time DOUBLE DEFAULT 0 COMMENT '耗时（秒）',
+            step_time_ms DOUBLE DEFAULT 0 COMMENT '当前步耗时（毫秒）',
+            avg_step_time_ms DOUBLE DEFAULT 0 COMMENT '平均步耗时（毫秒）',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+            last_saved DATETIME DEFAULT NULL COMMENT '最后保存时间',
+
+            INDEX idx_agent_type (agent_type),
+            INDEX idx_status (status),
+            INDEX idx_stock_code (stock_code),
+            INDEX idx_start_time (start_time),
+            INDEX idx_updated_at (updated_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='回测会话表';
+        """,
+
+        # 7. 创建 Validation 会话表 (validation_sessions)
+        """
+        CREATE TABLE IF NOT EXISTS validation_sessions (
+            session_id VARCHAR(64) PRIMARY KEY COMMENT '会话唯一标识',
+
+            -- 配置信息
+            config_json JSON NOT NULL COMMENT '完整配置JSON',
+            model_path VARCHAR(512) COMMENT '模型路径',
+            stock_code VARCHAR(20) COMMENT '股票代码',
+
+            -- 状态信息
+            status ENUM('pending', 'running', 'completed', 'failed', 'stopped', 'cancelled') DEFAULT 'pending' COMMENT '会话状态',
+            pid INT DEFAULT NULL COMMENT '进程ID',
+
+            -- 进度信息
+            current_step INT DEFAULT 0 COMMENT '当前Step',
+            total_steps INT DEFAULT 0 COMMENT '总Step数',
+            progress_percent DOUBLE DEFAULT 0.0 COMMENT '进度百分比',
+
+            -- 验证结果
+            metrics_json JSON COMMENT '验证指标JSON',
+            results_json JSON COMMENT '验证结果JSON',
+
+            -- 元数据
+            error_message TEXT COMMENT '错误信息',
+            stop_requested BOOLEAN DEFAULT FALSE COMMENT '是否请求停止',
+
+            -- 时间戳
+            start_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '开始时间',
+            end_time DATETIME DEFAULT NULL COMMENT '结束时间',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+
+            INDEX idx_status (status),
+            INDEX idx_stock_code (stock_code),
+            INDEX idx_start_time (start_time),
+            INDEX idx_updated_at (updated_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='验证会话表';
+        """,
     ]
 
 
@@ -233,7 +339,7 @@ def apply_migrations():
         # 记录版本
         pool.execute_update(
             "INSERT INTO schema_version (version, description) VALUES (%s, %s)",
-            (SCHEMA_VERSION, "Added portfolio_sessions table for dedicated portfolio training state management")
+            (SCHEMA_VERSION, "Added backtest_sessions and validation_sessions tables for state persistence")
         )
 
         logger.info(f"Schema migrations completed successfully, version: {SCHEMA_VERSION}")
@@ -250,7 +356,11 @@ def verify_schema():
         pool = get_db_pool()
 
         # 检查必需的表
-        required_tables = ["training_sessions", "session_events", "schema_version", "prompt_tuning_sessions", "portfolio_sessions"]
+        required_tables = [
+            "training_sessions", "session_events", "schema_version",
+            "prompt_tuning_sessions", "portfolio_sessions",
+            "backtest_sessions", "validation_sessions"
+        ]
         result = pool.execute_query("SHOW TABLES")
         existing_tables = [list(row.values())[0] for row in result]
 
