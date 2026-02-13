@@ -75,9 +75,9 @@ class TestJudgeLLMConfig:
         assert config.profile_id is None
         assert config.api_base_url == ""
         assert config.api_key == ""
-        assert config.model == "gpt-4o"
-        assert config.temperature == 0.1
-        assert config.max_tokens == 16384
+        assert config.model == "Qwen3-Coder-Next"
+        assert config.temperature == 0.3
+        assert config.max_tokens == 8192
 
     def test_with_profile(self):
         """Test configuration using existing profile."""

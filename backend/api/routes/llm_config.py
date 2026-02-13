@@ -302,6 +302,12 @@ async def list_available_models():
                 "name": "Qwen Turbo",
                 "description": "Alibaba's Qwen model",
                 "provider": "Alibaba"
+            },
+            {
+                "id": "Qwen3-Coder-Next",
+                "name": "Qwen3-Coder-Next",
+                "description": "Alibaba's latest code-specialized model with strong reasoning capabilities",
+                "provider": "Alibaba"
             }
         ]
     }
@@ -662,7 +668,7 @@ def resolve_judge_config(judge_config: dict) -> dict:
             result = {
                 "api_base_url": profile.get("api_base_url", "https://api.openai.com/v1"),
                 "api_key": profile.get("api_key", ""),
-                "model": model_from_profile if model_from_profile else "gpt-4o",
+                "model": model_from_profile if model_from_profile else "Qwen3-Coder-Next",
                 "temperature": profile.get("temperature", 0.3),
                 "include_history_days": profile.get("include_history_days", 30),
                 "max_tokens": profile.get("max_tokens", 8192),  # 从 Profile 读取 max_tokens
@@ -674,7 +680,7 @@ def resolve_judge_config(judge_config: dict) -> dict:
             result = {
                 "api_base_url": "https://api.openai.com/v1",
                 "api_key": "",
-                "model": "gpt-4o",
+                "model": "Qwen3-Coder-Next",
                 "temperature": 0.3,
                 "include_history_days": 30,
                 "max_tokens": 8192,
@@ -684,7 +690,7 @@ def resolve_judge_config(judge_config: dict) -> dict:
         result = {
             "api_base_url": "https://api.openai.com/v1",
             "api_key": "",
-            "model": "gpt-4o",
+            "model": "Qwen3-Coder-Next",
             "temperature": 0.3,
             "include_history_days": 30,
             "max_tokens": 8192,

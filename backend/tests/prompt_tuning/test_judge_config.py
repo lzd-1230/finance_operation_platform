@@ -105,7 +105,7 @@ class TestJudgeLLMConfigResolution:
 
         assert resolved["api_base_url"] == "https://api.openai.com/v1"
         assert resolved["api_key"] == ""
-        assert resolved["model"] == "gpt-4o"
+        assert resolved["model"] == "Qwen3-Coder-Next"
         assert resolved["temperature"] == 0.3
         assert resolved["max_tokens"] == 8192
 
@@ -162,7 +162,7 @@ class TestJudgeLLMConfigResolution:
 
         # When profile_id is set but profile not found, uses defaults
         # (inline fields are ignored when profile_id is set)
-        assert resolved["model"] == "gpt-4o"  # Default model
+        assert resolved["model"] == "Qwen3-Coder-Next"  # Default model
         assert resolved["api_base_url"] == "https://api.openai.com/v1"
 
 

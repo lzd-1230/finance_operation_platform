@@ -167,7 +167,7 @@ class TuningOrchestrator:
                     "profile_id": self.judge_config.get("profile_id"),
                     "api_base_url": self.judge_config.get("api_base_url", ""),
                     "api_key": self.judge_config.get("api_key", ""),
-                    "model": self.judge_config.get("model", "gpt-4o"),
+                    "model": self.judge_config.get("model", "Qwen3-Coder-Next"),
                     "temperature": self.judge_config.get("temperature", 0.3),
                     "max_tokens": self.judge_config.get("max_tokens", 8192),
                 }

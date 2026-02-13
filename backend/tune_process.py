@@ -120,7 +120,7 @@ def run_tuning(
             profile_id=judge_config.get("profile_id"),
             api_base_url=judge_config.get("api_base_url", ""),
             api_key=judge_config.get("api_key", ""),
-            model=judge_config.get("model", "gpt-4o"),
+            model=judge_config.get("model", "Qwen3-Coder-Next"),
             temperature=judge_config.get("temperature", 0.3),
             max_tokens=judge_config.get("max_tokens", 8192),
         )

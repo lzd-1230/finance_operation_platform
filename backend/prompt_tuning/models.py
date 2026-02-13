@@ -29,9 +29,9 @@ class JudgeLLMConfig(BaseModel):
     )
     api_base_url: str = Field(default="", description="Or inline API base URL")
     api_key: str = Field(default="", description="API key (if inline)")
-    model: str = Field(default="gpt-4o", description="Model name")
-    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=16384, ge=256, le=32768)
+    model: str = Field(default="Qwen3-Coder-Next", description="Model name")
+    temperature: float = Field(default=0.3, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=8192, ge=256, le=32768)
 
     def resolve_to_dict(self, profile_loader=None) -> dict:
         """
@@ -93,7 +93,7 @@ class JudgeLLMConfig(BaseModel):
                         "api_base_url", "https://api.openai.com/v1"
                     ),
                     "api_key": profile.get("api_key", ""),
-                    "model": model_from_profile if model_from_profile else "gpt-4o",
+                    "model": model_from_profile if model_from_profile else "Qwen3-Coder-Next",
                     "temperature": profile.get("temperature", 0.3),
                     "include_history_days": profile.get("include_history_days", 30),
                     "max_tokens": profile.get("max_tokens", 8192),
@@ -109,7 +109,7 @@ class JudgeLLMConfig(BaseModel):
                 result = {
                     "api_base_url": "https://api.openai.com/v1",
                     "api_key": "",
-                    "model": "gpt-4o",
+                    "model": "Qwen3-Coder-Next",
                     "temperature": 0.3,
                     "include_history_days": 30,
                     "max_tokens": 8192,
@@ -121,7 +121,7 @@ class JudgeLLMConfig(BaseModel):
                     "api_base_url", "https://api.openai.com/v1"
                 ),
                 "api_key": inline_config.get("api_key", ""),
-                "model": inline_config.get("model", "gpt-4o"),
+                "model": inline_config.get("model", "Qwen3-Coder-Next"),
                 "temperature": inline_config.get("temperature", 0.3),
                 "max_tokens": inline_config.get("max_tokens", 8192),
                 "include_history_days": 30,
@@ -141,7 +141,7 @@ class JudgeLLMConfig(BaseModel):
         result = {
             "api_base_url": self.api_base_url or "https://api.openai.com/v1",
             "api_key": self.api_key,
-            "model": self.model or "gpt-4o",
+            "model": self.model or "Qwen3-Coder-Next",
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }

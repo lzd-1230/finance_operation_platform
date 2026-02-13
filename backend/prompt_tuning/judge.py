@@ -251,7 +251,7 @@ class JudgeLLMClient:
             "api_base_url", "https://api.openai.com/v1"
         )
         self.api_key = resolved_config.get("api_key", "")
-        self.model = resolved_config.get("model", "gpt-4o")
+        self.model = resolved_config.get("model", "Qwen3-Coder-Next")
         self.temperature = resolved_config.get("temperature", 0.1)
         self.max_tokens = resolved_config.get("max_tokens", 16384)
 

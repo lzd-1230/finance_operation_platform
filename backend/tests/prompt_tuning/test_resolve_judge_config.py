@@ -74,7 +74,7 @@ class TestResolveJudgeConfig:
 
         assert resolved["api_base_url"] == "https://api.openai.com/v1"
         assert resolved["api_key"] == ""
-        assert resolved["model"] == "gpt-4o"
+        assert resolved["model"] == "Qwen3-Coder-Next"
         assert resolved["temperature"] == 0.3
         assert resolved["max_tokens"] == 8192
         assert "profile_id" not in resolved
