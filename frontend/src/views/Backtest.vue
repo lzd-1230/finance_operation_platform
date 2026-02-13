@@ -957,7 +957,7 @@ import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { VideoPlay, TrendCharts, Loading, InfoFilled, Edit, Plus, ArrowDown, Bottom, Clock, DocumentCopy, FolderAdd, Delete, Warning } from '@element-plus/icons-vue'
-import { backtestApi, modelsApi, dataApi, llmApi, createBacktestWebSocket, createBacktestSSE } from '../api/index'
+import { backtestApi, modelsApi, dataApi, llmApi, createBacktestSSE } from '../api/index'
 import LlmProfileDialog from '../components/LlmProfileDialog.vue'
 
 const route = useRoute()
@@ -2489,17 +2489,13 @@ const runRangeBacktest = async () => {
     // Show progress dialog
     showProgressDialog.value = true
 
-    // Connect WebSocket for progress updates (SSE endpoint available at /api/backtest/stream/{session_id})
-    backtestWebSocket.value = createBacktestWebSocket(startResult.session_id, {
+    // Connect SSE for progress updates
+    backtestWebSocket.value = createBacktestSSE(startResult.session_id, {
       onOpen: () => {
-        console.log('[Backtest WS] Connection established, session_id:', startResult.session_id)
-        // Log SSE URL for debugging (SSE is optional, WS is primary)
-        if (startResult.sse_url) {
-          console.log('[Backtest] SSE endpoint available at:', startResult.sse_url)
-        }
+        console.log('[Backtest SSE] Connection established, session_id:', startResult.session_id)
       },
       onComplete: (data) => {
-        console.log('[Backtest WS] Complete:', { type: data.type, status: data.status, has_result: !!data.result })
+        console.log('[Backtest SSE] Complete:', { type: data.type, status: data.status, has_result: !!data.result })
         running.value = false
         stopBackgroundPolling()
 
@@ -2520,7 +2516,7 @@ const runRangeBacktest = async () => {
           ElMessage.error('回测失败: ' + (data.error || '未知错误'))
         } else {
           // 备用检查：如果 type 字段存在
-          console.log('[Backtest WS] 未匹配的状态，使用备用检查:', data)
+          console.log('[Backtest SSE] 未匹配的状态，使用备用检查:', data)
           if (data.type === 'completed' && data.result) {
             sessionLifecycle.value = 'completed'
             showProgressDialog.value = false
@@ -2545,10 +2541,10 @@ const runRangeBacktest = async () => {
         }
       },
       onError: (error) => {
-        console.error('[Backtest WS] Error:', error)
+        console.error('[Backtest SSE] Error:', error)
       },
       onClose: (event) => {
-        console.log('[Backtest WS] Closed:', { code: event.code, reason: event.reason })
+        console.log('[Backtest SSE] Closed:', { code: event.code, reason: event.reason })
         // 【新增】检查是否是用户主动取消
         // 如果sessionLifecycle是cancelled/cancelling，说明是用户取消操作
         if (sessionLifecycle.value === 'cancelling' || sessionLifecycle.value === 'cancelled') {
@@ -2560,7 +2556,7 @@ const runRangeBacktest = async () => {
           // WebSocket意外断开，检查后端状态
           backtestApi.getStatus(currentSessionId.value).then(status => {
             const backendStatus = status?.status || status?.type || ''
-            console.log('[Backtest WS] Backend status after close:', backendStatus)
+            console.log('[Backtest SSE] Backend status after close:', backendStatus)
 
             if (backendStatus === 'cancelled' || backendStatus === 'completed' || backendStatus === 'failed') {
               // 后端已完成，清理状态
@@ -2588,12 +2584,12 @@ const runRangeBacktest = async () => {
             } else if (backendStatus === 'running' || backendStatus === 'pending') {
               // 【关键修复】后端仍在运行中，WebSocket可能是临时断开
               // 不要标记为失败，而是尝试重新连接
-              console.log('[Backtest WS] Backend still running, attempting to reconnect...')
+              console.log('[Backtest SSE] Backend still running, attempting to reconnect...')
               ElMessage.info('连接中断，正在重连...')
               // 延迟后尝试重新建立WebSocket连接
               setTimeout(() => {
                 if (running.value && currentSessionId.value) {
-                  console.log('[Backtest WS] Reconnecting...')
+                  console.log('[Backtest SSE] Reconnecting...')
                   // 清理旧的WebSocket连接
                   if (backtestWebSocket.value) {
                     backtestWebSocket.value = null
@@ -2604,12 +2600,12 @@ const runRangeBacktest = async () => {
               }, 2000)
             } else {
               // 未知状态，保守处理：不改变状态，只提示用户
-              console.warn('[Backtest WS] Unknown backend status:', backendStatus)
+              console.warn('[Backtest SSE] Unknown backend status:', backendStatus)
               ElMessage.warning('连接已断开，请检查后端状态')
             }
           }).catch(error => {
             // 【关键修复】API调用失败时的处理
-            console.error('[Backtest WS] Failed to get backend status:', error)
+            console.error('[Backtest SSE] Failed to get backend status:', error)
             // 如果API调用失败，可能是：
             // 1. 后端崩溃/重启（无法连接）
             // 2. Session已清理（404）
@@ -3294,9 +3290,9 @@ const connectBacktestWebSocket = (sessionId) => {
   }
 
   // Apply cursor state for recovery
-  const ws = createBacktestWebSocket(sessionId, {
+  const ws = createBacktestSSE(sessionId, {
     onOpen: () => {
-      console.log('[Backtest WS] Connected, session:', sessionId)
+      console.log('[Backtest SSE] Connected, session:', sessionId)
       resetStaleDetection()
       currentPollingInterval = POLLING_INTERVAL_FOREGROUND
     },
@@ -3773,9 +3769,9 @@ const restoreBacktest = async (backtestInfo) => {
     backtestWebSocket.value = null
   }
 
-  backtestWebSocket.value = createBacktestWebSocket(backtestInfo.session_id, {
+  backtestWebSocket.value = createBacktestSSE(backtestInfo.session_id, {
     onOpen: () => {
-      console.log('[Backtest WS] 连接已建立 (restore), session_id:', backtestInfo.session_id)
+      console.log('[Backtest SSE] 连接已建立 (restore), session_id:', backtestInfo.session_id)
     },
     onProgress: (data) => {
       // 【关键修复】如果用户已取消，忽略进度更新
@@ -3783,7 +3779,7 @@ const restoreBacktest = async (backtestInfo) => {
         return
       }
       // 调试日志
-      console.log('[Backtest WS] Progress (restore):', {
+      console.log('[Backtest SSE] Progress (restore):', {
         current_step: data.current_step,
         total_steps: data.total_steps,
         has_logs: !!(data.logs && data.logs.length > 0),
@@ -3844,7 +3840,7 @@ const restoreBacktest = async (backtestInfo) => {
       }
     },
     onComplete: (data) => {
-      console.log('[Backtest WS] Complete (restore):', { type: data.type, status: data.status, has_result: !!data.result })
+      console.log('[Backtest SSE] Complete (restore):', { type: data.type, status: data.status, has_result: !!data.result })
       running.value = false
       stopBackgroundPolling()
 
@@ -3870,7 +3866,7 @@ const restoreBacktest = async (backtestInfo) => {
         ElMessage.error('回测失败: ' + (data.error || '未知错误'))
       } else {
         // 备用检查：如果 type 字段存在
-        console.log('[Backtest WS] 未匹配的状态，使用备用检查:', data)
+        console.log('[Backtest SSE] 未匹配的状态，使用备用检查:', data)
         if (data.type === 'completed' && data.result) {
           sessionLifecycle.value = 'completed'
           showProgressDialog.value = false
@@ -3894,10 +3890,10 @@ const restoreBacktest = async (backtestInfo) => {
       }
     },
     onError: (error) => {
-      console.error('[Backtest WS] Error (restore):', error)
+      console.error('[Backtest SSE] Error (restore):', error)
     },
     onClose: (event) => {
-      console.log('[Backtest WS] Closed (restore):', { code: event.code, reason: event.reason })
+      console.log('[Backtest SSE] Closed (restore):', { code: event.code, reason: event.reason })
     }
   })
 

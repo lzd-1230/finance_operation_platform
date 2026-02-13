@@ -1,5 +1,4 @@
 import axios from 'axios'
-import { WebSocketManager } from '../utils/websocket-manager'
 
 const api = axios.create({
     baseURL: '/api',
@@ -244,59 +243,7 @@ export const portfolioApi = {
     listModels: () => api.get('/portfolio/models/list')
 }
 
-// WebSocket connection - use WebSocketManager for stability
-export const createTrainingWebSocket = (sessionId, callbacks = {}) => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${protocol}//${window.location.host}/api/training/ws/${sessionId}`
-
-    const manager = new WebSocketManager({
-        url,
-        sessionId,
-        callbacks: {
-            onOpen: callbacks.onOpen,
-            onProgress: callbacks.onProgress,
-            onComplete: callbacks.onComplete,
-            onError: callbacks.onError,
-            onClose: callbacks.onClose,
-            onReconnecting: callbacks.onReconnecting,
-            onVisibilityChange: callbacks.onVisibilityChange
-        },
-        maxReconnectAttempts: 10,
-        reconnectDelay: 1000,
-        heartbeatTimeout: 30000
-    })
-
-    manager.connect()
-    return manager
-}
-
-// Backtest WebSocket connection - use WebSocketManager for stability
-export const createBacktestWebSocket = (sessionId, callbacks = {}) => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${protocol}//${window.location.host}/api/backtest/ws/${sessionId}`
-
-    const manager = new WebSocketManager({
-        url,
-        sessionId,
-        callbacks: {
-            onOpen: callbacks.onOpen,
-            onProgress: callbacks.onProgress,
-            onComplete: callbacks.onComplete,
-            onError: callbacks.onError,
-            onClose: callbacks.onClose,
-            onReconnecting: callbacks.onReconnecting,
-            onVisibilityChange: callbacks.onVisibilityChange
-        },
-        maxReconnectAttempts: 10,
-        reconnectDelay: 1000,
-        heartbeatTimeout: 30000
-    })
-
-    manager.connect()
-    return manager
-}
-
-// Backtest SSE connection - uses EventSource for Server-Sent Events
+// Training SSE connection - uses EventSource for Server-Sent Events
 export const createBacktestSSE = (sessionId, callbacks = {}) => {
     let eventSource = null
     let reconnectTimer = null
@@ -390,32 +337,6 @@ export const createBacktestSSE = (sessionId, callbacks = {}) => {
         isConnected: () => isConnected,
         getLastEventId: () => lastEventId
     }
-}
-
-// Validation WebSocket connection - use WebSocketManager for stability
-export const createValidationWebSocket = (sessionId, callbacks = {}) => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${protocol}//${window.location.host}/api/validation/ws/${sessionId}`
-
-    const manager = new WebSocketManager({
-        url,
-        sessionId,
-        callbacks: {
-            onOpen: callbacks.onOpen,
-            onProgress: callbacks.onProgress,
-            onComplete: callbacks.onComplete,
-            onError: callbacks.onError,
-            onClose: callbacks.onClose,
-            onReconnecting: callbacks.onReconnecting,
-            onVisibilityChange: callbacks.onVisibilityChange
-        },
-        maxReconnectAttempts: 10,
-        reconnectDelay: 1000,
-        heartbeatTimeout: 30000
-    })
-
-    manager.connect()
-    return manager
 }
 
 // Validation SSE connection - alternative to WebSocket
@@ -517,31 +438,196 @@ export const createValidationSSE = (sessionId, callbacks = {}) => {
     }
 }
 
-// Portfolio Training WebSocket connection - use WebSocketManager for stability
-export const createPortfolioTrainingWebSocket = (sessionId, callbacks = {}) => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    // 后端路由: /api/portfolio/ws/{session_id}
-    const url = `${protocol}//${window.location.host}/api/portfolio/ws/${sessionId}`
+// Training SSE connection - uses EventSource for Server-Sent Events
+export const createTrainingSSE = (sessionId, callbacks = {}) => {
+    let eventSource = null
+    let reconnectTimer = null
+    let lastEventId = null
+    let isConnected = false
+    let isManualClose = false
+    const maxReconnectAttempts = 10
+    let reconnectAttempts = 0
+    const reconnectDelay = 1000
 
-    const manager = new WebSocketManager({
-        url,
-        sessionId,
-        callbacks: {
-            onOpen: callbacks.onOpen,
-            onProgress: callbacks.onProgress,
-            onComplete: callbacks.onComplete,
-            onError: callbacks.onError,
-            onClose: callbacks.onClose,
-            onReconnecting: callbacks.onReconnecting,
-            onVisibilityChange: callbacks.onVisibilityChange
-        },
-        maxReconnectAttempts: 10,
-        reconnectDelay: 1000,
-        heartbeatTimeout: 30000
-    })
+    const connect = () => {
+        const url = `/api/training/stream/${sessionId}` + (lastEventId ? `?since_event_id=${encodeURIComponent(lastEventId)}` : '')
 
-    manager.connect()
-    return manager
+        eventSource = new EventSource(url)
+
+        eventSource.onopen = () => {
+            console.log('[Training SSE] Connected, session:', sessionId)
+            isConnected = true
+            isManualClose = false
+            reconnectAttempts = 0
+            if (callbacks.onOpen) {
+                callbacks.onOpen()
+            }
+        }
+
+        eventSource.onmessage = (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                if (callbacks.onProgress) {
+                    callbacks.onProgress(data.payload)
+                }
+            } catch (e) {
+                console.error('[Training SSE] Failed to parse message:', e)
+            }
+        }
+
+        eventSource.addEventListener('completed', (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                if (callbacks.onComplete) {
+                    callbacks.onComplete(data.payload)
+                }
+            } catch (e) {
+                console.error('[Training SSE] Failed to parse completed:', e)
+            }
+        })
+
+        eventSource.addEventListener('error', (event) => {
+            console.error('[Training SSE] Error event:', event)
+            if (callbacks.onError) {
+                callbacks.onError(new Error('SSE connection error'))
+            }
+        })
+
+        eventSource.onerror = (error) => {
+            console.error('[Training SSE] Connection error:', error)
+            isConnected = false
+
+            if (callbacks.onClose) {
+                callbacks.onClose({ code: -1, reason: 'SSE error' })
+            }
+
+            // Auto-reconnect unless manually closed
+            if (!isManualClose && reconnectAttempts < maxReconnectAttempts) {
+                reconnectAttempts++
+                console.log(`[Training SSE] Reconnecting (${reconnectAttempts}/${maxReconnectAttempts})...`)
+                reconnectTimer = setTimeout(connect, reconnectDelay * reconnectAttempts)
+            }
+        }
+    }
+
+    const close = () => {
+        isManualClose = true
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        if (eventSource) {
+            eventSource.close()
+            eventSource = null
+        }
+        isConnected = false
+    }
+
+    connect()
+
+    return {
+        close,
+        isConnected: () => isConnected,
+        getLastEventId: () => lastEventId
+    }
+}
+
+// Portfolio Training SSE connection - uses EventSource for Server-Sent Events
+export const createPortfolioSSE = (sessionId, callbacks = {}) => {
+    let eventSource = null
+    let reconnectTimer = null
+    let lastEventId = null
+    let isConnected = false
+    let isManualClose = false
+    const maxReconnectAttempts = 10
+    let reconnectAttempts = 0
+    const reconnectDelay = 1000
+
+    const connect = () => {
+        const url = `/api/portfolio/training/stream/${sessionId}` + (lastEventId ? `?since_event_id=${encodeURIComponent(lastEventId)}` : '')
+
+        eventSource = new EventSource(url)
+
+        eventSource.onopen = () => {
+            console.log('[Portfolio SSE] Connected, session:', sessionId)
+            isConnected = true
+            isManualClose = false
+            reconnectAttempts = 0
+            if (callbacks.onOpen) {
+                callbacks.onOpen()
+            }
+        }
+
+        eventSource.onmessage = (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                if (callbacks.onProgress) {
+                    callbacks.onProgress(data.payload)
+                }
+            } catch (e) {
+                console.error('[Portfolio SSE] Failed to parse message:', e)
+            }
+        }
+
+        eventSource.addEventListener('completed', (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                if (callbacks.onComplete) {
+                    callbacks.onComplete(data.payload)
+                }
+            } catch (e) {
+                console.error('[Portfolio SSE] Failed to parse completed:', e)
+            }
+        })
+
+        eventSource.addEventListener('error', (event) => {
+            console.error('[Portfolio SSE] Error event:', event)
+            if (callbacks.onError) {
+                callbacks.onError(new Error('SSE connection error'))
+            }
+        })
+
+        eventSource.onerror = (error) => {
+            console.error('[Portfolio SSE] Connection error:', error)
+            isConnected = false
+
+            if (callbacks.onClose) {
+                callbacks.onClose({ code: -1, reason: 'SSE error' })
+            }
+
+            // Auto-reconnect unless manually closed
+            if (!isManualClose && reconnectAttempts < maxReconnectAttempts) {
+                reconnectAttempts++
+                console.log(`[Portfolio SSE] Reconnecting (${reconnectAttempts}/${maxReconnectAttempts})...`)
+                reconnectTimer = setTimeout(connect, reconnectDelay * reconnectAttempts)
+            }
+        }
+    }
+
+    const close = () => {
+        isManualClose = true
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        if (eventSource) {
+            eventSource.close()
+            eventSource = null
+        }
+        isConnected = false
+    }
+
+    connect()
+
+    return {
+        close,
+        isConnected: () => isConnected,
+        getLastEventId: () => lastEventId
+    }
 }
 
 export default api

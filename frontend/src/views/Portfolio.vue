@@ -157,9 +157,9 @@
                     {{ statusMap[currentSession.status] || '未开始' }}
                   </span>
                 </div>
-                <!-- WebSocket connection status indicator -->
+                <!-- SSE connection status indicator -->
                 <div v-if="isTraining" class="connection-status">
-                  <span v-if="wsConnected" class="status-dot connected" title="WebSocket已连接"></span>
+                  <span v-if="wsConnected" class="status-dot connected" title="SSE已连接"></span>
                   <span v-else-if="wsUsingFallback" class="status-dot fallback" title="使用轮询回退"></span>
                   <span v-else class="status-dot connecting" title="连接中..."></span>
                   <span class="status-text">
@@ -784,7 +784,7 @@ import {
   portfolioApi,
   dataApi,
   modelsApi,
-  createPortfolioTrainingWebSocket
+  createPortfolioSSE
 } from '../api/index'
 
 use([
@@ -840,7 +840,7 @@ const loadingPortfolioModels = ref(false)
 let statusInterval = null
 let sessionId = null
 
-// WebSocket management
+// SSE management
 const trainingWs = ref(null)
 const wsConnected = ref(false)
 const wsReconnectAttempts = ref(0)
@@ -1341,13 +1341,13 @@ const resumeSession = async (session) => {
 
     ElMessage.success('训练已恢复')
 
-    // Reset WebSocket state
+    // Reset SSE state
     wsReconnectAttempts.value = 0
     wsConnected.value = false
     wsUsingFallback.value = false
 
-    // Connect WebSocket for real-time updates
-    connectPortfolioTrainingWebSocket(sessionId)
+    // Connect SSE for real-time updates
+    connectPortfolioTrainingSSE(sessionId)
   } catch (error) {
     if (error !== 'cancel') {
       console.error('Failed to resume training:', error)
@@ -1523,13 +1523,13 @@ const startTraining = async () => {
 
     ElMessage.success(`训练已启动，Session ID: ${sessionId}`)
 
-    // Reset WebSocket state
+    // Reset SSE state
     wsReconnectAttempts.value = 0
     wsConnected.value = false
     wsUsingFallback.value = false
 
-    // Connect WebSocket for real-time updates
-    connectPortfolioTrainingWebSocket(sessionId)
+    // Connect SSE for real-time updates
+    connectPortfolioTrainingSSE(sessionId)
   } catch (error) {
     console.error('Failed to start training:', error)
     ElMessage.error('启动训练失败')
@@ -1541,7 +1541,7 @@ const startTraining = async () => {
 const stopTraining = async () => {
   if (!sessionId) return
 
-  // Close WebSocket connection
+  // Close SSE connection
   if (trainingWs.value) {
     trainingWs.value.close()
     trainingWs.value = null
@@ -1568,7 +1568,7 @@ const startStatusPolling = () => {
   }
 
   wsUsingFallback.value = true
-  addLog('info', 'WebSocket 连接失败，切换到轮询模式')
+  addLog('info', 'SSE 连接失败，切换到轮询模式')
 
   statusInterval = setInterval(async () => {
     if (!sessionId) return
@@ -1590,16 +1590,16 @@ const startStatusPolling = () => {
 }
 
 /**
- * Connect to Portfolio Training WebSocket
+ * Connect to Portfolio Training SSE
  */
-const connectPortfolioTrainingWebSocket = (id) => {
-  trainingWs.value = createPortfolioTrainingWebSocket(id, {
+const connectPortfolioTrainingSSE = (id) => {
+  trainingWs.value = createPortfolioSSE(id, {
     onOpen: () => {
-      console.log('[Portfolio Training] WebSocket connected')
+      console.log('[Portfolio Training] SSE connected')
       wsConnected.value = true
       wsReconnectAttempts.value = 0
       wsUsingFallback.value = false
-      addLog('success', 'WebSocket 已连接，实时训练中...')
+      addLog('success', 'SSE 已连接，实时训练中...')
 
       // Stop fallback polling if running
       if (statusInterval) {
@@ -1611,25 +1611,25 @@ const connectPortfolioTrainingWebSocket = (id) => {
       handleTrainingMessage(data)
     },
     onComplete: (data) => {
-      console.log('[Portfolio Training] WebSocket complete:', data)
+      console.log('[Portfolio Training] SSE complete:', data)
       wsConnected.value = false
       handleTrainingComplete(data)
     },
     onError: (error) => {
-      console.error('[Portfolio Training] WebSocket error:', error)
+      console.error('[Portfolio Training] SSE error:', error)
       wsConnected.value = false
-      addLog('error', `WebSocket 错误: ${error.message || '未知错误'}`)
+      addLog('error', `SSE 错误: ${error.message || '未知错误'}`)
     },
     onClose: (event) => {
-      console.log('[Portfolio Training] WebSocket closed:', event.code, event.reason)
+      console.log('[Portfolio Training] SSE closed:', event.code, event.reason)
       wsConnected.value = false
       if (isTraining.value) {
-        addLog('warning', 'WebSocket 连接断开，尝试重连...')
+        addLog('warning', 'SSE 连接断开，尝试重连...')
       }
     },
     onReconnecting: (attempt, maxAttempts) => {
       wsReconnectAttempts.value = attempt
-      addLog('warning', `WebSocket 重连中 (${attempt}/${maxAttempts})...`)
+      addLog('warning', `SSE 重连中 (${attempt}/${maxAttempts})...`)
       if (attempt >= 3 && !statusInterval) {
         // Start fallback polling after multiple failed reconnect attempts
         startStatusPolling()
@@ -1639,8 +1639,8 @@ const connectPortfolioTrainingWebSocket = (id) => {
 }
 
 /**
- * Handle WebSocket progress messages
- * @param {Object} data - Progress data from WebSocket
+ * Handle SSE progress messages
+ * @param {Object} data - Progress data from SSE
  */
 const handleTrainingMessage = (data) => {
   // Update session status
@@ -1666,13 +1666,13 @@ const handleTrainingMessage = (data) => {
 }
 
 /**
- * Handle training completion via WebSocket
+ * Handle training completion via SSE
  * @param {Object} data - Completion data
  */
 const handleTrainingComplete = (data) => {
   isTraining.value = false
 
-  // Close WebSocket
+  // Close SSE
   if (trainingWs.value) {
     trainingWs.value.close()
     trainingWs.value = null
@@ -2058,7 +2058,7 @@ onUnmounted(() => {
   margin-top: 4px;
 }
 
-/* WebSocket connection status indicator */
+/* SSE connection status indicator */
 .connection-status {
   display: flex;
   align-items: center;

@@ -3,7 +3,6 @@
  */
 
 import axios from 'axios'
-import { WebSocketManager } from '../utils/websocket-manager'
 
 const api = axios.create({
     baseURL: '/api',
@@ -55,41 +54,6 @@ export const tuningApi = {
         return api.post(`/tuning/sessions/${id}/apply-best`, { profile_id: profileId })
     },
     recoverSessions: () => api.post('/tuning/sessions/recover'),
-}
-
-// Tuning WebSocket connection (legacy - deprecated, use createTuningSSE instead)
-export const createTuningWebSocket = (sessionId, callbacks = {}) => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${protocol}//${window.location.host}/api/tuning/ws/${sessionId}`
-
-    const manager = new WebSocketManager({
-        url,
-        sessionId,
-        callbacks: {
-            onOpen: callbacks.onOpen,
-            onProgress: callbacks.onProgress,
-            onBacktestComplete: callbacks.onBacktestComplete,
-            onRoundComplete: callbacks.onRoundComplete,
-            onRoundDetail: callbacks.onRoundDetail,
-            onJudging: callbacks.onJudging,
-            onJudgeResult: callbacks.onJudgeResult,
-            onComplete: callbacks.onComplete,
-            onError: callbacks.onError,
-            onClose: callbacks.onClose,
-            onReconnecting: callbacks.onReconnecting,
-            onVisibilityChange: callbacks.onVisibilityChange,
-            onMessage: callbacks.onMessage,
-            onStale: callbacks.onStale  // 添加 stale 检测回调
-        },
-        maxReconnectAttempts: 10,
-        reconnectDelay: 1000,
-        heartbeatTimeout: 30000,
-        staleTimeout: 60000,  // 60秒无活动则标记为 stale
-        cursorStorageKey: `tuning_ws_cursor_${sessionId}`  // Session 级别的光标持久化
-    })
-
-    manager.connect()
-    return manager
 }
 
 // Tuning SSE connection - uses EventSource for Server-Sent Events

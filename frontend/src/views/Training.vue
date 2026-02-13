@@ -797,8 +797,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { View, Delete, VideoPlay, TrendCharts } from '@element-plus/icons-vue'
-import { trainingApi, createTrainingWebSocket, dataApi, modelsApi } from '../api/index'
-import { WebSocketManager } from '../utils/websocket-manager'
+import { trainingApi, createTrainingSSE, dataApi, modelsApi } from '../api/index'
 
 const router = useRouter()
 
@@ -2797,15 +2796,15 @@ const startTraining = async () => {
 
     currentSessionId.value = result.session_id
 
-    // Reset WebSocket state
+    // Reset SSE state
     wsReconnectAttempts.value = 0
     wsConnected.value = false
     wsUsingFallback.value = false
 
-    // Connect WebSocket for real-time updates
-    createTrainingWebSocket(result.session_id, {
+    // Connect SSE for real-time updates
+    createTrainingSSE(result.session_id, {
       onOpen: () => {
-        console.log('[Training] WebSocket connected')
+        console.log('[Training] SSE connected')
         wsConnected.value = true
         wsReconnectAttempts.value = 0
         wsUsingFallback.value = false
@@ -2814,21 +2813,21 @@ const startTraining = async () => {
         handleTrainingMessage(data)
       },
       onComplete: (data) => {
-        console.log('[Training] WebSocket complete:', data)
+        console.log('[Training] SSE complete:', data)
         wsConnected.value = false
         handleTrainingComplete(data)
       },
       onError: (error) => {
-        console.error('[Training] WebSocket error:', error)
+        console.error('[Training] SSE error:', error)
         wsConnected.value = false
       },
       onClose: (event) => {
-        console.log('[Training] WebSocket closed:', event.code, event.reason)
+        console.log('[Training] SSE closed:', event.code, event.reason)
         wsConnected.value = false
       },
       onReconnecting: (attempt, maxAttempts) => {
         wsReconnectAttempts.value = attempt
-        console.log(`[Training] WebSocket reconnecting: ${attempt}/${maxAttempts}`)
+        console.log(`[Training] SSE reconnecting: ${attempt}/${maxAttempts}`)
       }
     })
 

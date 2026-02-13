@@ -612,7 +612,7 @@ import {
   Top, Bottom, Minus, SuccessFilled, CircleClose, InfoFilled,
   ArrowDown, ArrowRight
 } from '@element-plus/icons-vue'
-import { validationApi, modelsApi, dataApi, llmApi, createValidationWebSocket } from '../api/index'
+import { validationApi, modelsApi, dataApi, llmApi, createValidationSSE } from '../api/index'
 import LlmProfileDialog from '../components/LlmProfileDialog.vue'
 
 // Configuration
@@ -968,8 +968,8 @@ const startLlmValidation = async () => {
     validationSessionId.value = result.session_id
     showValidationProgress.value = true
 
-    // 连接WebSocket
-    connectValidationWebSocket(result.session_id)
+    // 连接SSE
+    connectValidationSSE(result.session_id)
 
     ElMessage.success('LLM验证已启动')
   } catch (e) {
@@ -978,8 +978,8 @@ const startLlmValidation = async () => {
   }
 }
 
-const connectValidationWebSocket = (sessionId) => {
-  validationWebSocket.value = createValidationWebSocket(sessionId, {
+const connectValidationSSE = (sessionId) => {
+  validationWebSocket.value = createValidationSSE(sessionId, {
     onProgress: (data) => {
       validationProgress.value = {
         ...validationProgress.value,
@@ -1018,8 +1018,8 @@ const connectValidationWebSocket = (sessionId) => {
       ElMessage.success('LLM验证完成')
     },
     onError: (error) => {
-      console.error('Validation WebSocket error:', error)
-      ElMessage.error('WebSocket连接错误')
+      console.error('Validation SSE error:', error)
+      ElMessage.error('SSE连接错误')
     },
     onClose: () => {
       llmValidating.value = false
