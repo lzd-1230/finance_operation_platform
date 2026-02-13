@@ -182,6 +182,15 @@ def build_prompt(task: Dict[str, Any]) -> str:
    - 在 frontend/ 目录下工作
    - 运行 npm run lint 检查代码质量
    - 修复所有 lint 错误
+   - 【重要】完成前端功能实现后，必须使用 Chrome DevTools MCP 进行真实浏览器功能测试：
+     a. 先确保后端和前端服务已启动（后端 8000 端口，前端 5000 端口）
+     b. 使用 chrome-devtools 的 navigate_page 导航到相关页面
+     c. 使用 take_snapshot 获取页面快照，确认页面正常加载、无白屏
+     d. 使用 list_console_messages(types=["error"]) 检查控制台无报错
+     e. 如果涉及表单/按钮交互，使用 fill、click、wait_for 测试关键用户流程
+     f. 使用 list_network_requests 验证 API 调用正常
+     g. 使用 take_screenshot 保存关键页面截图作为验证证据
+     h. 详细测试指南参考: .claude/long-running/CHROME_MCP_TESTING.md
 
 4. 对于 git 操作：
    - 在项目根目录执行
@@ -194,13 +203,14 @@ def build_prompt(task: Dict[str, Any]) -> str:
    - 展示关键代码片段（如果有）
 
 工作流程：
-1. 仔细阅读验收标准和验证步骤"F:\file_sum\python\Reinforcement-Learning-in-Finance_Minimal-implementation\.claude\long-running"
+1. 仔细阅读验收标准和验证步骤，参考 ".claude/long-running" 目录下的文档
 2. 查看相关文件
 3. 实现功能
 4. 编写/更新测试
 5. 运行测试（pytest 或 npm run lint）
 6. 修复所有测试错误
-7. 提交代码
+7. 如果涉及前端改动，使用 Chrome DevTools MCP 在真实浏览器中验证功能（导航页面、检查控制台错误、验证交互流程、截图留证）
+8. 提交代码
 
 请现在开始工作，完成后在回复末尾包含"任务已完成"这四个字。"""
 
@@ -211,7 +221,11 @@ class StreamOutputHandler:
     """File-only output handler with buffered writes - optimized for real-time output."""
 
     def __init__(
-        self, file_path: str, buffer_size: int = 5, flush_interval: float = 0.1, enable_terminal: bool = False
+        self,
+        file_path: str,
+        buffer_size: int = 5,
+        flush_interval: float = 0.1,
+        enable_terminal: bool = False,
     ):
         r"""
         Args:
@@ -333,7 +347,12 @@ def check_task_completed(output: str) -> bool:
 
 
 def run_claude_task(
-    node_exe: str, cli_js: str, prompt: str, output_file: str, working_dir: str, enable_terminal: bool = False
+    node_exe: str,
+    cli_js: str,
+    prompt: str,
+    output_file: str,
+    working_dir: str,
+    enable_terminal: bool = False,
 ) -> Tuple[int, str]:
     """
     使用 subprocess.Popen 调用 Claude，使用 stream-json 格式
