@@ -415,6 +415,15 @@ async def start_tuning(request: TuningRequest):
     调优流程使用 asyncio.create_task 在后台异步运行，
     不会阻塞 FastAPI 主事件循环或其他 API 请求。
     """
+    # Debug: Log incoming request for 422 diagnosis
+    print(f"[Tuning] Received start request:")
+    print(f"  - backtest_profile_id: {request.backtest_profile_id}")
+    print(f"  - test_cases count: {len(request.test_cases)}")
+    print(f"  - max_rounds: {request.max_rounds}")
+    print(f"  - judge_config: {request.judge_config}")
+    print(f"  - initial_balance: {request.initial_balance}")
+    print(f"  - seq_length: {request.seq_length}")
+
     session_mgr = get_tuning_session_manager()
 
     # Check if another session is running
@@ -427,6 +436,13 @@ async def start_tuning(request: TuningRequest):
                 "message": f"已有调优会话正在运行: {running_id}",
                 "running_session_id": running_id,
             },
+        )
+
+    # Validate backtest_profile_id before loading
+    if not request.backtest_profile_id or not request.backtest_profile_id.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="backtest_profile_id cannot be empty"
         )
 
     # Load backtest profile
@@ -1199,11 +1215,15 @@ class PushOutputRequest(BaseModel):
 
 
 @router.post("/push-output")
+@router.post("")  # Also accept empty path for compatibility
 async def push_output(request: PushOutputRequest):
     """Push output data to a tuning session.
 
     This endpoint allows external processes to push output data to a session,
     which will be distributed to connected clients via SSE/WebSocket.
+
+    Note: The full path is /api/tuning/push-output. If you're calling /api/push-output
+    and getting 404, update your client to use the correct path.
 
     Args:
         request: PushOutputRequest containing session_id, event_type, and data
@@ -1213,6 +1233,9 @@ async def push_output(request: PushOutputRequest):
     """
     session_mgr = get_tuning_session_manager()
     event_bus = get_event_bus()
+
+    # Debug: Log the push-output call
+    print(f"[PushOutput] Received push-output request: session={request.session_id}, type={request.event_type}")
 
     # Create event data
     event_data = {
@@ -1242,4 +1265,5 @@ async def push_output(request: PushOutputRequest):
         "event_type": request.event_type,
         "message": "Output pushed successfully"
     }
+
 

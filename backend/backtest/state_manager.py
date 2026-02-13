@@ -663,9 +663,10 @@ class BacktestStateManager:
                 # 锁不是由当前进程持有的，忽略
                 return True
 
-        # 重试删除锁文件（Windows 上可能因为文件句柄未关闭而失败）
-        max_retries = 5
-        retry_delay = 0.2  # 200ms
+        # Windows 上文件删除可能因为句柄未关闭而失败
+        # 使用指数退避重试，最多 10 次
+        max_retries = 10
+        base_delay = 0.05  # 50ms base delay
 
         for attempt in range(max_retries):
             try:
@@ -677,21 +678,25 @@ class BacktestStateManager:
                 return True
             except PermissionError as e:
                 # Windows: 文件可能被其他进程或句柄占用
+                # 指数退避重试
                 if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
+                    delay = base_delay * (2 ** min(attempt, 4))  # 最多 800ms
+                    time.sleep(delay)
                     continue
-                print(f"[BacktestStateManager] Failed to release lock {session_id} after {max_retries} retries: {e}")
-                # 在 Windows 上，如果删除失败，尝试静默忽略
-                # 因为锁文件最终会被清理任务清理
+                # 最后一次仍失败，静默忽略
+                # 锁文件会被定期清理任务清理
+                print(f"[BacktestStateManager] Lock release failed after {max_retries} retries, will be cleaned later: {lock_path.name}")
                 return True  # 返回 True 以避免阻塞会话
             except OSError as e:
                 # 处理其他 OS 错误（如 WinError 32）
-                if sys.platform == 'win32' and e.winerror == 32:
+                if sys.platform == 'win32' and hasattr(e, 'winerror') and e.winerror == 32:
                     # WinError 32: 另一个进程仍在使用该文件
                     if attempt < max_retries - 1:
-                        time.sleep(retry_delay)
+                        delay = base_delay * (2 ** min(attempt, 4))
+                        time.sleep(delay)
                         continue
-                    print(f"[BacktestStateManager] Lock file in use by another process: {lock_path}")
+                    # 最终失败，静默忽略
+                    print(f"[BacktestStateManager] Lock file in use (WinError 32), will be cleaned later: {lock_path.name}")
                     return True  # 返回 True 以避免阻塞会话
                 print(f"[BacktestStateManager] OS error releasing lock {session_id}: {e}")
                 return False
