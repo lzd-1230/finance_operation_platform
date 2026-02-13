@@ -1,0 +1,10 @@
+{
+  "id": "b64aaddf",
+  "name": "deepseekV3.2 thinking",
+  "description": "",
+  "api_base_url": "https://api.deepseek.com",
+  "model": "deepseek-reasoner",
+  "temperature": 0.1,
+  "include_history_days": 60,
+  "api_key": "sk-5e7015fd6b4d4e87b49ddf9e5a2f1c43"
+}

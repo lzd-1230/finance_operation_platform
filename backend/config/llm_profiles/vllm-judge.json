@@ -1,0 +1,12 @@
+{
+  "id": "vllm-judge",
+  "name": "vLLM Judge (Qwen-Coder-Next)",
+  "description": "vLLM 本地部署的 Judge LLM，用于 Prompt Tuning 评分和优化建议",
+  "api_base_url": "http://gpu-new.myslab.site:8000/v1",
+  "model": "Qwen3-Coder-Next",
+  "temperature": 0.2,
+  "include_history_days": 30,
+  "api_key": "Token-123!!",
+  "max_tokens": 16384,
+  "notes": "用于 Prompt Tuning 的 Judge LLM，需要高 token 输出以生成完整的优化 prompt"
+}

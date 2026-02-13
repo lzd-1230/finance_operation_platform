@@ -1,0 +1,1685 @@
+"""
+PPO (Proximal Policy Optimization) Agent implementation.
+"""
+
+import os
+import sys
+from typing import Optional, Callable, Dict, Any, List
+import torch
+import torch.nn as nn
+import numpy as np
+
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.config import TrainingConfig, ModelConfig
+from models.networks import ActorCritic, ContinuousActorCritic
+from agents.buffer import RolloutBuffer
+from models.losses import ReturnPredictionLoss, ReturnPredictionFocalLoss
+
+
+# Device configuration
+def get_device() -> torch.device:
+    """Get available device (CUDA if available, else CPU)."""
+    if torch.cuda.is_available():
+        device = torch.device('cuda')
+        torch.cuda.empty_cache()
+        print(f"Device: {torch.cuda.get_device_name(device)}")
+    else:
+        device = torch.device('cpu')
+        print("Device: CPU")
+    return device
+
+
+class TrainingCallback:
+    """Base class for training callbacks."""
+    
+    def on_step(self, step: int, info: Dict[str, Any]) -> None:
+        """Called after each environment step."""
+        pass
+    
+    def on_update(self, metrics: Dict[str, float]) -> None:
+        """Called after each policy update."""
+        pass
+    
+    def on_episode_end(self, episode: int, total_reward: float) -> None:
+        """Called at the end of each episode."""
+        pass
+
+
+class PPOAgent:
+    """
+    Proximal Policy Optimization agent.
+    
+    Implements the PPO-Clip algorithm for discrete action spaces.
+    """
+    
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int = 21,
+        training_config: Optional[TrainingConfig] = None,
+        model_config: Optional[ModelConfig] = None,
+        device: Optional[torch.device] = None,
+        continuous: bool = False,
+        return_prediction_config = None
+    ):
+        """
+        Initialize PPO agent.
+
+        Args:
+            state_dim: Dimension of state space
+            action_dim: Number of discrete actions (ignored if continuous=True)
+            training_config: Training hyperparameters
+            model_config: Model architecture configuration
+            device: Torch device
+            continuous: Use continuous action space [-1, 1]
+            return_prediction_config: Optional ReturnPredictionConfig for auxiliary task
+        """
+        self.training_config = training_config or TrainingConfig()
+        self.model_config = model_config or ModelConfig()
+        self.model_config = model_config or ModelConfig()
+        self.device = device or get_device()
+        self.state_dim = state_dim
+        self.feature_names = None  # To be set by training process
+        self._partial_load_warning = False  # Flag for partial weight loading
+
+        # Return Prediction Auxiliary Task settings
+        self.return_prediction_config = return_prediction_config
+        self.use_return_prediction = return_prediction_config is not None and return_prediction_config.enabled
+        if self.use_return_prediction:
+            self.return_pred_horizons = return_prediction_config.horizons
+            aux_loss_type = getattr(return_prediction_config, 'aux_loss_type', 'bce')
+            self.return_pred_aux_loss_type = str(aux_loss_type).lower()
+            if self.return_pred_aux_loss_type == 'focal':
+                self.return_pred_loss_fn = ReturnPredictionFocalLoss(
+                    horizons=return_prediction_config.horizons,
+                    horizon_weights=return_prediction_config.horizon_weights,
+                    gamma=getattr(return_prediction_config, 'focal_gamma', 2.0),
+                    alpha_mode=getattr(return_prediction_config, 'focal_alpha_mode', 'auto'),
+                    alpha=getattr(return_prediction_config, 'focal_alpha', 0.25)
+                )
+            else:
+                self.return_pred_loss_fn = ReturnPredictionLoss(
+                    horizons=return_prediction_config.horizons,
+                    horizon_weights=return_prediction_config.horizon_weights
+                )
+            self.return_pred_initial_weight = return_prediction_config.loss_weight_initial
+            self.return_pred_final_weight = return_prediction_config.loss_weight_final
+            self.return_pred_aux_weight_min = getattr(return_prediction_config, 'aux_weight_min', 0.05)
+            self.return_pred_training_stage = getattr(return_prediction_config, 'training_stage', 'two_stage')
+            self.return_pred_stage1_steps = int(getattr(return_prediction_config, 'stage1_steps', 20000))
+            self.return_pred_stage1_policy_coef = float(getattr(return_prediction_config, 'stage1_policy_coef', 0.0))
+            self.return_pred_stage1_freeze_critic = bool(getattr(return_prediction_config, 'stage1_freeze_critic', True))
+        else:
+            self.return_pred_horizons = ()
+            self.return_pred_loss_fn = None
+            self.return_pred_aux_loss_type = 'bce'
+            self.return_pred_aux_weight_min = 0.0
+            self.return_pred_training_stage = 'joint'
+            self.return_pred_stage1_steps = 0
+            self.return_pred_stage1_policy_coef = 1.0
+            self.return_pred_stage1_freeze_critic = False
+
+        # Extract hyperparameters
+        self.gamma = self.training_config.gamma
+        self.eps_clip = self.training_config.eps_clip
+        self.K_epochs = self.training_config.K_epochs
+
+        # MHV (Multi-Head Value) settings
+        self.use_mhv = getattr(self.training_config, 'use_mhv', False)
+        self.num_value_heads = getattr(self.training_config, 'num_value_heads', 5) if self.use_mhv else 1
+        self.value_head_weights = getattr(self.training_config, 'value_head_weights', (1.0, 0.5, 5.0, 0.3, 1.0))
+        self.mhv_head_names = getattr(self.training_config, 'mhv_head_names', ("Return", "Risk", "Alpha", "Efficiency", "Cost"))
+
+        # Initialize buffer with MHV support and return prediction support
+        self.buffer = RolloutBuffer(
+            num_reward_components=self.num_value_heads if self.use_mhv else 0,
+            store_return_targets=self.use_return_prediction
+        )
+        
+        # Initialize PER buffer if enabled
+        self.use_per = self.training_config.use_per
+        if self.use_per:
+            from agents.priority_buffer import PrioritizedReplayBuffer
+            self.per_buffer = PrioritizedReplayBuffer(
+                capacity=self.training_config.per_capacity,
+                alpha=self.training_config.per_alpha,
+                beta=self.training_config.per_beta
+            )
+        self.per_batch_size = self.training_config.per_batch_size
+        
+        # Large Buffer Mode settings
+        self.large_buffer_mode = getattr(self.training_config, 'large_buffer_mode', False)
+        self.buffer_size = getattr(self.training_config, 'buffer_size', 2048)
+        self.mini_batch_size = getattr(self.training_config, 'mini_batch_size', 64)
+        self.use_gae = getattr(self.training_config, 'use_gae', True)
+        self.gae_lambda = getattr(self.training_config, 'gae_lambda', 0.95)
+        self.normalize_advantage = getattr(self.training_config, 'normalize_advantage', True)
+        
+        # Store continuous mode flag
+        self.continuous = continuous
+        
+        # Initialize networks based on action space type
+        if continuous:
+            # Continuous action space: output single value in [-1, 1]
+            self.policy = ContinuousActorCritic(
+                state_dim,
+                hidden_dim=self.model_config.hidden_dim,
+                num_residual_lstm=self.model_config.residual_num_lstm,
+                num_residual_fc=self.model_config.residual_num_fc,
+                dropout=self.model_config.dropout,
+                architecture=self.model_config.architecture,
+                seq_len=getattr(self.model_config, 'seq_len', 10),
+                n_heads=self.model_config.n_heads,
+                d_ff=self.model_config.d_ff,
+                e_layers=self.model_config.e_layers,
+                init_log_std=getattr(self.model_config, 'init_log_std', -0.7),
+                num_value_heads=self.num_value_heads,
+                value_head_weights=self.value_head_weights,
+                use_return_prediction=self.use_return_prediction,
+                return_pred_horizons=self.return_pred_horizons if self.use_return_prediction else (1, 5, 10)
+            ).to(self.device)
+
+            # 分离的优化器：actor 和 critic 使用独立的学习率
+            self.optimizer_actor = torch.optim.Adam(
+                self.policy.get_actor_parameters(),
+                lr=self.training_config.lr_actor
+            )
+            self.optimizer_critic = torch.optim.Adam(
+                self.policy.get_critic_parameters(),
+                lr=self.training_config.lr_critic
+            )
+
+            # Old policy for PPO update
+            self.policy_old = ContinuousActorCritic(
+                state_dim,
+                hidden_dim=self.model_config.hidden_dim,
+                num_residual_lstm=self.model_config.residual_num_lstm,
+                num_residual_fc=self.model_config.residual_num_fc,
+                dropout=self.model_config.dropout,
+                architecture=self.model_config.architecture,
+                seq_len=getattr(self.model_config, 'seq_len', 10),
+                n_heads=self.model_config.n_heads,
+                d_ff=self.model_config.d_ff,
+                e_layers=self.model_config.e_layers,
+                init_log_std=getattr(self.model_config, 'init_log_std', -0.7),
+                num_value_heads=self.num_value_heads,
+                value_head_weights=self.value_head_weights,
+                use_return_prediction=self.use_return_prediction,
+                return_pred_horizons=self.return_pred_horizons if self.use_return_prediction else (1, 5, 10)
+            ).to(self.device)
+            self.policy_old.load_state_dict(self.policy.state_dict())
+        else:
+            # Discrete action space: original implementation
+            self.policy = ActorCritic(
+                state_dim,
+                action_dim,
+                hidden_dim=self.model_config.hidden_dim,
+                num_residual_lstm=self.model_config.residual_num_lstm,
+                num_residual_fc=self.model_config.residual_num_fc,
+                dropout=self.model_config.dropout_lstm
+            ).to(self.device)
+            
+            # Optimizer
+            self.optimizer = torch.optim.Adam([
+                {'params': self.policy.actor.parameters(), 'lr': self.training_config.lr_actor},
+                {'params': self.policy.critic.parameters(), 'lr': self.training_config.lr_critic}
+            ])
+            
+            # Old policy for PPO update
+            self.policy_old = ActorCritic(
+                state_dim,
+                action_dim,
+                hidden_dim=self.model_config.hidden_dim,
+                num_residual_lstm=self.model_config.residual_num_lstm,
+                num_residual_fc=self.model_config.residual_num_fc,
+                dropout=self.model_config.dropout_lstm
+            ).to(self.device)
+            self.policy_old.load_state_dict(self.policy.state_dict())
+        
+        # Loss function
+        self.MseLoss = nn.MSELoss(reduction='none')  # Changed for PER weighting
+        
+        # Callbacks
+        self.callbacks: List[TrainingCallback] = []
+        
+        # Training state
+        self.total_steps = 0
+        self.total_updates = 0
+    
+    def add_callback(self, callback: TrainingCallback) -> None:
+        """Add a training callback."""
+        self.callbacks.append(callback)
+    
+    def select_action(self, state: np.ndarray, deterministic: bool = False, return_dist: bool = False):
+        """
+        Select action using current policy.
+        
+        Args:
+            state: Current state (numpy array)
+            deterministic: If True, use greedy action selection (for backtest/evaluation)
+            
+        Returns:
+            Selected action (int for discrete, float for continuous)
+            If return_dist is True, returns (action, dist_params_dict)
+        """
+        # Set model mode
+        if deterministic:
+            self.policy_old.eval()  # Disable dropout for consistent results
+        
+        with torch.no_grad():
+            state_tensor = torch.FloatTensor(state).to(self.device)
+            
+            # Handle state dimensions
+            if state_tensor.dim() == 2:
+                state_tensor = state_tensor.unsqueeze(0)  # Add batch dimension
+            
+            action, action_logprob, state_val = self.policy_old.act(state_tensor, deterministic=deterministic)
+            
+            dist_params = None
+            if return_dist:
+                if self.continuous:
+                    # For continuous, mu is the mean
+                    mu, _ = self.policy_old.get_action_mean_std(state_tensor)
+                else:
+                    # For discrete, mu is the probability distribution
+                    # ActorCritic.actor returns softmax probabilities
+                    mu = self.policy_old.actor(state_tensor)
+                
+                dist_params = {
+                    'log_prob': action_logprob.item(),
+                    'mu': mu.cpu().numpy(), 
+                    'state_val': state_val.item()
+                }
+        
+        # Restore training mode
+        if deterministic:
+            self.policy_old.train()
+        
+        # Only store in buffer during training (non-deterministic mode)
+        if not deterministic:
+            self.buffer.states.append(state_tensor)
+            self.buffer.actions.append(action)
+            self.buffer.logprobs.append(action_logprob)
+            self.buffer.state_values.append(state_val)
+        
+        # Return appropriate type based on action space
+        if self.continuous:
+            # Continuous: return float in [-1, 1]
+            result = action.squeeze().item()
+        else:
+            # Discrete: return integer action
+            result = action.item()
+            
+        if return_dist:
+            return result, dist_params
+        return result
+
+    def get_action_prob_from_mu(self, mu, n):
+        """
+        Sample n actions from the distribution defined by mu for Reward Machine optimization.
+        """
+        # Ensure mu is tensor
+        if not isinstance(mu, torch.Tensor):
+            mu = torch.FloatTensor(mu).to(self.device)
+            
+        if self.continuous:
+            # mu is mean. Std comes from current policy log_std.
+            clamped_log_std = torch.clamp(self.policy.log_std, self.policy.min_log_std, self.policy.max_log_std)
+            std = clamped_log_std.exp().expand_as(mu)
+            
+            dist = torch.distributions.Normal(mu, std)
+            actions = dist.sample((n,)) 
+            # actions shape: [n, batch(1), action_dim] -> squeeze batch if 1
+            if actions.dim() == 3 and actions.shape[1] == 1:
+                actions = actions.squeeze(1)
+                
+            log_probs = dist.log_prob(actions).sum(dim=-1)
+            
+            return actions, log_probs
+        else:
+            # mu is probabilities
+            dist = torch.distributions.Categorical(probs=mu)
+            actions = dist.sample((n,))
+            log_probs = dist.log_prob(actions)
+            # For discrete, actions are just indices [n]
+            # If reward model expects embeddings, we might need OneHot or similar? 
+            # But Reference Reward Function handles index input?
+            # Reference `Reward.forward` uses `ActionEncoder` -> `nn.Linear(input_dim)`.
+            # If input_dim is 1 (discrete action index), it expects float input like [Index].
+            if actions.dim() == 1:
+                actions = actions.unsqueeze(-1).float()
+            
+            return actions, log_probs
+    
+    def store_reward(self, reward: float, done: bool, reward_components: np.ndarray = None,
+                     return_targets: np.ndarray = None, return_masks: np.ndarray = None) -> None:
+        """
+        Store reward and terminal flag.
+
+        Args:
+            reward: Reward received (total)
+            done: Whether episode ended
+            reward_components: Optional array of individual reward components for MHV
+            return_targets: Optional array of return prediction targets
+            return_masks: Optional array of return prediction masks
+        """
+        self.buffer.rewards.append(reward)
+        self.buffer.is_terminals.append(done)
+
+        # MHV: Store reward components if provided and MHV is enabled
+        if self.use_mhv and reward_components is not None:
+            self.buffer.reward_components.append(reward_components)
+
+        # Return Prediction: Store targets and masks if provided
+        if self.use_return_prediction and return_targets is not None:
+            self.buffer.return_targets.append(return_targets)
+            self.buffer.return_masks.append(return_masks if return_masks is not None else np.ones_like(return_targets))
+
+        # Track global step count for stage scheduling and aux weight schedule.
+        self.total_steps += 1
+
+    def _is_stage1_active(self) -> bool:
+        """Whether return-prediction is currently in Stage1 auxiliary-focused training."""
+        if not self.use_return_prediction:
+            return False
+
+        mode = str(self.return_pred_training_stage).lower()
+        if mode in ('stage1_aux',):
+            return True
+        if mode in ('stage2_joint', 'joint'):
+            return False
+        # Default two-stage behavior
+        return self.total_steps < max(0, self.return_pred_stage1_steps)
+
+    @staticmethod
+    def _compute_confusion_stats(pred_probs: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor, horizons: tuple):
+        """
+        Compute per-horizon confusion statistics with automatic threshold (max F1).
+        Returns dict of scalar metrics for logging.
+        """
+        metrics = {}
+        if pred_probs is None or targets is None or masks is None or pred_probs.numel() == 0:
+            return metrics
+
+        pred_np = pred_probs.detach().float().cpu().numpy()
+        tgt_np = targets.detach().float().cpu().numpy()
+        msk_np = masks.detach().float().cpu().numpy()
+
+        num_h = pred_np.shape[-1]
+        thresholds = np.arange(0.05, 1.0, 0.05)
+
+        for i in range(num_h):
+            h = horizons[i] if i < len(horizons) else i + 1
+            p = pred_np[..., i].reshape(-1)
+            t = tgt_np[..., i].reshape(-1)
+            m = msk_np[..., i].reshape(-1) > 0
+            if not np.any(m):
+                metrics[f'return_pred_threshold_h{h}'] = 0.5
+                metrics[f'return_pred_tp_h{h}'] = 0.0
+                metrics[f'return_pred_fp_h{h}'] = 0.0
+                metrics[f'return_pred_fn_h{h}'] = 0.0
+                metrics[f'return_pred_precision_h{h}'] = 0.0
+                metrics[f'return_pred_recall_h{h}'] = 0.0
+                metrics[f'return_pred_f1_h{h}'] = 0.0
+                continue
+
+            pv = p[m]
+            tv = t[m] >= 0.5
+
+            best = None
+            for thr in thresholds:
+                pred_pos = pv >= thr
+                tp = float(np.sum(pred_pos & tv))
+                fp = float(np.sum(pred_pos & (~tv)))
+                fn = float(np.sum((~pred_pos) & tv))
+                precision = tp / (tp + fp + 1e-8)
+                recall = tp / (tp + fn + 1e-8)
+                f1 = 2.0 * precision * recall / (precision + recall + 1e-8)
+
+                score = (f1, precision, recall, -abs(thr - 0.5))
+                if best is None or score > best['score']:
+                    best = {
+                        'score': score,
+                        'thr': float(thr),
+                        'tp': tp,
+                        'fp': fp,
+                        'fn': fn,
+                        'precision': float(precision),
+                        'recall': float(recall),
+                        'f1': float(f1)
+                    }
+
+            metrics[f'return_pred_threshold_h{h}'] = best['thr']
+            metrics[f'return_pred_tp_h{h}'] = best['tp']
+            metrics[f'return_pred_fp_h{h}'] = best['fp']
+            metrics[f'return_pred_fn_h{h}'] = best['fn']
+            metrics[f'return_pred_precision_h{h}'] = best['precision']
+            metrics[f'return_pred_recall_h{h}'] = best['recall']
+            metrics[f'return_pred_f1_h{h}'] = best['f1']
+        return metrics
+
+    def update(self) -> Dict[str, float]:
+        """
+        Perform PPO policy update.
+
+        Supports Multi-Head Value (MHV) when enabled:
+        - Each value head learns to predict its corresponding reward component
+        - Total value is the weighted sum of all heads
+        - Advantages are computed from total value for policy update
+
+        Returns:
+            Dictionary of training metrics
+        """
+        # Compute discounted returns
+        returns = self.buffer.compute_returns(self.gamma, self.device)
+
+        # ========== MHV: Compute component returns if enabled ==========
+        component_returns = None
+        if self.use_mhv and self.buffer.reward_components:
+            component_returns = self.buffer.compute_component_returns(self.gamma, self.device)
+            # Normalize each component's returns independently
+            if component_returns is not None:
+                component_returns_normalized = []
+                for i in range(component_returns.shape[1]):
+                    comp_ret = component_returns[:, i]
+                    comp_ret_norm = (comp_ret - comp_ret.mean()) / (comp_ret.std() + 1e-8)
+                    component_returns_normalized.append(comp_ret_norm)
+                component_returns_normalized = torch.stack(component_returns_normalized, dim=-1)
+        # ================================================================
+
+        # ========== Returns 归一化（解决 Critic Loss 过高问题）==========
+        returns_mean = returns.mean()
+        returns_std = returns.std() + 1e-8
+        returns_normalized = (returns - returns_mean) / returns_std
+        # ================================================================
+
+        # Get stored tensors
+        old_states, old_actions, old_logprobs, old_state_values = \
+            self.buffer.get_tensors(self.device)
+
+        # Compute advantages（使用归一化后的 returns）
+        advantages = returns_normalized.detach() - old_state_values.detach()
+
+        # ========== Advantage 归一化（与 FinRL 对齐）==========
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        # ======================================================
+
+        # Training metrics
+        total_loss = 0
+        policy_losses = []
+        value_losses = []
+        entropy_losses = []
+        return_pred_losses = []  # Return prediction auxiliary task losses
+        # MHV: Track individual head losses
+        head_losses_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
+
+        # Prepare return prediction targets if enabled
+        return_pred_targets = None
+        return_pred_masks = None
+        if self.use_return_prediction and self.buffer.return_targets:
+            return_pred_targets = torch.tensor(
+                np.array(self.buffer.return_targets), dtype=torch.float32, device=self.device
+            )
+            return_pred_masks = torch.tensor(
+                np.array(self.buffer.return_masks), dtype=torch.float32, device=self.device
+            )
+
+        stage1_active = self._is_stage1_active()
+        return_pred_stats_last = {}
+
+        # PPO epochs
+        for _ in range(self.K_epochs):
+            # Evaluate current policy
+            logprobs, state_values, dist_entropy = self.policy.evaluate(old_states, old_actions)
+            state_values = torch.squeeze(state_values)
+
+            # Compute ratios
+            ratios = torch.exp(logprobs - old_logprobs.detach())
+
+            # Surrogate losses
+            surr1 = ratios * advantages
+            surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * advantages
+
+            # Policy loss
+            policy_loss = -torch.min(surr1, surr2)
+
+            # ========== Value Loss: MHV vs Single Head ==========
+            if self.use_mhv and component_returns is not None and self.continuous:
+                # MHV mode: compute loss for each head separately
+                _, head_values = self.policy.get_multi_head_value(old_states)  # [batch, num_heads]
+
+                head_losses = []
+                for i in range(self.num_value_heads):
+                    head_value = head_values[:, i]
+                    head_target = component_returns_normalized[:, i]
+                    head_loss = self.MseLoss(head_value, head_target).mean()
+                    head_losses.append(head_loss)
+
+                    # Track for logging
+                    if i < len(self.mhv_head_names):
+                        head_losses_all[self.mhv_head_names[i]].append(head_loss.item())
+
+                # Total value loss = average of all head losses
+                value_loss = 0.5 * sum(head_losses) / len(head_losses)
+            else:
+                # Single head mode (original behavior)
+                value_loss = 0.5 * self.MseLoss(state_values, returns_normalized).mean()
+            # =====================================================
+
+            entropy_loss = -0.02 * dist_entropy  # Increased from 0.01 to prevent collapse
+
+            # ========== Return Prediction Auxiliary Loss ==========
+            return_pred_loss = torch.tensor(0.0, device=self.device)
+            if self.use_return_prediction and return_pred_targets is not None and self.continuous:
+                # Predict return classification logits using actor backbone
+                pred_logits = self.policy.predict_returns(old_states)
+                if pred_logits is not None:
+                    aux_loss = self.return_pred_loss_fn(
+                        pred_logits, return_pred_targets, return_pred_masks
+                    )
+                    if stage1_active:
+                        lambda_pred = 1.0
+                    else:
+                        lambda_pred = ReturnPredictionLoss.get_weight_schedule(
+                            self.total_steps,
+                            self.training_config.step_num * self.training_config.episode_num,
+                            initial_weight=self.return_pred_initial_weight,
+                            final_weight=self.return_pred_final_weight
+                        )
+                        lambda_pred = max(lambda_pred, self.return_pred_aux_weight_min)
+                    return_pred_loss = lambda_pred * aux_loss
+                    return_pred_losses.append(return_pred_loss.item())
+                    return_pred_stats_last = self._compute_confusion_stats(
+                        torch.sigmoid(pred_logits),
+                        return_pred_targets,
+                        return_pred_masks,
+                        self.return_pred_horizons
+                    )
+            # ======================================================
+
+            # 分离 actor 和 critic 的损失
+            if stage1_active:
+                actor_loss = self.return_pred_stage1_policy_coef * policy_loss.mean() + return_pred_loss
+            else:
+                actor_loss = policy_loss.mean() + return_pred_loss
+            critic_loss = value_loss + entropy_loss.mean()
+
+            # 分别更新 actor 和 critic
+            if self.continuous:
+                self.optimizer_actor.zero_grad()
+                if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                    self.optimizer_critic.zero_grad()
+
+                actor_loss.backward(retain_graph=not (stage1_active and self.return_pred_stage1_freeze_critic))
+                if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                    critic_loss.backward()
+                self.optimizer_actor.step()
+                if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                    self.optimizer_critic.step()
+                    loss = actor_loss + critic_loss  # For logging
+                else:
+                    loss = actor_loss
+            else:
+                # 离散动作空间使用原来的单一优化器
+                loss = actor_loss + critic_loss
+                self.optimizer.zero_grad()
+                loss.backward()
+                self.optimizer.step()
+
+            # Record metrics
+            policy_losses.append(policy_loss.mean().item())
+            value_losses.append(value_loss.item())
+            entropy_losses.append(entropy_loss.mean().item())
+            total_loss += loss.item()
+
+        # Update old policy
+        self.policy_old.load_state_dict(self.policy.state_dict())
+
+        # Clear buffer
+        self.buffer.clear()
+        
+        # Update counter
+        self.total_updates += 1
+
+        # Compute metrics
+        metrics = {
+            'total_loss': total_loss / self.K_epochs,
+            'policy_loss': np.mean(policy_losses),
+            'value_loss': np.mean(value_losses),
+            'entropy_loss': np.mean(entropy_losses),
+            'update_count': self.total_updates
+        }
+
+        # Return Prediction: Add auxiliary loss to metrics
+        if return_pred_losses:
+            metrics['return_pred_loss'] = np.mean(return_pred_losses)
+            metrics['return_pred_stage'] = 1.0 if stage1_active else 2.0
+            metrics.update(return_pred_stats_last)
+
+        # MHV: Add individual head losses to metrics
+        if self.use_mhv and head_losses_all:
+            for head_name, losses in head_losses_all.items():
+                if losses:
+                    metrics[f'head_loss_{head_name}'] = np.mean(losses)
+
+        # Notify callbacks
+        for callback in self.callbacks:
+            callback.on_update(metrics)
+
+        return metrics
+    
+    def should_update(self) -> bool:
+        """Check if agent should update policy."""
+        if self.large_buffer_mode:
+            return len(self.buffer) >= self.buffer_size
+        else:
+            return len(self.buffer) >= self.training_config.update_num
+            
+    def perform_update(self, stage: Optional[str] = None) -> Dict[str, float]:
+        """
+        Perform update based on configuration and requested training stage.
+
+        Args:
+            stage: Optional explicit stage selector: "stage1" (aux-only) | "stage2" (RL).
+        """
+        normalized_stage = (stage or "").strip().lower()
+        if normalized_stage == 'stage1':
+            return self.update_aux_only()
+
+        if self.large_buffer_mode:
+            return self.update_large_buffer()
+        elif self.use_per:
+            # Use Prioritized Experience Replay
+            metrics = self.update_with_per()
+            # Clear standard buffer to track steps for next update and prevent memory leak
+            self.buffer.clear()
+            return metrics
+        else:
+            return self.update()
+
+    def update_aux_only(self) -> Dict[str, float]:
+        """
+        Stage1 auxiliary-only update.
+
+        Only trains actor backbone + return prediction head, without PPO policy/value losses.
+        """
+        if not self.use_return_prediction or not self.continuous:
+            self.buffer.clear()
+            self.total_updates += 1
+            return {
+                'total_loss': 0.0,
+                'return_pred_loss': 0.0,
+                'policy_loss': None,
+                'value_loss': None,
+                'entropy_loss': None,
+                'return_pred_stage': 1.0,
+                'update_count': self.total_updates
+            }
+
+        if not self.buffer.return_targets:
+            self.buffer.clear()
+            self.total_updates += 1
+            return {
+                'total_loss': 0.0,
+                'return_pred_loss': 0.0,
+                'policy_loss': None,
+                'value_loss': None,
+                'entropy_loss': None,
+                'return_pred_stage': 1.0,
+                'update_count': self.total_updates
+            }
+
+        old_states, _, _, _ = self.buffer.get_tensors(self.device)
+        if old_states.dim() == 2:
+            old_states = old_states.unsqueeze(0)
+        elif old_states.dim() == 1:
+            old_states = old_states.unsqueeze(0).unsqueeze(0)
+
+        return_pred_targets = torch.tensor(
+            np.array(self.buffer.return_targets), dtype=torch.float32, device=self.device
+        )
+        return_pred_masks = torch.tensor(
+            np.array(self.buffer.return_masks), dtype=torch.float32, device=self.device
+        )
+        if return_pred_targets.dim() == 1:
+            return_pred_targets = return_pred_targets.unsqueeze(0)
+            return_pred_masks = return_pred_masks.unsqueeze(0)
+
+        # Keep mini-batch memory behavior consistent with large buffer mode.
+        effective_mini_batch = min(self.mini_batch_size, 512) if self.large_buffer_mode else len(self.buffer)
+        loss_values = []
+        stats_accum = []
+
+        for _ in range(self.K_epochs):
+            if self.large_buffer_mode:
+                batches = self.buffer.get_mini_batches(effective_mini_batch, self.device)
+            else:
+                # Build one full-batch iterator compatible with mini-batch logic.
+                full_indices = np.arange(len(self.buffer))
+                batches = [(
+                    old_states,
+                    None,
+                    None,
+                    None,
+                    full_indices
+                )]
+
+            for batch in batches:
+                states = batch[0]
+                indices = batch[4]
+                batch_targets = return_pred_targets[indices]
+                batch_masks = return_pred_masks[indices]
+                if states.dim() == 2:
+                    states = states.unsqueeze(0)
+                if batch_targets.dim() == 1:
+                    batch_targets = batch_targets.unsqueeze(0)
+                    batch_masks = batch_masks.unsqueeze(0)
+
+                pred_logits = self.policy.predict_returns(states)
+                if pred_logits is None:
+                    continue
+
+                aux_loss = self.return_pred_loss_fn(pred_logits, batch_targets, batch_masks)
+                self.optimizer_actor.zero_grad()
+                aux_loss.backward()
+                self.optimizer_actor.step()
+
+                loss_values.append(aux_loss.item())
+                stats_accum.append(
+                    self._compute_confusion_stats(
+                        torch.sigmoid(pred_logits),
+                        batch_targets,
+                        batch_masks,
+                        self.return_pred_horizons
+                    )
+                )
+
+        self.policy_old.load_state_dict(self.policy.state_dict())
+        self.buffer.clear()
+        self.total_updates += 1
+
+        mean_loss = float(np.mean(loss_values)) if loss_values else 0.0
+        metrics = {
+            'total_loss': mean_loss,
+            'return_pred_loss': mean_loss,
+            'policy_loss': None,
+            'value_loss': None,
+            'entropy_loss': None,
+            'return_pred_stage': 1.0,
+            'update_count': self.total_updates
+        }
+        if stats_accum:
+            stat_keys = stats_accum[0].keys()
+            for k in stat_keys:
+                metrics[k] = float(np.mean([d.get(k, 0.0) for d in stats_accum]))
+
+        for callback in self.callbacks:
+            callback.on_update(metrics)
+
+        return metrics
+
+    def aux_train_batch_step(
+        self,
+        states_batch: np.ndarray,
+        targets_batch: np.ndarray,
+        masks_batch: np.ndarray
+    ) -> Dict[str, float]:
+        """
+        Run exactly one auxiliary classification optimization step on one batch.
+        Used by pure stage1 training where 1 step = 1 batch forward+backward.
+        """
+        if not self.use_return_prediction or not self.continuous:
+            return {
+                'total_loss': 0.0,
+                'return_pred_loss': 0.0,
+                'policy_loss': None,
+                'value_loss': None,
+                'entropy_loss': None,
+                'return_pred_stage': 1.0,
+                'update_count': self.total_updates
+            }
+
+        states = torch.tensor(states_batch, dtype=torch.float32, device=self.device)
+        targets = torch.tensor(targets_batch, dtype=torch.float32, device=self.device)
+        masks = torch.tensor(masks_batch, dtype=torch.float32, device=self.device)
+
+        if states.dim() == 2:
+            states = states.unsqueeze(0)
+        if targets.dim() == 1:
+            targets = targets.unsqueeze(0)
+            masks = masks.unsqueeze(0)
+
+        pred_logits = self.policy.predict_returns(states)
+        if pred_logits is None:
+            return {
+                'total_loss': 0.0,
+                'return_pred_loss': 0.0,
+                'policy_loss': None,
+                'value_loss': None,
+                'entropy_loss': None,
+                'return_pred_stage': 1.0,
+                'update_count': self.total_updates
+            }
+
+        aux_loss = self.return_pred_loss_fn(pred_logits, targets, masks)
+        self.optimizer_actor.zero_grad()
+        aux_loss.backward()
+        self.optimizer_actor.step()
+        self.policy_old.load_state_dict(self.policy.state_dict())
+        self.total_updates += 1
+
+        metrics = {
+            'total_loss': float(aux_loss.item()),
+            'return_pred_loss': float(aux_loss.item()),
+            'policy_loss': None,
+            'value_loss': None,
+            'entropy_loss': None,
+            'return_pred_stage': 1.0,
+            'update_count': self.total_updates
+        }
+        metrics.update(
+            self._compute_confusion_stats(
+                torch.sigmoid(pred_logits),
+                targets,
+                masks,
+                self.return_pred_horizons
+            )
+        )
+
+        for callback in self.callbacks:
+            callback.on_update(metrics)
+        return metrics
+
+    def aux_eval_on_batches(self, batches: List[Dict[str, np.ndarray]]) -> Dict[str, float]:
+        """
+        Evaluate auxiliary classification metrics on fixed batches without optimizer updates.
+        """
+        if not self.use_return_prediction or not self.continuous or not batches:
+            return {
+                'total_loss': 0.0,
+                'return_pred_loss': 0.0,
+                'policy_loss': None,
+                'value_loss': None,
+                'entropy_loss': None,
+                'return_pred_stage': 1.0,
+                'update_count': self.total_updates,
+                'eval_batch_count': 0
+            }
+
+        running_pos_rate_snapshot = None
+        if hasattr(self.return_pred_loss_fn, 'running_pos_rate'):
+            running_pos_rate_snapshot = self.return_pred_loss_fn.running_pos_rate.detach().clone()
+
+        was_training = self.policy.training
+        self.policy.eval()
+
+        losses = []
+        pred_probs_all = []
+        targets_all = []
+        masks_all = []
+
+        try:
+            with torch.no_grad():
+                for batch in batches:
+                    states_batch = batch.get('states')
+                    targets_batch = batch.get('targets')
+                    masks_batch = batch.get('masks')
+                    if states_batch is None or targets_batch is None or masks_batch is None:
+                        continue
+
+                    states = torch.tensor(states_batch, dtype=torch.float32, device=self.device)
+                    targets = torch.tensor(targets_batch, dtype=torch.float32, device=self.device)
+                    masks = torch.tensor(masks_batch, dtype=torch.float32, device=self.device)
+
+                    if states.dim() == 2:
+                        states = states.unsqueeze(0)
+                    if targets.dim() == 1:
+                        targets = targets.unsqueeze(0)
+                        masks = masks.unsqueeze(0)
+
+                    pred_logits = self.policy.predict_returns(states)
+                    if pred_logits is None:
+                        continue
+
+                    aux_loss = self.return_pred_loss_fn(pred_logits, targets, masks)
+                    losses.append(float(aux_loss.item()))
+
+                    pred_probs_all.append(torch.sigmoid(pred_logits).detach().cpu())
+                    targets_all.append(targets.detach().cpu())
+                    masks_all.append(masks.detach().cpu())
+        finally:
+            if running_pos_rate_snapshot is not None and hasattr(self.return_pred_loss_fn, 'running_pos_rate'):
+                self.return_pred_loss_fn.running_pos_rate.copy_(
+                    running_pos_rate_snapshot.to(self.return_pred_loss_fn.running_pos_rate.device)
+                )
+            if was_training:
+                self.policy.train()
+
+        mean_loss = float(np.mean(losses)) if losses else 0.0
+        metrics = {
+            'total_loss': mean_loss,
+            'return_pred_loss': mean_loss,
+            'policy_loss': None,
+            'value_loss': None,
+            'entropy_loss': None,
+            'return_pred_stage': 1.0,
+            'update_count': self.total_updates,
+            'eval_batch_count': len(losses)
+        }
+        if pred_probs_all:
+            pred_probs_cat = torch.cat(pred_probs_all, dim=0)
+            targets_cat = torch.cat(targets_all, dim=0)
+            masks_cat = torch.cat(masks_all, dim=0)
+            metrics.update(
+                self._compute_confusion_stats(
+                    pred_probs_cat,
+                    targets_cat,
+                    masks_cat,
+                    self.return_pred_horizons
+                )
+            )
+
+        return metrics
+
+    def update_large_buffer(self) -> Dict[str, float]:
+        """
+        Perform PPO update with Large Buffer Mode (Mini-batches + GAE).
+        Supports Multi-Head Value (MHV) when enabled.
+        """
+        # ========== Mini-batch size 上限检查（防止显存爆炸）==========
+        MAX_MINI_BATCH_SIZE = 512  # 硬上限，防止单批次过大
+        effective_mini_batch = min(self.mini_batch_size, MAX_MINI_BATCH_SIZE)
+        if self.mini_batch_size > MAX_MINI_BATCH_SIZE:
+            print(f"[PPO WARNING] mini_batch_size {self.mini_batch_size} 过大，已自动限制为 {MAX_MINI_BATCH_SIZE}")
+            print(f"[PPO WARNING] 建议在配置中将 mini_batch_size 设置为 256-512 以获得最佳性能")
+
+        # 显存监控（帮助诊断问题）
+        if torch.cuda.is_available():
+            allocated_gb = torch.cuda.memory_allocated() / 1e9
+            reserved_gb = torch.cuda.memory_reserved() / 1e9
+            print(f"[GPU] Update 开始前 - 已分配: {allocated_gb:.2f} GB, 已预留: {reserved_gb:.2f} GB")
+        # ================================================================
+
+        # Calculate advantages and returns
+        if self.use_gae:
+            returns, advantages = self.buffer.compute_gae(
+                self.gamma, self.gae_lambda, self.device
+            )
+        else:
+            returns = self.buffer.compute_returns(self.gamma, self.device)
+            # Basic advantage = Return - Value
+            _, _, _, old_state_values = self.buffer.get_tensors(self.device)
+            advantages = returns - old_state_values.detach()
+
+        # ========== MHV: Compute component returns if enabled ==========
+        component_returns = None
+        component_returns_normalized = None
+        if self.use_mhv and self.buffer.reward_components:
+            component_returns = self.buffer.compute_component_returns(self.gamma, self.device)
+            # Normalize each component's returns independently
+            if component_returns is not None:
+                comp_returns_list = []
+                for i in range(component_returns.shape[1]):
+                    comp_ret = component_returns[:, i]
+                    comp_ret_norm = (comp_ret - comp_ret.mean()) / (comp_ret.std() + 1e-8)
+                    comp_returns_list.append(comp_ret_norm)
+                component_returns_normalized = torch.stack(comp_returns_list, dim=-1)
+        # ================================================================
+
+        # ========== Returns 归一化（解决 Critic Loss 过高问题）==========
+        returns_mean = returns.mean()
+        returns_std = returns.std() + 1e-8
+        returns = (returns - returns_mean) / returns_std
+        # ================================================================
+
+        if self.normalize_advantage:
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-7)
+
+        # Training metrics tracking
+        total_loss = 0
+        policy_losses = []
+        value_losses = []
+        entropy_losses = []
+        return_pred_losses = []  # Return Prediction 损失跟踪
+        # MHV: Track individual head losses
+        head_losses_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
+
+        # ========== Return Prediction: 准备 targets 和 masks ==========
+        return_pred_targets = None
+        return_pred_masks = None
+        if self.use_return_prediction and self.buffer.return_targets:
+            return_pred_targets = torch.tensor(
+                np.array(self.buffer.return_targets), dtype=torch.float32, device=self.device
+            )
+            return_pred_masks = torch.tensor(
+                np.array(self.buffer.return_masks), dtype=torch.float32, device=self.device
+            )
+            print(f"[PPO] Return pred buffer size: {len(self.buffer.return_targets)}, use_return_prediction: {self.use_return_prediction}")
+        # ================================================================
+
+        stage1_active = self._is_stage1_active()
+        return_pred_stats_accum = []
+
+        # Optimize for K epochs using mini-batches
+        for _ in range(self.K_epochs):
+            # Iterate over mini-batches (使用 effective_mini_batch 防止显存爆炸)
+            for batch in self.buffer.get_mini_batches(effective_mini_batch, self.device):
+                states, actions, old_logprobs, _, indices = batch
+
+                # Get returns and advantages for this batch
+                batch_returns = returns[indices]
+                batch_advantages = advantages[indices]
+
+                # Evaluate policy
+                logprobs, state_values, dist_entropy = self.policy.evaluate(states, actions)
+                state_values = torch.squeeze(state_values)
+
+                # Calculate ratios
+                ratios = torch.exp(logprobs - old_logprobs)
+
+                # Surrogate Loss
+                surr1 = ratios * batch_advantages
+                surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * batch_advantages
+
+                policy_loss = -torch.min(surr1, surr2).mean()
+
+                # ========== Value Loss: MHV vs Single Head ==========
+                if self.use_mhv and component_returns_normalized is not None and self.continuous:
+                    # MHV mode: compute loss for each head separately
+                    _, head_values = self.policy.get_multi_head_value(states)  # [batch, num_heads]
+
+                    # Get batch component returns
+                    batch_comp_returns = component_returns_normalized[indices]  # [batch, num_heads]
+
+                    head_losses = []
+                    for i in range(self.num_value_heads):
+                        head_value = head_values[:, i]
+                        head_target = batch_comp_returns[:, i]
+                        head_loss = self.MseLoss(head_value, head_target).mean()
+                        head_losses.append(head_loss)
+
+                        # Track for logging
+                        if i < len(self.mhv_head_names):
+                            head_losses_all[self.mhv_head_names[i]].append(head_loss.item())
+
+                    # Total value loss = average of all head losses
+                    value_loss = 0.5 * sum(head_losses) / len(head_losses)
+                else:
+                    # Single head mode (original behavior)
+                    value_loss = 0.5 * self.MseLoss(state_values, batch_returns).mean()
+                # =====================================================
+
+                # Entropy Loss
+                entropy_loss = -0.01 * dist_entropy.mean()
+
+                # ========== Return Prediction Auxiliary Loss ==========
+                return_pred_loss = torch.tensor(0.0, device=self.device)
+                if self.use_return_prediction and return_pred_targets is not None and self.continuous:
+                    # 获取 batch 的 return targets 和 masks
+                    batch_return_targets = return_pred_targets[indices]
+                    batch_return_masks = return_pred_masks[indices]
+
+                    # 使用 actor backbone 预测未来收益率超过阈值的分类 logits
+                    pred_logits = self.policy.predict_returns(states)
+                    # ===== 诊断代码 =====
+                    if not hasattr(self, '_return_pred_debug_printed'):
+                        self._return_pred_debug_printed = True
+                        pred_probs = torch.sigmoid(pred_logits)
+                        print(f"[DEBUG] pred_logits mean: {pred_logits.mean().item():.6f}, std: {pred_logits.std().item():.6f}")
+                        print(f"[DEBUG] pred_logits min: {pred_logits.min().item():.6f}, max: {pred_logits.max().item():.6f}")
+                        print(f"[DEBUG] pred_probs mean: {pred_probs.mean().item():.6f}, std: {pred_probs.std().item():.6f}")
+                        print(f"[DEBUG] pred_probs sample values: {pred_probs[:5, 0].tolist()}")
+                        print(f"[DEBUG] batch_return_targets mean: {batch_return_targets.mean().item():.6f}, std: {batch_return_targets.std().item():.6f}")
+                        print(f"[DEBUG] batch_return_targets sample values: {batch_return_targets[:5, 0].tolist()}")
+                        print(f"[DEBUG] batch_return_masks sum: {batch_return_masks.sum().item():.0f} / {batch_return_masks.numel()}")
+                        print(f"[DEBUG] batch_return_masks mean: {batch_return_masks.mean().item():.6f}")
+                    # ====================
+                    if pred_logits is not None:
+                        aux_loss = self.return_pred_loss_fn(
+                            pred_logits, batch_return_targets, batch_return_masks
+                        )
+                        if stage1_active:
+                            lambda_pred = 1.0
+                        else:
+                            lambda_pred = ReturnPredictionLoss.get_weight_schedule(
+                                self.total_steps,
+                                self.training_config.step_num * self.training_config.episode_num,
+                                initial_weight=self.return_pred_initial_weight,
+                                final_weight=self.return_pred_final_weight
+                            )
+                            lambda_pred = max(lambda_pred, self.return_pred_aux_weight_min)
+                        return_pred_loss = lambda_pred * aux_loss
+                        return_pred_losses.append(return_pred_loss.item())
+                        return_pred_stats_accum.append(
+                            self._compute_confusion_stats(
+                                torch.sigmoid(pred_logits),
+                                batch_return_targets,
+                                batch_return_masks,
+                                self.return_pred_horizons
+                            )
+                        )
+                # ======================================================
+
+                # 分离 actor 和 critic 的损失
+                if stage1_active:
+                    actor_loss = self.return_pred_stage1_policy_coef * policy_loss + return_pred_loss
+                else:
+                    actor_loss = policy_loss + return_pred_loss  # 将 return_pred_loss 添加到 actor
+                critic_loss = value_loss + entropy_loss
+
+                # 分别更新 actor 和 critic
+                if self.continuous:
+                    self.optimizer_actor.zero_grad()
+                    if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                        self.optimizer_critic.zero_grad()
+                    actor_loss.backward(retain_graph=not (stage1_active and self.return_pred_stage1_freeze_critic))
+                    if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                        critic_loss.backward()
+                    self.optimizer_actor.step()
+                    if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                        self.optimizer_critic.step()
+                        # 计算总损失用于日志
+                        total_step_loss = actor_loss + critic_loss
+                    else:
+                        total_step_loss = actor_loss
+                else:
+                    # 离散动作空间使用原来的单一优化器
+                    loss = actor_loss + critic_loss
+                    self.optimizer.zero_grad()
+                    loss.backward()
+                    self.optimizer.step()
+                    total_step_loss = loss
+
+                # Track metrics
+                total_loss += total_step_loss.item()
+                policy_losses.append(policy_loss.item())
+                value_losses.append(value_loss.item())
+                entropy_losses.append(entropy_loss.item())
+
+        # Update old policy
+        self.policy_old.load_state_dict(self.policy.state_dict())
+
+        # Clear buffer
+        self.buffer.clear()
+
+        self.total_updates += 1
+
+        # Calculate average metrics
+        num_batches = len(policy_losses)
+
+        metrics = {
+            'total_loss': total_loss / num_batches if num_batches > 0 else 0,
+            'policy_loss': np.mean(policy_losses) if policy_losses else 0,
+            'value_loss': np.mean(value_losses) if value_losses else 0,
+            'entropy_loss': np.mean(entropy_losses) if entropy_losses else 0,
+            'update_count': self.total_updates
+        }
+
+        # Return Prediction: 添加损失到 metrics
+        if return_pred_losses:
+            metrics['return_pred_loss'] = np.mean(return_pred_losses)
+            metrics['return_pred_stage'] = 1.0 if stage1_active else 2.0
+            if return_pred_stats_accum:
+                stat_keys = return_pred_stats_accum[0].keys()
+                for k in stat_keys:
+                    metrics[k] = float(np.mean([d.get(k, 0.0) for d in return_pred_stats_accum]))
+
+        # MHV: Add individual head losses to metrics
+        if self.use_mhv and head_losses_all:
+            for head_name, losses in head_losses_all.items():
+                if losses:
+                    metrics[f'head_loss_{head_name}'] = np.mean(losses)
+
+        # Notify callbacks
+        for callback in self.callbacks:
+            callback.on_update(metrics)
+            
+        return metrics
+
+    def store_transition_per(
+        self, 
+        state: np.ndarray, 
+        action: int, 
+        reward: float, 
+        next_state: np.ndarray,
+        done: bool,
+        logprob: float,
+        state_value: float
+    ) -> None:
+        """
+        Store transition in PER buffer.
+        
+        Args:
+            state: Current state
+            action: Action taken
+            reward: Reward received
+            next_state: Next state
+            done: Whether episode ended
+            logprob: Log probability of action
+            state_value: Value estimate
+        """
+        if not self.use_per:
+            return
+        
+        self.per_buffer.store(
+            state=state,
+            action=action,
+            reward=reward,
+            next_state=next_state,
+            done=done,
+            logprob=logprob,
+            state_value=state_value
+        )
+
+    def reset_per_buffer(self) -> None:
+        """Reset PER buffer to avoid cross-stage contamination."""
+        if not self.use_per:
+            return
+        from agents.priority_buffer import PrioritizedReplayBuffer
+        self.per_buffer = PrioritizedReplayBuffer(
+            capacity=self.training_config.per_capacity,
+            alpha=self.training_config.per_alpha,
+            beta=self.training_config.per_beta
+        )
+    
+    def update_with_per(self) -> Dict[str, float]:
+        """
+        Update policy using Prioritized Experience Replay.
+        
+        Returns:
+            Dictionary of training metrics
+        """
+        if not self.use_per or not self.per_buffer.is_ready:
+            return {'total_loss': 0, 'policy_loss': 0, 'value_loss': 0}
+        
+        # Sample from PER buffer
+        batch, indices, weights = self.per_buffer.sample(self.per_batch_size)
+        
+        # Convert to tensors
+        states = torch.FloatTensor(batch['states']).to(self.device)
+        actions = torch.LongTensor(batch['actions']).to(self.device)
+        rewards = torch.FloatTensor(batch['rewards']).to(self.device)
+        next_states = torch.FloatTensor(batch['next_states']).to(self.device)
+        dones = torch.FloatTensor(batch['dones']).to(self.device)
+        old_logprobs = torch.FloatTensor(batch['logprobs']).to(self.device)
+        is_weights = torch.FloatTensor(weights).to(self.device)
+        
+        # Handle state dimensions
+        if states.dim() == 3:
+            pass  # Already (batch, seq, features)
+        elif states.dim() == 2:
+            states = states.unsqueeze(1)
+            next_states = next_states.unsqueeze(1)
+        
+        # Training metrics
+        total_loss = 0
+        policy_losses = []
+        value_losses = []
+        td_errors_all = []
+        
+        # PPO epochs
+        for _ in range(self.K_epochs):
+            # Evaluate current policy
+            logprobs, state_values, dist_entropy = self.policy.evaluate(states, actions)
+            state_values = torch.squeeze(state_values)
+            
+            # Compute TD targets
+            with torch.no_grad():
+                next_state_values = self.policy.critic(next_states).squeeze()
+            td_targets = rewards + self.gamma * next_state_values * (1 - dones)
+            
+            # TD errors for priority update
+            td_errors = (td_targets - state_values).detach().cpu().numpy()
+            td_errors_all = td_errors
+            
+            # Compute advantages
+            advantages = (td_targets - state_values).detach()
+            
+            # Normalize advantages
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+            
+            # Compute ratios
+            ratios = torch.exp(logprobs - old_logprobs.detach())
+            
+            # Surrogate losses
+            surr1 = ratios * advantages
+            surr2 = torch.clamp(ratios, 1 - self.eps_clip, 1 + self.eps_clip) * advantages
+            
+            # Policy and value losses (element-wise for IS weighting)
+            policy_loss = -torch.min(surr1, surr2)
+            value_loss = self.MseLoss(state_values, td_targets)
+            entropy_loss = -0.01 * dist_entropy
+            
+            # Apply importance sampling weights
+            weighted_policy_loss = (policy_loss * is_weights).mean()
+            weighted_value_loss = (value_loss * is_weights).mean()
+            weighted_entropy_loss = (entropy_loss * is_weights).mean()
+            
+            loss = weighted_policy_loss + 0.5 * weighted_value_loss + weighted_entropy_loss
+            
+            # Gradient step
+            self.optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
+            self.optimizer.step()
+            
+            # Record metrics
+            policy_losses.append(weighted_policy_loss.item())
+            value_losses.append(weighted_value_loss.item())
+            total_loss += loss.item()
+        
+        # Update priorities based on TD errors
+        self.per_buffer.update_priorities(indices, td_errors_all)
+        
+        # Update old policy
+        self.policy_old.load_state_dict(self.policy.state_dict())
+        
+        # Update counter
+        self.total_updates += 1
+        
+        # Compute metrics
+        metrics = {
+            'total_loss': total_loss / self.K_epochs,
+            'policy_loss': np.mean(policy_losses),
+            'value_loss': np.mean(value_losses),
+            'per_buffer_size': len(self.per_buffer),
+            'update_count': self.total_updates
+        }
+        
+        # Notify callbacks
+        for callback in self.callbacks:
+            callback.on_update(metrics)
+        
+        return metrics
+    
+    def save(self, checkpoint_path: str) -> None:
+        """
+        Save model checkpoint.
+        保存完整的 actor + critic 状态，支持后续只加载 actor 用于回测。
+
+        Args:
+            checkpoint_path: Path to save checkpoint
+        """
+        os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+
+        if self.continuous:
+            # 分离的 actor-critic 保存格式
+            torch.save({
+                'actor_state_dict': self.policy_old.actor_state_dict(),
+                'critic_state_dict': self.policy_old.critic_state_dict(),
+                'optimizer_actor_state_dict': self.optimizer_actor.state_dict(),
+                'optimizer_critic_state_dict': self.optimizer_critic.state_dict(),
+                'total_steps': self.total_steps,
+                'total_updates': self.total_updates,
+                'model_config': {
+                    'architecture': getattr(self.model_config, 'architecture', 'lstm_base'),
+                    'hidden_dim': self.model_config.hidden_dim,
+                    'dropout': self.model_config.dropout,
+                    'residual_num_lstm': self.model_config.residual_num_lstm,
+                    'residual_num_fc': self.model_config.residual_num_fc,
+                    'n_heads': getattr(self.model_config, 'n_heads', 8),
+                    'd_ff': getattr(self.model_config, 'd_ff', 512),
+                    'e_layers': getattr(self.model_config, 'e_layers', 3),
+                    'seq_len': getattr(self.model_config, 'seq_len', 10),
+                    'continuous': self.continuous,
+                    'input_dim': getattr(self, 'state_dim', None),
+                    'feature_names': getattr(self, 'feature_names', None),
+                    'separate_actor_critic': True  # 标记为分离架构
+                }
+            }, checkpoint_path)
+        else:
+            # 离散动作空间保持原有格式
+            torch.save({
+                'policy_state_dict': self.policy_old.state_dict(),
+                'optimizer_state_dict': self.optimizer.state_dict(),
+                'total_steps': self.total_steps,
+                'total_updates': self.total_updates,
+                'model_config': {
+                    'architecture': getattr(self.model_config, 'architecture', 'lstm_base'),
+                    'hidden_dim': self.model_config.hidden_dim,
+                    'dropout': self.model_config.dropout,
+                    'residual_num_lstm': self.model_config.residual_num_lstm,
+                    'residual_num_fc': self.model_config.residual_num_fc,
+                    'n_heads': getattr(self.model_config, 'n_heads', 8),
+                    'd_ff': getattr(self.model_config, 'd_ff', 512),
+                    'e_layers': getattr(self.model_config, 'e_layers', 3),
+                    'seq_len': getattr(self.model_config, 'seq_len', 10),
+                    'continuous': self.continuous,
+                    'input_dim': getattr(self, 'state_dim', None),
+                    'feature_names': getattr(self, 'feature_names', None)
+                }
+            }, checkpoint_path)
+        print(f"Model saved to {checkpoint_path}")
+    
+    @staticmethod
+    def load_config_from_checkpoint(checkpoint_path: str) -> dict:
+        """
+        Load model config from checkpoint without loading weights.
+        
+        Args:
+            checkpoint_path: Path to checkpoint
+            
+        Returns:
+            Dict with model config or None if not found
+        """
+        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        if isinstance(checkpoint, dict) and 'model_config' in checkpoint:
+            return checkpoint['model_config']
+        return None
+    
+    def load(self, checkpoint_path: str, load_actor_only: bool = False) -> None:
+        """
+        Load model checkpoint.
+
+        Args:
+            checkpoint_path: Path to checkpoint
+            load_actor_only: If True, only load actor parameters (for backtesting)
+        """
+        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+
+        if isinstance(checkpoint, dict):
+            # 检查是否为分离架构的 checkpoint
+            is_separate = checkpoint.get('model_config', {}).get('separate_actor_critic', False)
+            has_actor_state = 'actor_state_dict' in checkpoint
+
+            if is_separate and has_actor_state and self.continuous:
+                # 新的分离架构格式
+                if load_actor_only:
+                    # 只加载 actor 用于回测，使用 strict=False 支持特征维度变化
+                    print(f"[PPOAgent] Loading actor only from {checkpoint_path}")
+                    self.policy_old.load_actor_state_dict(checkpoint['actor_state_dict'])
+                    self.policy.load_actor_state_dict(checkpoint['actor_state_dict'])
+                else:
+                    # 完整加载 actor + critic，使用 strict=False 支持特征维度变化
+                    print(f"[PPOAgent] Loading full actor-critic from {checkpoint_path}")
+                    self.policy_old.load_actor_state_dict(checkpoint['actor_state_dict'])
+                    self.policy_old.load_critic_state_dict(checkpoint['critic_state_dict'])
+                    self.policy.load_actor_state_dict(checkpoint['actor_state_dict'])
+                    self.policy.load_critic_state_dict(checkpoint['critic_state_dict'])
+
+                    # 检查是否有未匹配的 key
+                    # ContinuousActorCritic 使用 actor_backbone/actor_mean_head 和 critic_backbone/critic_value_head
+                    current_policy_keys = set(self.policy.state_dict().keys())
+                    loaded_actor_keys = set(checkpoint['actor_state_dict'].keys())
+                    loaded_critic_keys = set(checkpoint['critic_state_dict'].keys())
+
+                    actor_missing = loaded_actor_keys - current_policy_keys
+                    critic_missing = loaded_critic_keys - current_policy_keys
+
+                    if actor_missing or critic_missing:
+                        print(f"[PPOAgent] Warning: Partial weight load detected in actor-critic format.")
+                        print(f"  Actor new layers: {list(actor_missing)[:3]}{'...' if len(actor_missing) > 3 else ''}")
+                        print(f"  Critic new layers: {list(critic_missing)[:3]}{'...' if len(critic_missing) > 3 else ''}")
+                        self._partial_load_warning = True
+
+                    # 检查 MHV 配置是否匹配，决定是否加载优化器状态
+                    # 如果 checkpoint 的 value head 数量与当前模型不匹配，跳过优化器加载
+                    saved_num_heads = checkpoint.get('critic_state_dict', {}).get('num_value_heads', 1)
+                    current_num_heads = self.num_value_heads
+
+                    # 检查是否有部分权重加载（新增层如 return_pred_head）
+                    # 如果有部分加载，优化器参数组大小可能不匹配，需要跳过优化器加载
+                    skip_optimizer_load = False
+                    skip_reason = []
+
+                    if saved_num_heads != current_num_heads:
+                        skip_optimizer_load = True
+                        skip_reason.append(f"MHV config mismatch: checkpoint has {saved_num_heads} heads, model has {current_num_heads} heads")
+
+                    # 检查 actor 优化器参数组大小是否匹配
+                    if 'optimizer_actor_state_dict' in checkpoint and not skip_optimizer_load:
+                        saved_actor_opt = checkpoint['optimizer_actor_state_dict']
+                        if 'param_groups' in saved_actor_opt:
+                            saved_actor_param_count = sum(len(g['params']) for g in saved_actor_opt['param_groups'])
+                            current_actor_param_count = sum(len(g['params']) for g in self.optimizer_actor.param_groups)
+                            if saved_actor_param_count != current_actor_param_count:
+                                skip_optimizer_load = True
+                                skip_reason.append(f"Actor optimizer param count mismatch: checkpoint has {saved_actor_param_count}, model has {current_actor_param_count}")
+
+                    # 检查 critic 优化器参数组大小是否匹配
+                    if 'optimizer_critic_state_dict' in checkpoint and not skip_optimizer_load:
+                        saved_critic_opt = checkpoint['optimizer_critic_state_dict']
+                        if 'param_groups' in saved_critic_opt:
+                            saved_critic_param_count = sum(len(g['params']) for g in saved_critic_opt['param_groups'])
+                            current_critic_param_count = sum(len(g['params']) for g in self.optimizer_critic.param_groups)
+                            if saved_critic_param_count != current_critic_param_count:
+                                skip_optimizer_load = True
+                                skip_reason.append(f"Critic optimizer param count mismatch: checkpoint has {saved_critic_param_count}, model has {current_critic_param_count}")
+
+                    if not skip_optimizer_load:
+                        # 配置匹配，可以安全加载优化器状态
+                        if 'optimizer_actor_state_dict' in checkpoint:
+                            self.optimizer_actor.load_state_dict(checkpoint['optimizer_actor_state_dict'])
+                        if 'optimizer_critic_state_dict' in checkpoint:
+                            self.optimizer_critic.load_state_dict(checkpoint['optimizer_critic_state_dict'])
+                    else:
+                        # 配置不匹配，跳过优化器加载（会使用新初始化的优化器状态）
+                        print(f"[PPOAgent] Skipping optimizer state load due to:")
+                        for reason in skip_reason:
+                            print(f"  - {reason}")
+                        print(f"[PPOAgent] Model weights loaded successfully. Optimizer will start fresh.")
+
+                self.total_steps = checkpoint.get('total_steps', 0)
+                self.total_updates = checkpoint.get('total_updates', 0)
+
+            elif 'policy_state_dict' in checkpoint:
+                # 旧格式或离散动作空间格式
+                # 手动处理尺寸不匹配问题（PyTorch的strict=False不处理尺寸不匹配）
+                policy_sd = checkpoint['policy_state_dict']
+                current_policy_sd = self.policy.state_dict()
+
+                # 过滤出不匹配的键（尺寸不同的键）
+                filtered_policy_sd = {}
+                for key in policy_sd:
+                    if key in current_policy_sd:
+                        if policy_sd[key].shape == current_policy_sd[key].shape:
+                            filtered_policy_sd[key] = policy_sd[key]
+
+                if filtered_policy_sd:
+                    self.policy.load_state_dict(filtered_policy_sd, strict=False)
+                    self.policy_old.load_state_dict(filtered_policy_sd, strict=False)
+
+                # 检查是否有未匹配的 key
+                loaded_keys = set(policy_sd.keys())
+                current_keys = set(current_policy_sd.keys())
+                missing_keys = loaded_keys - current_keys
+                unexpected_keys = current_keys - loaded_keys
+                shape_mismatched = set(policy_sd.keys()) - set(filtered_policy_sd.keys())
+
+                if missing_keys or unexpected_keys or shape_mismatched:
+                    print(f"[PPOAgent] Warning: Partial weight load detected.")
+                    if shape_mismatched:
+                        print(f"  Shape mismatched (skipped): {list(shape_mismatched)[:3]}{'...' if len(shape_mismatched) > 3 else ''}")
+                    if missing_keys:
+                        print(f"  Missing in current model: {list(missing_keys)[:3]}{'...' if len(missing_keys) > 3 else ''}")
+                    if unexpected_keys:
+                        print(f"  New random initialized: {list(unexpected_keys)[:3]}{'...' if len(unexpected_keys) > 3 else ''}")
+                    print(f"  Suggestion: Consider retraining for optimal performance with new features.")
+                    self._partial_load_warning = True  # 标记部分加载
+
+                if 'optimizer_state_dict' in checkpoint:
+                    self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                self.total_steps = checkpoint.get('total_steps', 0)
+                self.total_updates = checkpoint.get('total_updates', 0)
+            else:
+                # 完全旧格式 - 直接加载 state dict，使用 strict=False
+                self.policy_old.load_state_dict(checkpoint, strict=False)
+                self.policy.load_state_dict(checkpoint, strict=False)
+                print(f"[PPOAgent] Warning: Legacy checkpoint format loaded with partial compatibility.")
+        else:
+            # 遗留格式：直接是 state dict
+            self.policy_old.load_state_dict(checkpoint)
+            self.policy.load_state_dict(checkpoint)
+
+        print(f"Model loaded from {checkpoint_path}")
+    
+    def get_state(self) -> Dict[str, Any]:
+        """Get current agent state for serialization."""
+        return {
+            'total_steps': self.total_steps,
+            'total_updates': self.total_updates,
+            'buffer_size': len(self.buffer)
+        }
+
+
+class WebSocketCallback(TrainingCallback):
+    """Callback for sending training updates via WebSocket."""
+    
+    def __init__(self, send_func: Callable[[Dict[str, Any]], None]):
+        self.send_func = send_func
+    
+    def on_step(self, step: int, info: Dict[str, Any]) -> None:
+        self.send_func({'type': 'step', 'step': step, **info})
+    
+    def on_update(self, metrics: Dict[str, float]) -> None:
+        self.send_func({'type': 'update', **metrics})
+    
+    def on_episode_end(self, episode: int, total_reward: float) -> None:
+        self.send_func({'type': 'episode_end', 'episode': episode, 'reward': total_reward})
+
+
+if __name__ == "__main__":
+    # Test PPO agent
+    import gymnasium as gym
+    
+    env = gym.make("CartPole-v1")
+    state_dim = env.observation_space.shape[0]
+    action_dim = env.action_space.n
+    
+    # Use simple config for testing
+    training_config = TrainingConfig(K_epochs=10, update_num=50)
+    model_config = ModelConfig(hidden_dim=64, residual_num_lstm=1, residual_num_fc=1)
+    
+    agent = PPOAgent(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        training_config=training_config,
+        model_config=model_config
+    )
+    
+    # Run a few episodes
+    for episode in range(3):
+        state, _ = env.reset()
+        total_reward = 0
+        
+        for step in range(200):
+            action = agent.select_action(state)
+            next_state, reward, terminated, truncated, _ = env.step(action)
+            done = terminated or truncated
+            
+            agent.store_reward(reward, done)
+            total_reward += reward
+            state = next_state
+            
+            if len(agent.buffer) >= training_config.update_num:
+                metrics = agent.update()
+                print(f"Update: {metrics}")
+            
+            if done:
+                break
+        
+        print(f"Episode {episode}: Total Reward = {total_reward}")
+    
+    env.close()

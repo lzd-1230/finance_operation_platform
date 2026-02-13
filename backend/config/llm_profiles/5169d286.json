@@ -1,0 +1,10 @@
+{
+  "id": "5169d286",
+  "name": "Qwen3-Coder-Next",
+  "description": "",
+  "api_base_url": "http://gpu-new.myslab.site:8000/v1",
+  "model": "Qwen3-Coder-Next",
+  "temperature": 0.1,
+  "include_history_days": 30,
+  "api_key": "Token-123!!"
+}

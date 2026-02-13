@@ -1,0 +1,10 @@
+{
+  "id": "357038d9",
+  "name": "Qwen3-Next-80B-A3B-Thinking",
+  "description": "",
+  "api_base_url": "http://gpu-new.myslab.site:8000/v1",
+  "api_key": "Token-123!!",
+  "model": "Qwen3-Next-80B-A3B-Thinking",
+  "temperature": 0.0,
+  "include_history_days": 60
+}

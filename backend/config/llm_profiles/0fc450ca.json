@@ -1,0 +1,10 @@
+{
+  "id": "0fc450ca",
+  "name": "Qwen3-VL-235B-A22B-Thinking-FP8",
+  "description": "",
+  "api_base_url": "http://gpu-new.myslab.site:8000/v1",
+  "model": "Qwen3-VL-235B-A22B-Thinking-FP8",
+  "temperature": 0.0,
+  "include_history_days": 60,
+  "api_key": "Token-123!!"
+}

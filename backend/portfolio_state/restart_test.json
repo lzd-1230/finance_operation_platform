@@ -1,0 +1,12 @@
+{
+  "session_id": "restart_test",
+  "status": "running",
+  "pid": 12345,
+  "start_time": "2026-02-12T21:28:14.189109",
+  "episode": 10,
+  "total_episodes": 50,
+  "config": {
+    "test": true
+  },
+  "last_updated": 1770902894.1892862
+}

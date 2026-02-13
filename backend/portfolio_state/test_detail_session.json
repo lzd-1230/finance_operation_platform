@@ -1,0 +1,24 @@
+{
+  "session_id": "test_detail_session",
+  "status": "failed",
+  "episode": 5,
+  "total_episodes": 10,
+  "config": {
+    "stock_pool": [
+      {
+        "code": "600019",
+        "dataset": "raw"
+      }
+    ],
+    "num_episodes": 10,
+    "initial_cash": 100000.0
+  },
+  "metrics_history": [
+    {
+      "episode": 1,
+      "reward": 0.1
+    }
+  ],
+  "last_updated": 1770902885.168746,
+  "error_message": "Process terminated unexpectedly"
+}

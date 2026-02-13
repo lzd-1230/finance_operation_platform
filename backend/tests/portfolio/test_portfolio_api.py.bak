@@ -1,0 +1,321 @@
+"""
+Portfolio API 测试脚本
+
+测试组合交易 API 端点
+"""
+
+import os
+import sys
+import pytest
+import numpy as np
+import torch
+
+from core.config import SystemConfig, PortfolioConfig
+from portfolio.networks import PortfolioActorCritic
+from portfolio.reward import PortfolioReward
+from portfolio.portfolio_state import PortfolioState
+
+# Env 和 Scorer 测试需要数据文件，标记为可能跳过
+try:
+    from portfolio.env_portfolio import PortfolioEnv
+    ENV_AVAILABLE = True
+except Exception:
+    ENV_AVAILABLE = False
+
+try:
+    from portfolio.stock_scorer import PortfolioStockScorer
+    SCORER_AVAILABLE = True
+except Exception:
+    SCORER_AVAILABLE = False
+
+
+class TestPortfolioAPI:
+    """Portfolio API 测试套件"""
+
+    @pytest.fixture
+    def minimal_config(self):
+        """创建最小配置用于测试"""
+        config = SystemConfig()
+        # 使用默认的3只股票
+        config.portfolio.stock_pool = [
+            ("600019", "train"),
+            ("600000", "train"),
+            ("000001", "train"),
+        ]
+        config.portfolio.min_stocks = 2
+        config.portfolio.max_stocks = 3
+        config.portfolio.initial_cash = 100000.0  # 减少初始资金加快测试
+        config.portfolio.use_curriculum = False  # 禁用课程学习简化测试
+        return config
+
+    def test_portfolio_config_exists(self):
+        """测试 PortfolioConfig 配置"""
+        config = PortfolioConfig()
+        assert config.min_stocks == 3
+        assert config.max_stocks == 10
+        assert config.initial_cash == 1000000.0
+        assert len(config.stock_pool) == 3
+
+    def test_portfolio_state_initialization(self):
+        """测试 PortfolioState 初始化"""
+        state = PortfolioState(initial_cash=100000.0)
+        assert state.cash == 100000.0
+        assert state.total_value == 100000.0
+        assert len(state.positions) == 0
+        assert len(state.stock_values) == 0
+
+    def test_portfolio_state_update_prices(self):
+        """测试价格更新"""
+        state = PortfolioState(initial_cash=100000.0)
+        prices = {
+            "600019": 10.0,
+            "600000": 5.0
+        }
+        state.positions = {
+            "600019": 100,  # 100 shares @ 10
+            "600000": 200   # 200 shares @ 5
+        }
+        new_value = state.update_prices(prices)
+        # 100*10 + 200*5 + 100000 = 102000
+        assert new_value == 102000.0
+        assert state.total_value == 102000.0
+
+    def test_portfolio_state_get_position_weight(self):
+        """测试持仓权重计算"""
+        state = PortfolioState(initial_cash=100000.0)
+        prices = {"600019": 10.0}
+        state.positions = {"600019": 100}  # 1000 value
+        state.cash = 90000.0
+        state.total_value = 100000.0
+        weight = state.get_position_weight("600019", 10.0)
+        assert abs(weight - 0.01) < 1e-6  # 1% weight
+
+    def test_portfolio_reward_calculation(self):
+        """测试奖励计算"""
+        config = PortfolioConfig()
+        reward_fn = PortfolioReward(config)
+
+        # 测试正收益
+        reward, components, vector = reward_fn.calculate(
+            portfolio_return=0.01,  # 1% daily return
+            benchmark_return=0.005,
+            total_value=101000.0,
+            initial_value=100000.0,
+            terminated=False
+        )
+        assert 'annualized_return' in components
+        assert 'downside_penalty' in components
+        assert 'differential_return' in components
+        assert vector.shape == (5,)  # MHV 5 heads
+
+    def test_portfolio_reward_terminal(self):
+        """测试终止奖励"""
+        config = PortfolioConfig()
+        reward_fn = PortfolioReward(config)
+
+        # 测试终止时正收益的终端奖励
+        reward, components, vector = reward_fn.calculate(
+            portfolio_return=0.01,
+            benchmark_return=0.005,
+            total_value=110000.0,  # 10% total return
+            initial_value=100000.0,
+            terminated=True
+        )
+        assert components['terminal_reward'] > 0
+
+    def test_portfolio_network_initialization(self):
+        """测试网络初始化"""
+        state_dim = 30 + 5  # features + 2 account + 3 prediction
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=128,
+            n_attention_heads=4,
+            n_attention_layers=2
+        )
+        # Check trainable params
+        params = policy.get_trainable_params()
+        assert 'backbone' in params
+        assert 'cross_attention' in params
+        assert 'actor' in params
+        assert 'critic' in params
+        assert params['total'] > 0
+
+    def test_portfolio_network_forward(self):
+        """测试网络前向传播"""
+        state_dim = 30 + 5
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=64
+        )
+
+        # Create dummy input: (B=2, N=3, T=10, F=35)
+        batch_size = 2
+        n_stocks = 3
+        seq_len = 10
+        states = torch.randn(batch_size, n_stocks, seq_len, state_dim)
+
+        weight_logits, value, return_preds, head_values = policy(states)
+
+        # Check output shapes
+        assert weight_logits.shape == (batch_size, n_stocks + 1)  # +1 for cash
+        assert value.shape == (batch_size, 1)
+        assert head_values.shape == (batch_size, 5)  # MHV 5 heads
+
+    def test_portfolio_network_freeze_backbone(self):
+        """测试课程学习 - 冻结 backbone"""
+        state_dim = 35
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=64
+        )
+
+        # Freeze backbone
+        policy.freeze_backbone()
+
+        # Check all backbone params are frozen
+        for param in policy.backbone.parameters():
+            assert not param.requires_grad
+
+        # Check other params are still trainable
+        assert policy.cross_attention.layers[0].self_attn.in_proj.weight.requires_grad
+
+    def test_portfolio_network_unfreeze_backbone(self):
+        """测试课程学习 - 解冻 backbone"""
+        state_dim = 35
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=64
+        )
+
+        policy.freeze_backbone()
+        policy.unfreeze_backbone()
+
+        # Check all params are trainable
+        for param in policy.backbone.parameters():
+            assert param.requires_grad
+
+    @pytest.mark.skipif(not ENV_AVAILABLE, reason="PortfolioEnv not available")
+    def test_portfolio_env_initialization(self, minimal_config):
+        """测试环境初始化（需要数据文件）"""
+        try:
+            env = PortfolioEnv(minimal_config)
+            assert env.data_manager is not None
+            assert env.portfolio_state is not None
+            assert env.reward_fn is not None
+        except FileNotFoundError as e:
+            pytest.skip(f"Data files not found: {e}")
+        except ValueError as e:
+            if "No aligned dates" in str(e):
+                pytest.skip("No aligned dates for stock pool")
+            else:
+                raise
+
+    @pytest.mark.skipif(not ENV_AVAILABLE, reason="PortfolioEnv not available")
+    def test_portfolio_env_reset(self, minimal_config):
+        """测试环境重置"""
+        try:
+            env = PortfolioEnv(minimal_config)
+            state, info = env.reset()
+
+            assert isinstance(state, np.ndarray)
+            assert 'active_stocks' in info
+            assert 'total_value' in info
+            assert info['total_value'] == minimal_config.portfolio.initial_cash
+
+        except FileNotFoundError:
+            pytest.skip("Data files not found")
+        except ValueError as e:
+            if "No aligned dates" in str(e):
+                pytest.skip("No aligned dates for stock pool")
+            else:
+                raise
+
+    @pytest.mark.skipif(not ENV_AVAILABLE, reason="PortfolioEnv not available")
+    def test_portfolio_env_step(self, minimal_config):
+        """测试环境步进"""
+        try:
+            env = PortfolioEnv(minimal_config)
+            state, info = env.reset()
+
+            # Create random action (N+1 weights)
+            n_stocks = len(info['active_stocks'])
+            action = np.random.randn(n_stocks + 1)
+
+            next_state, reward, terminated, truncated, step_info = env.step(action)
+
+            assert isinstance(reward, (int, float))
+            assert isinstance(terminated, bool)
+            assert isinstance(truncated, bool)
+            assert 'total_value' in step_info
+            assert 'portfolio_return' in step_info
+            assert 'reward_components' in step_info
+
+        except FileNotFoundError:
+            pytest.skip("Data files not found")
+        except ValueError as e:
+            if "No aligned dates" in str(e):
+                pytest.skip("No aligned dates for stock pool")
+            else:
+                raise
+
+    @pytest.mark.skipif(not SCORER_AVAILABLE, reason="PortfolioStockScorer not available")
+    def test_portfolio_stock_scorer_init(self, minimal_config):
+        """测试 PortfolioStockScorer 初始化（需要模型）"""
+        # Skip if no model file exists
+        model_path = minimal_config.portfolio.pretrained_model_path
+        if model_path is None or not os.path.exists(model_path):
+            pytest.skip("No pretrained model available")
+
+        try:
+            scorer = PortfolioStockScorer(
+                model_path=model_path,
+                seq_length=10
+            )
+            assert scorer.policy is not None
+            assert scorer.device is not None
+        except Exception as e:
+            pytest.skip(f"Could not initialize scorer: {e}")
+
+
+class TestPortfolioIntegration:
+    """Portfolio 集成测试"""
+
+    def test_system_config_has_portfolio(self):
+        """测试 SystemConfig 包含 PortfolioConfig"""
+        config = SystemConfig()
+        assert hasattr(config, 'portfolio')
+        assert isinstance(config.portfolio, PortfolioConfig)
+
+    def test_portfolio_config_to_dict(self):
+        """测试配置序列化"""
+        config = PortfolioConfig()
+        data = config.to_dict()
+
+        assert 'stock_pool' in data
+        assert 'min_stocks' in data
+        assert 'max_stocks' in data
+        assert 'initial_cash' in data
+
+    def test_system_config_from_dict_portfolio(self):
+        """测试从字典加载配置"""
+        data = {
+            'portfolio': {
+                'stock_pool': [('600019', 'train')],
+                'min_stocks': 1,
+                'max_stocks': 5,
+                'initial_cash': 500000.0
+            }
+        }
+        config = SystemConfig.from_dict(data)
+
+        assert config.portfolio.min_stocks == 1
+        assert config.portfolio.max_stocks == 5
+        assert config.portfolio.initial_cash == 500000.0
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v", "--tb=short"])

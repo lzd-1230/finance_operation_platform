@@ -1,0 +1,132 @@
+{
+  "session_id": "full_resume_test",
+  "status": "cancelled",
+  "pid": 99999,
+  "start_time": "2026-02-12T21:28:13.332151",
+  "episode": 25,
+  "total_episodes": 50,
+  "current_reward": 0.5,
+  "best_reward": 0.8,
+  "curriculum_phase": "A",
+  "config": {
+    "stock_pool": [
+      {
+        "code": "159692",
+        "dataset": "raw"
+      },
+      {
+        "code": "563020",
+        "dataset": "raw"
+      }
+    ],
+    "num_episodes": 50,
+    "initial_cash": 1000000.0,
+    "use_curriculum": true,
+    "pretrained_model_path": null,
+    "hidden_dim": 128,
+    "dropout": 0.2
+  },
+  "metrics_history": [
+    {
+      "episode": 0,
+      "reward": 0.0
+    },
+    {
+      "episode": 1,
+      "reward": 0.02
+    },
+    {
+      "episode": 2,
+      "reward": 0.04
+    },
+    {
+      "episode": 3,
+      "reward": 0.06
+    },
+    {
+      "episode": 4,
+      "reward": 0.08
+    },
+    {
+      "episode": 5,
+      "reward": 0.1
+    },
+    {
+      "episode": 6,
+      "reward": 0.12
+    },
+    {
+      "episode": 7,
+      "reward": 0.14
+    },
+    {
+      "episode": 8,
+      "reward": 0.16
+    },
+    {
+      "episode": 9,
+      "reward": 0.18
+    },
+    {
+      "episode": 10,
+      "reward": 0.2
+    },
+    {
+      "episode": 11,
+      "reward": 0.22
+    },
+    {
+      "episode": 12,
+      "reward": 0.24
+    },
+    {
+      "episode": 13,
+      "reward": 0.26
+    },
+    {
+      "episode": 14,
+      "reward": 0.28
+    },
+    {
+      "episode": 15,
+      "reward": 0.3
+    },
+    {
+      "episode": 16,
+      "reward": 0.32
+    },
+    {
+      "episode": 17,
+      "reward": 0.34
+    },
+    {
+      "episode": 18,
+      "reward": 0.36
+    },
+    {
+      "episode": 19,
+      "reward": 0.38
+    },
+    {
+      "episode": 20,
+      "reward": 0.4
+    },
+    {
+      "episode": 21,
+      "reward": 0.42
+    },
+    {
+      "episode": 22,
+      "reward": 0.44
+    },
+    {
+      "episode": 23,
+      "reward": 0.46
+    },
+    {
+      "episode": 24,
+      "reward": 0.48
+    }
+  ],
+  "last_updated": 1770902893.332341
+}

@@ -1,0 +1,266 @@
+"""
+Portfolio 单元测试脚本
+
+测试组合交易核心模块（不依赖数据文件）
+"""
+
+import pytest
+import numpy as np
+import torch
+
+from core.config import SystemConfig, PortfolioConfig
+from portfolio.networks import PortfolioActorCritic
+from portfolio.reward import PortfolioReward
+from portfolio.portfolio_state import PortfolioState
+
+
+class TestPortfolioState:
+    """PortfolioState 测试"""
+
+    def test_initialization(self):
+        """测试初始化"""
+        state = PortfolioState(initial_cash=100000.0)
+        assert state.cash == 100000.0
+        assert state.total_value == 100000.0
+        assert len(state.positions) == 0
+        assert len(state.stock_values) == 0
+
+    def test_update_prices(self):
+        """测试价格更新"""
+        state = PortfolioState(initial_cash=100000.0)
+        prices = {
+            "600019": 10.0,
+            "600000": 5.0
+        }
+        state.positions = {
+            "600019": 100,  # 100 shares @ 10
+            "600000": 200   # 200 shares @ 5
+        }
+        new_value = state.update_prices(prices)
+        # 100*10 + 200*5 + 100000 = 102000
+        assert new_value == 102000.0
+        assert state.total_value == 102000.0
+
+    def test_get_position_weight(self):
+        """测试持仓权重计算"""
+        state = PortfolioState(initial_cash=100000.0)
+        prices = {"600019": 10.0}
+        state.positions = {"600019": 100}  # 1000 value
+        state.cash = 90000.0
+        state.total_value = 100000.0
+        weight = state.get_position_weight("600019", 10.0)
+        assert abs(weight - 0.01) < 1e-6  # 1% weight
+
+    def test_get_portfolio_return(self):
+        """测试组合收益率"""
+        state = PortfolioState(initial_cash=100000.0)
+        state.total_value = 110000.0
+        ret = state.get_portfolio_return()
+        assert abs(ret - 0.1) < 1e-6
+
+    def test_get_cash_ratio(self):
+        """测试现金比例"""
+        state = PortfolioState(initial_cash=100000.0)
+        state.cash = 20000.0
+        state.total_value = 100000.0
+        ratio = state.get_cash_ratio()
+        assert abs(ratio - 0.2) < 1e-6
+
+
+class TestPortfolioReward:
+    """PortfolioReward 测试"""
+
+    @pytest.fixture
+    def reward_fn(self):
+        return PortfolioReward(PortfolioConfig())
+
+    def test_reward_calculation(self, reward_fn):
+        """测试奖励计算"""
+        reward, components, vector = reward_fn.calculate(
+            portfolio_return=0.01,  # 1% daily return
+            benchmark_return=0.005,
+            total_value=101000.0,
+            initial_value=100000.0,
+            terminated=False
+        )
+        assert 'annualized_return' in components
+        assert 'downside_penalty' in components
+        assert 'differential_return' in components
+        assert vector.shape == (5,)  # MHV 5 heads
+
+    def test_reward_terminal(self, reward_fn):
+        """测试终止奖励"""
+        reward, components, vector = reward_fn.calculate(
+            portfolio_return=0.01,
+            benchmark_return=0.005,
+            total_value=110000.0,  # 10% total return
+            initial_value=100000.0,
+            terminated=True
+        )
+        assert components['terminal_reward'] > 0
+
+    def test_reward_reset(self, reward_fn):
+        """测试重置"""
+        reward_fn.portfolio_returns_history.append(0.01)
+        reward_fn.portfolio_returns_history.append(0.02)
+        assert len(reward_fn.portfolio_returns_history) == 2
+
+        reward_fn.reset()
+        assert len(reward_fn.portfolio_returns_history) == 0
+
+
+class TestPortfolioNetworks:
+    """PortfolioActorCritic 网络测试"""
+
+    def test_initialization(self):
+        """测试网络初始化"""
+        state_dim = 30 + 5  # features + 2 account + 3 prediction
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=128,
+            n_attention_heads=4,
+            n_attention_layers=2
+        )
+        # Check trainable params
+        params = policy.get_trainable_params()
+        assert 'backbone' in params
+        assert 'cross_attention' in params
+        assert 'actor' in params
+        assert 'critic' in params
+        assert params['total'] > 0
+
+    def test_forward(self):
+        """测试前向传播"""
+        state_dim = 30 + 5
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=64
+        )
+
+        # Create dummy input: (B=2, N=3, T=10, F=35)
+        batch_size = 2
+        n_stocks = 3
+        seq_len = 10
+        states = torch.randn(batch_size, n_stocks, seq_len, state_dim)
+
+        weight_logits, value, return_preds, head_values = policy(states)
+
+        # Check output shapes
+        assert weight_logits.shape == (batch_size, n_stocks + 1)  # +1 for cash
+        assert value.shape == (batch_size, 1)
+        assert head_values.shape == (batch_size, 5)  # MHV 5 heads
+
+    def test_get_action(self):
+        """测试动作采样"""
+        state_dim = 30 + 5
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=64
+        )
+
+        states = torch.randn(1, 3, 10, state_dim)
+        action, log_prob = policy.get_action(states, deterministic=True)
+
+        assert action.shape == (1, 4)  # 3 stocks + 1 cash
+        assert log_prob.shape == (1, 4)
+
+    def test_evaluate(self):
+        """测试动作评估"""
+        state_dim = 30 + 5
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=64
+        )
+
+        states = torch.randn(2, 3, 10, state_dim)
+        actions = torch.softmax(torch.randn(2, 4), dim=-1)
+
+        log_probs, values, entropy = policy.evaluate(states, actions)
+
+        assert log_probs.shape == (2,)
+        assert values.shape == (2, 1)
+        assert entropy.shape == (2,)
+
+    def test_freeze_unfreeze_backbone(self):
+        """测试课程学习 - 冻结/解冻 backbone"""
+        state_dim = 35
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=64
+        )
+
+        # Freeze backbone
+        policy.freeze_backbone()
+        for param in policy.backbone.parameters():
+            assert not param.requires_grad
+
+        # Unfreeze
+        policy.unfreeze_backbone()
+        for param in policy.backbone.parameters():
+            assert param.requires_grad
+
+
+class TestPortfolioConfig:
+    """PortfolioConfig 测试"""
+
+    def test_config_defaults(self):
+        """测试默认配置"""
+        config = PortfolioConfig()
+        assert config.min_stocks == 3
+        assert config.max_stocks == 10
+        assert config.initial_cash == 1000000.0
+        assert len(config.stock_pool) == 3
+        assert config.use_curriculum == True
+
+    def test_config_custom(self):
+        """测试自定义配置"""
+        config = PortfolioConfig(
+            min_stocks=1,
+            max_stocks=5,
+            initial_cash=500000.0
+        )
+        assert config.min_stocks == 1
+        assert config.max_stocks == 5
+        assert config.initial_cash == 500000.0
+
+    def test_system_config_integration(self):
+        """测试 SystemConfig 包含 PortfolioConfig"""
+        config = SystemConfig()
+        assert hasattr(config, 'portfolio')
+        assert isinstance(config.portfolio, PortfolioConfig)
+
+    def test_config_to_dict(self):
+        """测试配置序列化"""
+        from dataclasses import asdict
+        config = PortfolioConfig()
+        data = asdict(config)
+
+        assert 'stock_pool' in data
+        assert 'min_stocks' in data
+        assert 'max_stocks' in data
+        assert 'initial_cash' in data
+
+    def test_config_from_dict(self):
+        """测试从字典加载配置"""
+        data = {
+            'portfolio': {
+                'stock_pool': [('600019', 'train')],
+                'min_stocks': 1,
+                'max_stocks': 5,
+                'initial_cash': 500000.0
+            }
+        }
+        config = SystemConfig.from_dict(data)
+
+        assert config.portfolio.min_stocks == 1
+        assert config.portfolio.max_stocks == 5
+        assert config.portfolio.initial_cash == 500000.0
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v", "--tb=short"])

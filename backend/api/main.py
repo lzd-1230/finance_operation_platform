@@ -1,0 +1,140 @@
+"""
+FastAPI application entry point.
+"""
+
+import os
+import sys
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+# Add project root directory to path (for absolute imports like 'from backend.xxx')
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning
+from backtest.manager import get_process_manager
+from training.gateway import get_training_gateway
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan handler for startup and shutdown events."""
+    # Startup: Restore running backtests and prepare training gateway
+    print("[API] Server starting up...")
+
+    # Initialize training gateway (lazy, starts when first WebSocket connects)
+    try:
+        gateway = get_training_gateway()
+        print("[API] Training gateway initialized")
+    except Exception as e:
+        print(f"[API] Warning: Failed to initialize training gateway: {e}")
+
+    # Restore running backtests
+    try:
+        process_manager = get_process_manager()
+        restored = process_manager.on_server_startup()
+        if restored:
+            print(f"[API] Restored {len(restored)} running backtest sessions")
+    except Exception as e:
+        print(f"[API] Warning: Failed to restore backtests: {e}")
+
+    yield
+
+    # Shutdown: Stop training gateway watcher
+    print("[API] Server shutting down...")
+    try:
+        gateway = get_training_gateway()
+        await gateway.stop_watcher()
+        print("[API] Training gateway watcher stopped")
+    except Exception as e:
+        print(f"[API] Warning: Failed to stop training gateway: {e}")
+
+    # By default, do NOT stop detached backtests.
+    # Use BACKTEST_STOP_ON_SHUTDOWN=1 to restore legacy behavior.
+    try:
+        should_stop_backtests = str(os.getenv("BACKTEST_STOP_ON_SHUTDOWN", "0")).lower() in ("1", "true", "yes")
+        if should_stop_backtests:
+            process_manager = get_process_manager()
+            stopped = process_manager.shutdown()
+            if stopped:
+                print(f"[API] Stopped {stopped} running backtest processes")
+        else:
+            print("[API] Skip stopping detached backtests on shutdown (BACKTEST_STOP_ON_SHUTDOWN=0)")
+    except Exception as e:
+        print(f"[API] Warning: Failed to stop backtests: {e}")
+
+
+def create_app() -> FastAPI:
+    """Create and configure FastAPI application."""
+
+    app = FastAPI(
+        title="RL Finance Trading System",
+        description="强化学习金融交易系统 API",
+        version="1.0.0",
+        docs_url="/api/docs",
+        redoc_url="/api/redoc",
+        lifespan=lifespan  # Add lifespan handler
+    )
+
+    # CORS middleware
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],  # In production, specify allowed origins
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Include routers
+    app.include_router(data.router, prefix="/api/data", tags=["Data Management"])
+    app.include_router(training.router, prefix="/api/training", tags=["Training"])
+    app.include_router(backtest.router, prefix="/api/backtest", tags=["Backtesting"])
+    app.include_router(models.router, prefix="/api/models", tags=["Model Management"])
+    app.include_router(validation.router, prefix="/api/validation", tags=["Validation"])
+    app.include_router(llm_config.router, prefix="/api/llm", tags=["LLM Configuration"])
+    app.include_router(portfolio.router, prefix="/api/portfolio", tags=["Portfolio Trading"])
+    app.include_router(prompt_tuning.router, prefix="/api/tuning", tags=["Prompt Tuning"])
+
+    # Health check endpoint
+    @app.get("/api/health")
+    async def health_check():
+        return {"status": "healthy", "version": "1.0.0"}
+
+    # Root endpoint
+    @app.get("/")
+    async def root():
+        return {
+            "message": "RL Finance Trading System API",
+            "docs": "/api/docs",
+            "version": "1.0.0"
+        }
+
+    return app
+
+
+# Create app instance
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+    import os
+
+    # 确保工作目录是项目根目录
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    os.chdir(project_root)
+
+    # 再次确保路径正确
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
+    uvicorn.run(
+        "api.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        reload_dirs=[project_root]
+    )
