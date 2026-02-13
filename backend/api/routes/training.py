@@ -164,6 +164,10 @@ class SessionInfo(BaseModel):
     error_message: Optional[str]
 
 
+# NOTE: SSE/WebSocket routes with specific paths MUST be defined BEFORE
+# generic /{session_id}/... routes to avoid path conflicts
+
+
 @router.post("/start")
 async def start_training(request: TrainingRequest):
     """Start a new training session."""
@@ -244,6 +248,123 @@ async def start_training(request: TrainingRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# Import required for SSE and WebSocket endpoints
+from streaming.sse_endpoint import (
+    create_sse_response,
+    get_last_event_id_from_request,
+    publish_sse_event,
+    SSEConfig,
+    EventDomain,
+    EventType
+)
+from streaming.event_bus import get_event_bus
+from training.gateway import get_training_gateway
+
+
+# SSE endpoint for training stream - MUST be before /{session_id}/... routes
+@router.get("/stream/{session_id}")
+async def training_stream(request: Request, session_id: str):
+    """
+    SSE endpoint for training real-time updates.
+
+    Features:
+    - Real-time progress updates (episode, step, metrics)
+    - Event types: init, progress, metric, completed, error
+    - Last-Event-ID header for reconnection recovery
+    - 15-second heartbeat
+    - Automatic event replay on reconnection
+    """
+    # Get event bus
+    event_bus = get_event_bus()
+
+    # Get last event id for replay
+    last_event_id = get_last_event_id_from_request(request)
+
+    # Create event queue for external event injection
+    event_queue = asyncio.Queue()
+
+    # Subscribe to training events from gateway
+    gateway = get_training_gateway()
+    await gateway.subscribe_to_events(session_id, event_queue)
+
+    return create_sse_response(
+        session_id=session_id,
+        domain=EventDomain.TRAINING.value,
+        request=request,
+        event_bus=event_bus,
+        config=SSEConfig(heartbeat_interval=15),
+        last_event_id=last_event_id,
+        event_queue=event_queue
+    )
+
+
+# Legacy WebSocket connections (for backward compatibility during transition)
+# DEPRECATED: Use /api/training/stream/{session_id} SSE endpoint instead
+_ws_connections: Dict[str, List[WebSocket]] = {}
+
+
+@router.websocket("/ws/{session_id}")
+async def websocket_endpoint(websocket: WebSocket, session_id: str):
+    """DEPRECATED: WebSocket endpoint for real-time training updates.
+
+    WARNING: This endpoint is deprecated. Use SSE endpoint instead:
+    GET /api/training/stream/{session_id}
+
+    Migration: Replace WebSocket with SSE for better compatibility and simpler client code.
+    """
+    # Get gateway
+    gateway = get_training_gateway()
+
+    # Accept connection
+    await websocket.accept()
+    print(f"[Training WS] New connection for session: {session_id}")
+
+    # Register with gateway
+    registered = await gateway.add_websocket(session_id, websocket)
+    if not registered:
+        print(f"[Training WS] Session {session_id} not found")
+        await websocket.close(code=4004, reason="Session not found")
+        return
+
+    # Send initial status
+    session = gateway.get_session(session_id)
+    if session:
+        initial_data = session.to_progress_dict()
+        # Also get full status from manager
+        manager = get_training_manager()
+        full_status = manager.get_session_status(session_id)
+        if full_status:
+            initial_data.update({
+                "config": full_status.get("config"),
+                "model_path": full_status.get("model_path"),
+                "partial_weight_loaded": full_status.get("partial_weight_loaded"),
+            })
+        await websocket.send_json(initial_data)
+        print(f"[Training WS] Initial status sent: step={session.current_step}")
+
+    try:
+        # Keep connection alive - updates come via gateway broadcast
+        while True:
+            await asyncio.sleep(60)  # Long sleep, updates are event-driven
+            # Send heartbeat to keep connection alive
+            try:
+                await websocket.send_json({"type": "heartbeat", "timestamp": datetime.now().isoformat()})
+            except Exception:
+                # Connection closed
+                break
+
+    except WebSocketDisconnect:
+        print(f"[Training WS] Client disconnected: {session_id}")
+    except Exception as e:
+        print(f"[Training WS] Error: {e}")
+    finally:
+        # Cleanup
+        await gateway.remove_websocket(session_id, websocket)
+        # Remove from legacy connections too
+        if session_id in _ws_connections:
+            _ws_connections[session_id] = [ws for ws in _ws_connections[session_id] if ws != websocket]
 
 
 @router.post("/{session_id}/stop")
@@ -487,127 +608,7 @@ async def get_loss_chart(session_id: str):
     return chart_data
 
 
-# Import training gateway for event-driven WebSocket
-from training.gateway import get_training_gateway, TrainingGatewayStatus
-from streaming.sse_endpoint import (
-    create_sse_response,
-    get_last_event_id_from_request,
-    publish_sse_event,
-    SSEConfig,
-    EventDomain,
-    EventType
-)
-from streaming.event_bus import get_event_bus
-
-# SSE endpoint for training stream - replaces WebSocket for most use cases
-@router.get("/stream/{session_id}")
-async def training_stream(request: Request, session_id: str):
-    """
-    SSE endpoint for training real-time updates.
-
-    Features:
-    - Real-time progress updates (episode, step, metrics)
-    - Event types: init, progress, metric, completed, error
-    - Last-Event-ID header for reconnection recovery
-    - 15-second heartbeat
-    - Automatic event replay on reconnection
-    """
-    # Get event bus
-    event_bus = get_event_bus()
-
-    # Get last event id for replay
-    last_event_id = get_last_event_id_from_request(request)
-
-    # Create event queue for external event injection
-    event_queue = asyncio.Queue()
-
-    # Subscribe to training events from gateway
-    gateway = get_training_gateway()
-    await gateway.subscribe_to_events(session_id, event_queue)
-
-    return create_sse_response(
-        session_id=session_id,
-        domain=EventDomain.TRAINING.value,
-        request=request,
-        event_bus=event_bus,
-        config=SSEConfig(heartbeat_interval=15),
-        last_event_id=last_event_id,
-        event_queue=event_queue
-    )
-
-
-# Legacy WebSocket connections (for backward compatibility during transition)
-# DEPRECATED: Use /api/training/stream/{session_id} SSE endpoint instead
-_ws_connections: Dict[str, List[WebSocket]] = {}
-
-
-@router.websocket("/ws/{session_id}")
-async def websocket_endpoint(websocket: WebSocket, session_id: str):
-    """DEPRECATED: WebSocket endpoint for real-time training updates.
-
-    WARNING: This endpoint is deprecated. Use SSE endpoint instead:
-    GET /api/training/stream/{session_id}
-
-    Features (deprecated):
-    - Registers connection with gateway for broadcast
-    - Receives immediate updates when training state changes
-    - Supports multiple concurrent clients per session
-
-    Migration: Replace WebSocket with SSE for better compatibility and simpler client code.
-    """
-    # Get gateway
-    gateway = get_training_gateway()
-
-    # Accept connection
-    await websocket.accept()
-    print(f"[Training WS] New connection for session: {session_id}")
-
-    # Register with gateway
-    registered = await gateway.add_websocket(session_id, websocket)
-    if not registered:
-        print(f"[Training WS] Session {session_id} not found")
-        await websocket.close(code=4004, reason="Session not found")
-        return
-
-    # Send initial status
-    session = gateway.get_session(session_id)
-    if session:
-        initial_data = session.to_progress_dict()
-        # Also get full status from manager
-        manager = get_training_manager()
-        full_status = manager.get_session_status(session_id)
-        if full_status:
-            initial_data.update({
-                "config": full_status.get("config"),
-                "model_path": full_status.get("model_path"),
-                "partial_weight_loaded": full_status.get("partial_weight_loaded"),
-            })
-        await websocket.send_json(initial_data)
-        print(f"[Training WS] Initial status sent: step={session.current_step}")
-
-    try:
-        # Keep connection alive - updates come via gateway broadcast
-        while True:
-            await asyncio.sleep(60)  # Long sleep, updates are event-driven
-            # Send heartbeat to keep connection alive
-            try:
-                await websocket.send_json({"type": "heartbeat", "timestamp": datetime.now().isoformat()})
-            except Exception:
-                # Connection closed
-                break
-
-    except WebSocketDisconnect:
-        print(f"[Training WS] Client disconnected: {session_id}")
-    except Exception as e:
-        print(f"[Training WS] Error: {e}")
-    finally:
-        # Cleanup
-        await gateway.remove_websocket(session_id, websocket)
-        # Remove from legacy connections too
-        if session_id in _ws_connections:
-            _ws_connections[session_id] = [ws for ws in _ws_connections[session_id] if ws != websocket]
-
-
+# Legacy broadcast function
 async def broadcast_to_session(session_id: str, message: dict):
     """Broadcast message to all WebSocket connections for a session.
 
