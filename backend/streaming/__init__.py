@@ -8,6 +8,7 @@ Streaming 模块 - 统一事件总线基座
 - aggregator: 数据聚合器 (平衡档批处理)
 - session_registry: 会话注册表 (生命周期管理、健康状态)
 - sse_endpoint: SSE 端点 (统一 envelope、heartbeat、Last-Event-ID 续传)
+- ipc: 跨进程通信 (UDP 回环、文件降级、子进程事件注入)
 """
 
 from .event_bus import (
@@ -55,6 +56,20 @@ from .sse_endpoint import (
     sse_endpoint
 )
 
+from .ipc import (
+    IPCEventType,
+    IPCMessage,
+    IPCConfig,
+    IPCError,
+    UDPConnectionError,
+    IPCSender,
+    IPCReceiver,
+    IPCBridge,
+    initialize_ipc,
+    shutdown_ipc,
+    send_ipc_event
+)
+
 __all__ = [
     # event_bus
     "Event",
@@ -93,4 +108,16 @@ __all__ = [
     "publish_sse_event",
     "parse_last_event_id",
     "sse_endpoint",
+    # ipc
+    "IPCEventType",
+    "IPCMessage",
+    "IPCConfig",
+    "IPCError",
+    "UDPConnectionError",
+    "IPCSender",
+    "IPCReceiver",
+    "IPCBridge",
+    "initialize_ipc",
+    "shutdown_ipc",
+    "send_ipc_event",
 ]
