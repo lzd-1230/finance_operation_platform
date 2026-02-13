@@ -1002,6 +1002,8 @@ async def tuning_websocket(websocket: WebSocket, session_id: str):
     # Track if we've already sent session_ended to avoid duplicates
     session_ended_sent = False
     last_progress_signature = None
+    last_keepalive_time = time.time()
+    keepalive_interval = 15.0  # Send keepalive every 15 seconds
 
     try:
         # Send initial state - ALWAYS send init, even if session doesn't exist yet
@@ -1039,6 +1041,16 @@ async def tuning_websocket(websocket: WebSocket, session_id: str):
                 # Wait for any message (heartbeat)
                 await asyncio.sleep(0.5)
 
+                # Send keepalive if no message sent for a while
+                current_time = time.time()
+                if current_time - last_keepalive_time >= keepalive_interval:
+                    try:
+                        await websocket.send_json({"type": "keepalive"})
+                        last_keepalive_time = current_time
+                        print(f"[TuningWS] Sent keepalive for {session_id}")
+                    except Exception as e:
+                        print(f"[TuningWS] Failed to send keepalive: {e}")
+
                 # Refresh session state from disk for subprocess sessions
                 session = _load_session_with_refresh(session_id)
                 if not session:
@@ -1060,6 +1072,7 @@ async def tuning_websocket(websocket: WebSocket, session_id: str):
                             _progress_payload_from_session(session_id, session)
                         )
                         last_progress_signature = current_progress_signature
+                        last_keepalive_time = current_time  # Reset keepalive timer on progress
 
                 # Check if session has ended - send session_ended ONLY ONCE
                 if session.status not in ("running", "pending") and not session_ended_sent:
