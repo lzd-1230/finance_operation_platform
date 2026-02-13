@@ -481,7 +481,7 @@ class LLMClient:
             import queue
 
             # Queue to signal timeout
-            timeout_queue = queue.Queue(max_size=1)
+            timeout_queue = queue.Queue(maxsize=1)
             iteration_done = threading.Event()
 
             def timeout_monitor():
