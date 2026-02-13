@@ -969,7 +969,7 @@
           "title": "DB迁移回归与一致性验证",
           "description": "在 MySQL 持久化模式下运行全链路回归，验证核心场景功能与历史数据迁移一致性。",
           "priority": "critical",
-          "status": "pending",
+          "status": "in_progress",
           "dependencies": [
             "phase3-005"
           ],
@@ -1038,7 +1038,7 @@
     "estimated_total_sessions": 49,
     "actual_sessions_used": 0,
     "current_focus": "phase1-001",
-    "last_updated": "2026-02-13T22:44:52.669998",
+    "last_updated": "2026-02-13T23:20:21.297766",
     "in_progress_features": 1
   }
 }

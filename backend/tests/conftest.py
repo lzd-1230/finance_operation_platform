@@ -2,9 +2,13 @@
 pytest 全局配置和 fixtures
 """
 import sys
+import os
 from pathlib import Path
 
 import pytest
+
+# 启用 JSON 状态回退模式用于测试（允许在没有 MySQL 的情况下运行）
+os.environ.setdefault("ENABLE_JSON_STATE_FALLBACK", "true")
 
 # conftest.py位于 backend/tests/conftest.py
 # __file__ = backend/tests/conftest.py
