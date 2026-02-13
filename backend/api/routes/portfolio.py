@@ -3,23 +3,17 @@ Portfolio API Routes
 
 组合交易 API 端点
 
-集成会话管理和 WebSocket 实时通信支持。
+集成会话管理和 SSE 实时通信支持。
 """
 
 import os
 import sys
 import traceback
 import json
+import asyncio
 from typing import List, Dict, Optional
 from datetime import datetime
-
-from fastapi import (
-    APIRouter,
-    HTTPException,
-    BackgroundTasks,
-    WebSocket,
-    WebSocketDisconnect,
-)
+from fastapi import APIRouter, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Request
 from pydantic import BaseModel, Field, field_validator
 import numpy as np
 import torch
@@ -255,6 +249,30 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
         status["session_id"] = status.pop("id")
         status["episode"] = status.pop("current_episode")
 
+        # Publish init event to Event Bus for SSE
+        try:
+            from streaming.sse_endpoint import publish_sse_event, EventDomain, EventType
+            publish_sse_event(
+                session_id=session_id,
+                event_type="started",
+                payload={
+                    "session_id": session_id,
+                    "status": "started",
+                    "config": {
+                        "stock_pool": [item.code for item in request.stock_pool],
+                        "num_episodes": request.num_episodes,
+                        "initial_cash": request.initial_cash,
+                    }
+                },
+                domain=EventDomain.PORTFOLIO.value
+            )
+        except Exception as e:
+            print(f"[Portfolio] Warning: Failed to publish init event: {e}")
+
+        # Add SSE URL to response
+        status["sse_url"] = f"/api/portfolio/training/stream/{session_id}"
+        status["websocket_url"] = f"/api/portfolio/ws/{session_id}"
+
         return TrainingStatusResponse(**status)
 
     except HTTPException:
@@ -398,6 +416,54 @@ async def portfolio_training_websocket(websocket: WebSocket, session_id: str):
         print(f"[Portfolio WS] Error for session {session_id}: {e}")
     finally:
         await gateway.remove_websocket(session_id, websocket)
+
+
+# Import required for SSE endpoint
+from streaming.sse_endpoint import (
+    create_sse_response,
+    get_last_event_id_from_request,
+    SSEConfig,
+    EventDomain,
+    EventType
+)
+from streaming.event_bus import get_event_bus
+
+
+@router.get("/training/stream/{session_id}")
+async def portfolio_training_stream(request: Request, session_id: str):
+    """
+    SSE endpoint for portfolio training real-time updates.
+
+    Features:
+    - Real-time progress updates (episode, metrics)
+    - Event types: init, progress, completed, error
+    - Last-Event-ID header for reconnection recovery
+    - 15-second heartbeat
+    - Automatic event replay on reconnection
+    """
+    # Get event bus
+    event_bus = get_event_bus()
+
+    # Get last event id for replay
+    last_event_id = get_last_event_id_from_request(request)
+
+    # Create event queue for external event injection
+    event_queue = asyncio.Queue()
+
+    # Register session for event queue if not already registered
+    gateway = get_portfolio_gateway()
+    gateway.register_event_queue(session_id, event_queue)
+
+    # Return SSE response
+    return create_sse_response(
+        session_id=session_id,
+        domain=EventDomain.PORTFOLIO.value,
+        request=request,
+        event_bus=event_bus,
+        config=SSEConfig(),
+        last_event_id=last_event_id,
+        event_queue=event_queue
+    )
 
 
 @router.post("/score", response_model=List[PortfolioScoreResponse])

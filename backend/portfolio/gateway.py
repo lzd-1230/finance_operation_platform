@@ -1,7 +1,8 @@
 """
-Portfolio Training Gateway - Event-driven WebSocket broadcasting for portfolio training progress.
+Portfolio Training Gateway - Event-driven SSE/WebSocket broadcasting for portfolio training progress.
 
 复用 training/gateway.py 的模式，为组合训练提供实时进度推送功能。
+支持 SSE (Server-Sent Events) 和 Event Bus 集成。
 """
 
 import asyncio
@@ -19,6 +20,14 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from portfolio.state_io import read_json_with_retry, get_state_dir
+
+# Import Event Bus for SSE support
+try:
+    from streaming.event_bus import get_event_bus, EventBus
+    EVENT_BUS_AVAILABLE = True
+except ImportError:
+    EVENT_BUS_AVAILABLE = False
+    EventBus = None
 
 
 class PortfolioGatewayStatus(Enum):
@@ -165,13 +174,14 @@ class PortfolioGatewaySession:
 
 class PortfolioTrainingGateway:
     """
-    Singleton gateway for managing portfolio training WebSocket connections.
+    Singleton gateway for managing portfolio training SSE/WebSocket connections.
 
     Features:
     - Multiple client connections per session
     - Event-driven broadcasting when state changes
     - Background file watcher for subprocess training
     - Automatic reconnection support
+    - SSE support via Event Bus integration
     """
 
     _instance = None
@@ -191,6 +201,17 @@ class PortfolioTrainingGateway:
 
         # WebSocket connections: session_id -> set of websockets
         self._websockets: Dict[str, Set[WebSocket]] = {}
+
+        # Event queues for SSE: session_id -> asyncio.Queue
+        self._event_queues: Dict[str, asyncio.Queue] = {}
+
+        # Event Bus for SSE (optional)
+        self._event_bus = None
+        if EVENT_BUS_AVAILABLE:
+            try:
+                self._event_bus = get_event_bus()
+            except Exception as e:
+                print(f"[PortfolioTrainingGateway] Warning: Event Bus not available: {e}")
 
         # Lock for thread-safe operations - lazy init in async context
         self._lock: Optional[asyncio.Lock] = None
@@ -216,6 +237,17 @@ class PortfolioTrainingGateway:
 
         self._initialized = True
         print("[PortfolioTrainingGateway] Initialized")
+
+    def register_event_queue(self, session_id: str, queue: asyncio.Queue):
+        """Register an event queue for SSE subscribers."""
+        self._event_queues[session_id] = queue
+        print(f"[PortfolioTrainingGateway] Event queue registered for session: {session_id}")
+
+    def unregister_event_queue(self, session_id: str):
+        """Unregister an event queue for SSE subscribers."""
+        if session_id in self._event_queues:
+            del self._event_queues[session_id]
+            print(f"[PortfolioTrainingGateway] Event queue unregistered for session: {session_id}")
 
     async def _get_lock(self) -> asyncio.Lock:
         """Get or create lock (lazy initialization in async context)."""
@@ -450,13 +482,9 @@ class PortfolioTrainingGateway:
                 print(f"[PortfolioTrainingGateway] WebSocket removed for session {session_id}, remaining: {len(self._websockets[session_id])}")
 
     async def _broadcast_progress(self, session_id: str):
-        """Broadcast progress update to all connected WebSockets."""
+        """Broadcast progress update to all connected WebSockets and SSE subscribers."""
         session = self._sessions.get(session_id)
         if not session:
-            return
-
-        websockets = self._websockets.get(session_id, set()).copy()
-        if not websockets:
             return
 
         # Always broadcast progress updates (no throttling) for smooth real-time updates
@@ -465,19 +493,33 @@ class PortfolioTrainingGateway:
 
         data = session.to_progress_dict()
 
-        dead_sockets = []
-        for ws in websockets:
-            try:
-                await ws.send_json(data)
-            except Exception:
-                dead_sockets.append(ws)
+        # Publish to Event Bus for SSE subscribers
+        self._publish_event_to_bus(session_id, "progress", data)
 
-        # Clean up dead connections
-        for ws in dead_sockets:
-            await self.remove_websocket(session_id, ws)
+        # Push to event queues for SSE subscribers
+        event_queue = self._event_queues.get(session_id)
+        if event_queue:
+            try:
+                await event_queue.put({"type": "progress", "payload": data})
+            except Exception as e:
+                print(f"[PortfolioTrainingGateway] Error pushing to event queue: {e}")
+
+        # Send to WebSocket connections (legacy support)
+        websockets = self._websockets.get(session_id, set()).copy()
+        if websockets:
+            dead_sockets = []
+            for ws in websockets:
+                try:
+                    await ws.send_json(data)
+                except Exception:
+                    dead_sockets.append(ws)
+
+            # Clean up dead connections
+            for ws in dead_sockets:
+                await self.remove_websocket(session_id, ws)
 
     async def _broadcast_completion(self, session_id: str):
-        """Broadcast completion message to all connected WebSockets.
+        """Broadcast completion message to all connected WebSockets and SSE subscribers.
 
         Ensures terminal state events are sent exactly once to prevent duplicate messages.
         """
@@ -490,28 +532,48 @@ class PortfolioTrainingGateway:
             print(f"[PortfolioTrainingGateway] Terminal state already broadcast for session {session_id}, skipping")
             return
 
-        websockets = self._websockets.get(session_id, set()).copy()
-        if not websockets:
-            return
-
         # Mark as broadcast to prevent duplicates
         self._terminal_broadcasts[session_id] = True
 
         data = session.to_complete_dict()
 
-        # Track dead sockets during broadcast
-        dead_sockets = []
-        for ws in websockets:
-            try:
-                await ws.send_json(data)
-            except Exception:
-                dead_sockets.append(ws)
+        # Publish to Event Bus for SSE subscribers
+        self._publish_event_to_bus(session_id, "completed", data)
 
-        # Clean up dead connections
-        for ws in dead_sockets:
-            await self.remove_websocket(session_id, ws)
+        # Push to event queues for SSE subscribers
+        event_queue = self._event_queues.get(session_id)
+        if event_queue:
+            try:
+                await event_queue.put({"type": "completed", "payload": data})
+            except Exception as e:
+                print(f"[PortfolioTrainingGateway] Error pushing to event queue: {e}")
+
+        # Send to WebSocket connections (legacy support)
+        websockets = self._websockets.get(session_id, set()).copy()
+        if websockets:
+            # Track dead sockets during broadcast
+            dead_sockets = []
+            for ws in websockets:
+                try:
+                    await ws.send_json(data)
+                except Exception:
+                    dead_sockets.append(ws)
+
+            # Clean up dead connections
+            for ws in dead_sockets:
+                await self.remove_websocket(session_id, ws)
 
         print(f"[PortfolioTrainingGateway] Broadcast completion for session {session_id}, status={session.status.value}")
+
+    def _publish_event_to_bus(self, session_id: str, event_type: str, data: Dict[str, Any]):
+        """Publish portfolio event to Event Bus for SSE."""
+        if not self._event_bus:
+            return
+
+        try:
+            self._event_bus.publish(session_id, event_type, data)
+        except Exception as e:
+            print(f"[PortfolioTrainingGateway] Error publishing event to bus: {e}")
 
     async def broadcast_message(self, session_id: str, message: Dict[str, Any]):
         """Broadcast a custom message to all connected WebSockets."""
