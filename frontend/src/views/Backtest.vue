@@ -957,7 +957,7 @@ import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { VideoPlay, TrendCharts, Loading, InfoFilled, Edit, Plus, ArrowDown, Bottom, Clock, DocumentCopy, FolderAdd, Delete, Warning } from '@element-plus/icons-vue'
-import { backtestApi, modelsApi, dataApi, llmApi, createBacktestWebSocket } from '../api/index'
+import { backtestApi, modelsApi, dataApi, llmApi, createBacktestWebSocket, createBacktestSSE } from '../api/index'
 import LlmProfileDialog from '../components/LlmProfileDialog.vue'
 
 const route = useRoute()
@@ -2489,81 +2489,13 @@ const runRangeBacktest = async () => {
     // Show progress dialog
     showProgressDialog.value = true
 
-    // Connect WebSocket for progress updates
+    // Connect WebSocket for progress updates (SSE endpoint available at /api/backtest/stream/{session_id})
     backtestWebSocket.value = createBacktestWebSocket(startResult.session_id, {
       onOpen: () => {
-        console.log('[Backtest WS] 连接已建立, session_id:', startResult.session_id)
-      },
-      onProgress: (data) => {
-        // 【关键修复】如果用户已取消，忽略进度更新
-        if (sessionLifecycle.value === 'cancelled' || sessionLifecycle.value === 'cancelling') {
-          return
-        }
-        // 调试日志
-        console.log('[Backtest WS] Progress:', {
-          current_step: data.current_step,
-          total_steps: data.total_steps,
-          has_logs: !!(data.logs && data.logs.length > 0),
-          has_streaming: !!(data.streaming_chunks && data.streaming_chunks.length > 0),
-          type: data.type,
-          agent_type: data.agent_type,
-          has_latest_step_data: !!data.latest_step_data
-        })
-
-        progress.value = {
-          ...progress.value,
-          current_step: data.current_step,
-          total_steps: data.total_steps,
-          progress_percent: data.progress_percent,
-          current_date: data.current_date,
-          agent_type: data.agent_type,
-          elapsed_time: data.elapsed_time,
-          estimated_remaining: data.estimated_remaining,
-          step_time_ms: data.step_time_ms,
-          avg_step_time_ms: data.avg_step_time_ms,
-          total_decision_time_ms: data.total_decision_time_ms,
-          llm_failure_total: data.llm_failure_total ?? progress.value.llm_failure_total,
-          llm_failure_consecutive: data.llm_failure_consecutive ?? progress.value.llm_failure_consecutive,
-          llm_fallback_hold_count: data.llm_fallback_hold_count ?? progress.value.llm_fallback_hold_count,
-          llm_last_error: data.llm_last_error ?? progress.value.llm_last_error
-        }
-
-        const stepId = data.current_step
-
-        // Handle debug log messages - group by step (support both single log and logs array)
-        // 使用日志自带的 step_id，而不是 data.current_step（解决时序问题）
-        if (data.logs && data.logs.length > 0) {
-          const entries = data.logs.map(log => ({
-            type: log.type,
-            content: log.content,
-            stepId: log.step_id !== undefined ? log.step_id : stepId,
-            actionType: log.action_type || ''
-          }))
-          void addStepLogsBatch(entries, { autoExpand: true })
-        } else if (data.log) {
-          // Backward compatibility for single log format
-          addStepLog(data.log.type, data.log.content, stepId, data.log.action_type, { autoExpand: true })
-        }
-
-        // Handle streaming chunks for real-time reasoning - 使用 chunk 中的 step_id
-        if (data.streaming_chunks && data.streaming_chunks.length > 0) {
-          const streamEntries = data.streaming_chunks.map(chunk => ({
-            type: 'streaming',
-            content: chunk.chunk,
-            stepId: chunk.step_id !== undefined ? chunk.step_id : stepId,
-            actionType: ''
-          }))
-          void addStepLogsBatch(streamEntries, { autoExpand: true })
-        }
-
-        // 【新增】如果有新的步骤数据，增量添加到图表
-        if (data.latest_step_data) {
-          upsertLatestStepData(data.latest_step_data, {
-            status: 'running',
-            agentType: data.agent_type || config.value.agent_type,
-            stockCode: config.value.stock_code,
-            sessionId: currentSessionId.value
-          })
+        console.log('[Backtest WS] Connection established, session_id:', startResult.session_id)
+        // Log SSE URL for debugging (SSE is optional, WS is primary)
+        if (startResult.sse_url) {
+          console.log('[Backtest] SSE endpoint available at:', startResult.sse_url)
         }
       },
       onComplete: (data) => {

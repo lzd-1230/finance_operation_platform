@@ -56,6 +56,17 @@ sys.path.insert(
 from backtest.session import get_session_manager, BacktestStatus
 from backtest.state_manager import get_state_manager
 
+# Import SSE streaming modules
+from streaming.event_bus import get_event_bus
+from streaming.sse_endpoint import (
+    create_sse_response,
+    SSEConfig,
+    EventDomain,
+    EventType,
+    get_last_event_id_from_request,
+    sse_endpoint,
+)
+
 router = APIRouter()
 
 
@@ -2642,7 +2653,8 @@ async def start_async_backtest(request: RangeBacktestRequest):
             "status": "started",
             "session_id": session.session_id,
             "process_type": "subprocess",
-            "message": "LLM Backtest started as independent process. Connect to WebSocket for progress updates.",
+            "message": "LLM Backtest started as independent process. Connect to SSE for progress updates.",
+            "sse_url": f"/api/backtest/stream/{session.session_id}",
         }
     else:
         # PPO backtest: 使用环境类运行回测（与训练一致）
@@ -2653,8 +2665,75 @@ async def start_async_backtest(request: RangeBacktestRequest):
             "status": "started",
             "session_id": session.session_id,
             "process_type": "thread",
-            "message": "Backtest started. Connect to WebSocket for progress updates.",
+            "sse_url": f"/api/backtest/stream/{session.session_id}",
+            "message": "Backtest started. Connect to SSE for progress updates.",
         }
+
+
+# SSE Endpoint for backtest real-time progress
+_backtest_event_queues: Dict[str, asyncio.Queue] = {}
+
+
+def _publish_backtest_event(session_id: str, event_type: str, data: dict):
+    """Publish backtest event to SSE subscribers."""
+    queue = _backtest_event_queues.get(session_id)
+    if queue:
+        try:
+            queue.put_nowait({"type": event_type, "payload": data})
+        except asyncio.QueueFull:
+            pass
+
+
+@router.get("/stream/{session_id}")
+async def backtest_stream(request: Request, session_id: str):
+    """
+    SSE endpoint for backtest real-time updates.
+
+    Features:
+    - Real-time progress updates (step, action, reasoning)
+    - Event types: init, progress, step_action, step_result, completed, error
+    - Last-Event-ID header for reconnection recovery
+    - 15-second heartbeat
+    - Automatic event replay on reconnection
+    """
+    # Get session
+    manager = get_session_manager()
+    session = manager.get_session(session_id)
+
+    # If session not in memory, try to restore from file
+    if not session:
+        session = manager.restore_session_from_file(session_id)
+
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+
+    # Get event bus
+    event_bus = get_event_bus()
+
+    # Get last event id for replay
+    last_event_id = get_last_event_id_from_request(request)
+
+    # Create event queue for this connection
+    event_queue = asyncio.Queue()
+    _backtest_event_queues[session_id] = event_queue
+
+    # Create SSE response
+    response = create_sse_response(
+        session_id=session_id,
+        domain=EventDomain.BACKTEST.value,
+        request=request,
+        event_bus=event_bus,
+        config=SSEConfig(heartbeat_interval=15),
+        last_event_id=last_event_id,
+        event_queue=event_queue
+    )
+
+    # Clean up queue when done
+    def cleanup():
+        _backtest_event_queues.pop(session_id, None)
+
+    # Return response with cleanup
+    return response
 
 
 @router.websocket("/ws/{session_id}")

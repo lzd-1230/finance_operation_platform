@@ -1,0 +1,448 @@
+import axios from 'axios'
+import { WebSocketManager } from '../utils/websocket-manager'
+
+const api = axios.create({
+    baseURL: '/api',
+    timeout: 300000  // 5 minutes default timeout
+})
+
+// Lightweight in-memory cache for deduping frequent GET requests.
+const responseCache = new Map()
+const inflightRequests = new Map()
+
+const buildCacheKey = (namespace, params = {}) =>
+    `${namespace}:${JSON.stringify(params || {})}`
+
+const getCachedResponse = async (cacheKey, fetcher, options = {}) => {
+    const { ttlMs = 0, force = false } = options
+    const now = Date.now()
+
+    if (!force) {
+        const cached = responseCache.get(cacheKey)
+        if (cached && (ttlMs <= 0 || now - cached.timestamp <= ttlMs)) {
+            return cached.data
+        }
+
+        const inflight = inflightRequests.get(cacheKey)
+        if (inflight) {
+            return inflight
+        }
+    }
+
+    const requestPromise = (async () => {
+        const data = await fetcher()
+        responseCache.set(cacheKey, {
+            data,
+            timestamp: Date.now()
+        })
+        return data
+    })()
+
+    inflightRequests.set(cacheKey, requestPromise)
+
+    try {
+        return await requestPromise
+    } finally {
+        if (inflightRequests.get(cacheKey) === requestPromise) {
+            inflightRequests.delete(cacheKey)
+        }
+    }
+}
+
+const invalidateCache = (namespacePrefix = '') => {
+    if (!namespacePrefix) {
+        responseCache.clear()
+        inflightRequests.clear()
+        return
+    }
+
+    for (const key of responseCache.keys()) {
+        if (key.startsWith(namespacePrefix)) {
+            responseCache.delete(key)
+        }
+    }
+
+    for (const key of inflightRequests.keys()) {
+        if (key.startsWith(namespacePrefix)) {
+            inflightRequests.delete(key)
+        }
+    }
+}
+
+// Request interceptor
+api.interceptors.request.use(
+    config => {
+        return config
+    },
+    error => {
+        return Promise.reject(error)
+    }
+)
+
+// Response interceptor
+api.interceptors.response.use(
+    response => response.data,
+    error => {
+        console.error('API Error:', error)
+        return Promise.reject(error)
+    }
+)
+
+// Health check
+export const checkApiHealth = () => api.get('/health')
+
+// Data API
+export const dataApi = {
+    listSources: () => api.get('/data/sources'),
+    listFiles: () => api.get('/data/files'),
+    switchSource: (sourceId) => api.post(`/data/sources/${sourceId}/switch`),
+    listStocks: (params) => api.get('/data/stocks', { params }),
+    searchStocks: (keyword) => api.get('/data/stocks/search', { params: { keyword } }),
+    checkStock: (code) => api.get(`/data/stocks/${code}/check`),
+    downloadStock: (data) => api.post('/data/stocks/download', data),
+    processStock: (data) => api.post('/data/stocks/process', data),
+    updateStock: (code, adjust = 'hfq') => api.post(`/data/stocks/${code}/update`, null, { params: { adjust } }),
+    getStockData: (code, params) => api.get(`/data/stocks/${code}`, { params }),
+    getStockPreview: (code, dataset) => api.get(`/data/stocks/${code}/preview`, { params: { dataset } }),
+    getIndicators: () => api.get('/data/indicators')
+}
+
+// Training API
+export const trainingApi = {
+    start: (config) => api.post('/training/start', config),
+    stop: (sessionId) => api.post(`/training/${sessionId}/stop`),
+    resume: (sessionId, config) => api.post(`/training/${sessionId}/resume`, config),
+    getStatus: (sessionId) => api.get(`/training/${sessionId}/status`),
+    listSessions: () => api.get('/training/sessions'),
+    getMetrics: (sessionId) => api.get(`/training/${sessionId}/metrics`),
+    getDetail: (sessionId) => api.get(`/training/${sessionId}/detail`),
+    delete: (sessionId) => api.delete(`/training/${sessionId}`),
+    getLossChart: (sessionId) => api.get(`/training/${sessionId}/loss-chart`),
+    getEpisode: (sessionId, episodeNum) => api.get(`/training/${sessionId}/episode/${episodeNum}`)
+}
+
+// Backtest API - with configurable timeout
+export const backtestApi = {
+    run: (config, timeout = 300000) => api.post('/backtest/run', config, { timeout }),
+    runRange: (config, timeout = 300000) => api.post('/backtest/run-range', config, { timeout }),
+    // Async backtest with progress
+    startAsync: (config) => api.post('/backtest/start-async', config),
+    cancel: (sessionId) => api.post(`/backtest/${sessionId}/cancel`),
+    cancelAndDelete: (sessionId) => api.post(`/backtest/${sessionId}/cancel-and-delete`),
+    delete: async (sessionId) => {
+        const result = await api.delete(`/backtest/${sessionId}`)
+        invalidateCache('backtest-history:')
+        return result
+    },
+    getStatus: (sessionId) => api.get(`/backtest/${sessionId}/status`),
+    getRunning: () => api.get('/backtest/running'),
+    getKlineData: (stockCode, dataset = 'raw', startDate = null, endDate = null) =>
+        api.get(`/backtest/kline/${stockCode}`, {
+            params: { dataset, start_date: startDate, end_date: endDate }
+        }),
+    getResults: (logDir, episode) => api.get(`/backtest/results/${logDir}`, { params: { episode } }),
+    getAssetChart: (logDir) => api.get(`/backtest/chart/asset/${logDir}`),
+    getActionsChart: (logDir) => api.get(`/backtest/chart/actions/${logDir}`),
+    getRewardChart: (logDir) => api.get(`/backtest/chart/reward/${logDir}`),
+    getWinrateChart: (logDir, params) => api.get(`/backtest/chart/winrate/${logDir}`, { params }),
+    listLogs: () => api.get('/backtest/logs'),
+    getSessionDetail: (sessionId) => api.get(`/backtest/session/${sessionId}`),
+    getActionDetail: (sessionId, params) => api.get(`/backtest/${sessionId}/action`, { params }),
+    // LLM data for recovery
+    getLlmData: (sessionId, params = {}) => api.get(`/backtest/${sessionId}/llm-data`, { params }),
+    // Resume backtest
+    resume: (sessionId) => api.post(`/backtest/resume/${sessionId}`),
+    // History and full results (new)
+    listHistory: (params = {}, options = {}) =>
+        getCachedResponse(
+            buildCacheKey('backtest-history', params),
+            () => api.get('/backtest/history', { params }),
+            { ttlMs: 10000, ...options }
+        ),
+    getFullResult: (sessionId) => api.get(`/backtest/${sessionId}/full-result`),
+    getStepData: (sessionId, params) => api.get(`/backtest/${sessionId}/step-data`, { params }),
+    // Streaming history for recovery after reconnection
+    getStreamingHistory: (sessionId, params) => api.get(`/backtest/${sessionId}/streaming-history`, { params })
+}
+
+// Models API
+export const modelsApi = {
+    list: () => api.get('/models'),
+    get: (name) => api.get(`/models/${name}`),
+    delete: (name) => api.delete(`/models/${name}`),
+    copy: (name, newName) => api.post(`/models/${name}/copy`, null, { params: { new_name: newName } }),
+    getByEnv: (envName) => api.get(`/models/by-env/${envName}`)
+}
+
+// Validation API
+export const validationApi = {
+    predictHistory: (config) => api.post('/validation/predict-history', config),
+    predictNext: (config) => api.post('/validation/predict-next', config),
+    availableData: () => api.get('/validation/available-data'),
+    // LLM Validation methods
+    startLlmValidation: (config) => api.post('/validation/start', config),
+    getValidationStatus: (sessionId) => api.get(`/validation/${sessionId}/status`),
+    cancelValidation: (sessionId) => api.post(`/validation/${sessionId}/cancel`),
+    getValidationResult: (sessionId) => api.get(`/validation/${sessionId}/result`),
+    listValidations: () => api.get('/validation/list')
+}
+
+// LLM Configuration API
+export const llmApi = {
+    // Legacy single config
+    getConfig: () => api.get('/llm/config'),
+    saveConfig: (config) => api.post('/llm/config', config),
+    testConnection: (config) => api.post('/llm/test', config),
+    listModels: () => api.get('/llm/models'),
+    // Profile management
+    listProfiles: (options = {}) =>
+        getCachedResponse(
+            buildCacheKey('llm-profiles', { list: true }),
+            () => api.get('/llm/profiles'),
+            { ttlMs: 30000, ...options }
+        ),
+    getProfile: (id) => api.get(`/llm/profiles/${id}`),
+    createProfile: async (data) => {
+        const result = await api.post('/llm/profiles', data)
+        invalidateCache('llm-profiles:')
+        return result
+    },
+    updateProfile: async (id, data) => {
+        const result = await api.put(`/llm/profiles/${id}`, data)
+        invalidateCache('llm-profiles:')
+        return result
+    },
+    deleteProfile: async (id) => {
+        const result = await api.delete(`/llm/profiles/${id}`)
+        invalidateCache('llm-profiles:')
+        return result
+    },
+    testProfileConnection: (id) => api.post(`/llm/profiles/${id}/test`)
+}
+
+// Portfolio API
+export const portfolioApi = {
+    // Training
+    startTraining: (config) => api.post('/portfolio/training/start', config),
+    stopTraining: (sessionId) => api.post(`/portfolio/training/${sessionId}/stop`),
+    resumeTraining: (sessionId, config) => api.post(`/portfolio/training/${sessionId}/resume`, config),
+    getTrainingStatus: (sessionId) => api.get(`/portfolio/training/${sessionId}/status`),
+    listSessions: () => api.get('/portfolio/training/sessions'),
+    getMetrics: (sessionId) => api.get(`/portfolio/training/${sessionId}/metrics`),
+    deleteSession: async (sessionId) => {
+        const result = await api.delete(`/portfolio/training/${sessionId}`)
+        invalidateCache('portfolio-sessions:')
+        return result
+    },
+    // Scoring
+    scoreStocks: (request) => api.post('/portfolio/score', request),
+    // Recommendation
+    getRecommendation: (request) => api.post('/portfolio/recommend', request),
+    // Backtest
+    startBacktest: (config) => api.post('/portfolio/backtest/start', config),
+    // Models
+    listModels: () => api.get('/portfolio/models/list')
+}
+
+// WebSocket connection - use WebSocketManager for stability
+export const createTrainingWebSocket = (sessionId, callbacks = {}) => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const url = `${protocol}//${window.location.host}/api/training/ws/${sessionId}`
+
+    const manager = new WebSocketManager({
+        url,
+        sessionId,
+        callbacks: {
+            onOpen: callbacks.onOpen,
+            onProgress: callbacks.onProgress,
+            onComplete: callbacks.onComplete,
+            onError: callbacks.onError,
+            onClose: callbacks.onClose,
+            onReconnecting: callbacks.onReconnecting,
+            onVisibilityChange: callbacks.onVisibilityChange
+        },
+        maxReconnectAttempts: 10,
+        reconnectDelay: 1000,
+        heartbeatTimeout: 30000
+    })
+
+    manager.connect()
+    return manager
+}
+
+// Backtest WebSocket connection - use WebSocketManager for stability
+export const createBacktestWebSocket = (sessionId, callbacks = {}) => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const url = `${protocol}//${window.location.host}/api/backtest/ws/${sessionId}`
+
+    const manager = new WebSocketManager({
+        url,
+        sessionId,
+        callbacks: {
+            onOpen: callbacks.onOpen,
+            onProgress: callbacks.onProgress,
+            onComplete: callbacks.onComplete,
+            onError: callbacks.onError,
+            onClose: callbacks.onClose,
+            onReconnecting: callbacks.onReconnecting,
+            onVisibilityChange: callbacks.onVisibilityChange
+        },
+        maxReconnectAttempts: 10,
+        reconnectDelay: 1000,
+        heartbeatTimeout: 30000
+    })
+
+    manager.connect()
+    return manager
+}
+
+// Backtest SSE connection - uses EventSource for Server-Sent Events
+export const createBacktestSSE = (sessionId, callbacks = {}) => {
+    let eventSource = null
+    let reconnectTimer = null
+    let lastEventId = null
+    let isConnected = false
+    let isManualClose = false
+    const maxReconnectAttempts = 10
+    let reconnectAttempts = 0
+    const reconnectDelay = 1000
+
+    const connect = () => {
+        const url = `/api/backtest/stream/${sessionId}` + (lastEventId ? `?since_event_id=${encodeURIComponent(lastEventId)}` : '')
+
+        eventSource = new EventSource(url)
+
+        eventSource.onopen = () => {
+            console.log('[Backtest SSE] Connected, session:', sessionId)
+            isConnected = true
+            isManualClose = false
+            reconnectAttempts = 0
+            if (callbacks.onOpen) {
+                callbacks.onOpen()
+            }
+        }
+
+        eventSource.onmessage = (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                if (callbacks.onProgress) {
+                    callbacks.onProgress(data.payload)
+                }
+            } catch (e) {
+                console.error('[Backtest SSE] Failed to parse message:', e)
+            }
+        }
+
+        eventSource.addEventListener('completed', (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                if (callbacks.onComplete) {
+                    callbacks.onComplete(data.payload)
+                }
+            } catch (e) {
+                console.error('[Backtest SSE] Failed to parse completed:', e)
+            }
+        })
+
+        eventSource.addEventListener('error', (event) => {
+            console.error('[Backtest SSE] Error event:', event)
+            if (callbacks.onError) {
+                callbacks.onError(new Error('SSE connection error'))
+            }
+        })
+
+        eventSource.onerror = (error) => {
+            console.error('[Backtest SSE] Connection error:', error)
+            isConnected = false
+
+            if (callbacks.onClose) {
+                callbacks.onClose({ code: -1, reason: 'SSE error' })
+            }
+
+            // Auto-reconnect unless manually closed
+            if (!isManualClose && reconnectAttempts < maxReconnectAttempts) {
+                reconnectAttempts++
+                console.log(`[Backtest SSE] Reconnecting (${reconnectAttempts}/${maxReconnectAttempts})...`)
+                reconnectTimer = setTimeout(connect, reconnectDelay * reconnectAttempts)
+            }
+        }
+    }
+
+    const close = () => {
+        isManualClose = true
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        if (eventSource) {
+            eventSource.close()
+            eventSource = null
+        }
+        isConnected = false
+    }
+
+    connect()
+
+    return {
+        close,
+        isConnected: () => isConnected,
+        getLastEventId: () => lastEventId
+    }
+}
+
+// Validation WebSocket connection - use WebSocketManager for stability
+export const createValidationWebSocket = (sessionId, callbacks = {}) => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const url = `${protocol}//${window.location.host}/api/validation/ws/${sessionId}`
+
+    const manager = new WebSocketManager({
+        url,
+        sessionId,
+        callbacks: {
+            onOpen: callbacks.onOpen,
+            onProgress: callbacks.onProgress,
+            onComplete: callbacks.onComplete,
+            onError: callbacks.onError,
+            onClose: callbacks.onClose,
+            onReconnecting: callbacks.onReconnecting,
+            onVisibilityChange: callbacks.onVisibilityChange
+        },
+        maxReconnectAttempts: 10,
+        reconnectDelay: 1000,
+        heartbeatTimeout: 30000
+    })
+
+    manager.connect()
+    return manager
+}
+
+// Portfolio Training WebSocket connection - use WebSocketManager for stability
+export const createPortfolioTrainingWebSocket = (sessionId, callbacks = {}) => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    // 后端路由: /api/portfolio/ws/{session_id}
+    const url = `${protocol}//${window.location.host}/api/portfolio/ws/${sessionId}`
+
+    const manager = new WebSocketManager({
+        url,
+        sessionId,
+        callbacks: {
+            onOpen: callbacks.onOpen,
+            onProgress: callbacks.onProgress,
+            onComplete: callbacks.onComplete,
+            onError: callbacks.onError,
+            onClose: callbacks.onClose,
+            onReconnecting: callbacks.onReconnecting,
+            onVisibilityChange: callbacks.onVisibilityChange
+        },
+        maxReconnectAttempts: 10,
+        reconnectDelay: 1000,
+        heartbeatTimeout: 30000
+    })
+
+    manager.connect()
+    return manager
+}
+
+export default api
