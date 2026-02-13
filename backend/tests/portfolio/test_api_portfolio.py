@@ -24,7 +24,7 @@ import asyncio
 import tempfile
 import shutil
 import json
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 
 from api.main import app
@@ -155,8 +155,9 @@ class TestStartTrainingEndpoint:
             }
             mock_get_manager.return_value = mock_manager
 
-            # Mock gateway
+            # Mock gateway with AsyncMock for async methods
             mock_gateway = Mock()
+            mock_gateway.start_watcher = AsyncMock()
             mock_get_gateway.return_value = mock_gateway
 
             response = client.post("/api/portfolio/training/start", json=valid_training_request)
@@ -281,6 +282,7 @@ class TestAPIIntegrationFullFlow:
             mock_get_manager.return_value = mock_manager
 
             mock_gateway = Mock()
+            mock_gateway.start_watcher = AsyncMock()
             mock_get_gateway.return_value = mock_gateway
 
             # 1. 启动训练
