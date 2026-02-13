@@ -582,7 +582,7 @@ class BacktestStateManager:
                 if elapsed > timeout:
                     print(f"[BacktestStateManager] Lock timeout for {session_id} after {timeout}s")
                     return False
-                time.sleep(0.05)  # 等待 50ms 后重试
+                time.sleep(0.1)  # 等待 100ms 后重试
 
             except PermissionError as e:
                 elapsed = time.time() - start_time
@@ -664,8 +664,8 @@ class BacktestStateManager:
                 return True
 
         # 重试删除锁文件（Windows 上可能因为文件句柄未关闭而失败）
-        max_retries = 3
-        retry_delay = 0.1  # 100ms
+        max_retries = 5
+        retry_delay = 0.2  # 200ms
 
         for attempt in range(max_retries):
             try:

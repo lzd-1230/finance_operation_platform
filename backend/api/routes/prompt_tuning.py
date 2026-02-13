@@ -13,10 +13,11 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 # Ensure project root directory is in sys.path for absolute imports
 # __file__ = backend/api/routes/prompt_tuning.py
@@ -1182,3 +1183,63 @@ async def tuning_websocket(websocket: WebSocket, session_id: str):
     finally:
         print(f"[TuningWS] Cleaning up WebSocket for session: {session_id}")
         await session_mgr.remove_websocket(session_id, websocket)
+
+
+# ==================== Push Output Compatible Endpoint ====================
+# This endpoint provides compatibility for output push scenarios
+# and serves as an alternative to SSE streaming for specific use cases
+
+
+class PushOutputRequest(BaseModel):
+    """Request to push output data to a session."""
+
+    session_id: str = Field(..., description="Target session ID")
+    event_type: str = Field(..., description="Event type (e.g., progress, output, error)")
+    data: Dict[str, Any] = Field(default_factory=dict, description="Event data payload")
+
+
+@router.post("/push-output")
+async def push_output(request: PushOutputRequest):
+    """Push output data to a tuning session.
+
+    This endpoint allows external processes to push output data to a session,
+    which will be distributed to connected clients via SSE/WebSocket.
+
+    Args:
+        request: PushOutputRequest containing session_id, event_type, and data
+
+    Returns:
+        Success response with event_id
+    """
+    session_mgr = get_tuning_session_manager()
+    event_bus = get_event_bus()
+
+    # Create event data
+    event_data = {
+        "type": request.event_type,
+        "session_id": request.session_id,
+        "data": request.data,
+        "timestamp": datetime.now().isoformat()
+    }
+
+    # Publish event to event bus for SSE distribution
+    event_bus.publish(
+        session_id=request.session_id,
+        event_type=request.event_type,
+        data=event_data
+    )
+
+    # Also try to broadcast via session manager (WebSocket fallback)
+    try:
+        await session_mgr.broadcast(request.session_id, event_data)
+    except Exception as e:
+        # Log but don't fail - SSE should still work
+        print(f"[PushOutput] WebSocket broadcast failed, SSE still available: {e}")
+
+    return {
+        "status": "ok",
+        "session_id": request.session_id,
+        "event_type": request.event_type,
+        "message": "Output pushed successfully"
+    }
+
