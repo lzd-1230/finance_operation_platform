@@ -6,6 +6,7 @@
 
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List
@@ -14,26 +15,46 @@ from .models import TuningSession
 
 logger = logging.getLogger(__name__)
 
+# 环境变量控制是否启用 JSON 回退（默认禁用）
+ENABLE_JSON_FALLBACK = os.getenv("ENABLE_JSON_STATE_FALLBACK", "false").lower() in ("true", "1", "yes")
+
 # 延迟导入数据库模块
 try:
     from backend.core.db_pool import get_db_pool
     DATABASE_AVAILABLE = True
 except ImportError:
     DATABASE_AVAILABLE = False
-    logger.warning("Database pool not available, falling back to JSON storage")
+    if not ENABLE_JSON_FALLBACK:
+        logger.warning("Database pool not available and JSON fallback disabled via ENABLE_JSON_STATE_FALLBACK")
+    else:
+        logger.warning("Database pool not available, falling back to JSON storage")
 
 
 class DatabaseTuningStateManager:
-    """数据库优先的 Prompt Tuning 状态管理器"""
+    """数据库优先的 Prompt Tuning 状态管理器
 
-    def __init__(self, fallback_to_json: bool = True):
+    默认行为：
+    - 仅使用数据库存储
+    - 不写入 JSON 文件（除非 ENABLE_JSON_STATE_FALLBACK=true）
+
+    回退模式（ENABLE_JSON_STATE_FALLBACK=true）：
+    - 数据库不可用时回退到 JSON 存储
+    - 可以从 JSON 读取旧数据（用于迁移）
+    """
+
+    def __init__(self, fallback_to_json: Optional[bool] = None):
         """
         初始化状态管理器
 
         Args:
             fallback_to_json: 当数据库不可用时是否回退到 JSON 存储
+                             None 时使用环境变量 ENABLE_JSON_STATE_FALLBACK 控制
         """
-        self.fallback_to_json = fallback_to_json
+        # 优先使用参数，否则使用环境变量
+        self.fallback_to_json = (
+            fallback_to_json if fallback_to_json is not None
+            else ENABLE_JSON_FALLBACK
+        )
         self._json_state_dir = self._get_tuning_state_dir()
 
         # 检查数据库可用性
@@ -43,13 +64,16 @@ class DatabaseTuningStateManager:
                 # 测试数据库连接
                 pool = get_db_pool()
                 pool.health_check()
-                logger.info("DatabaseTuningStateManager initialized with database storage")
+                logger.info("DatabaseTuningStateManager initialized with database storage (JSON fallback=%s)" % self.fallback_to_json)
             except Exception as e:
-                logger.warning(f"Database not available: {e}, falling back to JSON")
+                logger.warning(f"Database not available: {e}, JSON fallback={self.fallback_to_json}")
                 self._db_available = False
 
         if not self._db_available and not self.fallback_to_json:
-            raise RuntimeError("Database not available and fallback_to_json=False")
+            raise RuntimeError(
+                "Database not available and JSON fallback disabled. "
+                "Set ENABLE_JSON_STATE_FALLBACK=true to enable fallback."
+            )
 
     def _get_tuning_state_dir(self) -> Path:
         """获取 tuning state 目录路径"""

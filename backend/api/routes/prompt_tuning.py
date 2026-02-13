@@ -39,7 +39,6 @@ from backend.prompt_tuning.models import (
     JudgeLLMConfig,
 )
 from backend.prompt_tuning.session_manager import get_tuning_session_manager
-from backend.prompt_tuning.state_manager import get_tuning_state_manager
 from backend.prompt_tuning.db_state_manager import get_db_tuning_state_manager
 from backend.prompt_tuning.mcp_server import (
     get_case_metrics,
@@ -126,7 +125,7 @@ def _load_session_with_refresh(session_id: str) -> Optional[TuningSession]:
         return None
 
     if session.process_type == "subprocess" and session.pid is not None:
-        disk_session = get_tuning_state_manager().load_session(session_id)
+        disk_session = get_db_tuning_state_manager().load_session(session_id)
         # Only trust well-formed persisted sessions.
         # Some tests mock state manager methods without return values (MagicMock),
         # and runtime code should ignore malformed payloads similarly.
@@ -268,7 +267,7 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
         session.pid = process.pid
         session.updated_at = datetime.now().isoformat()
         session_mgr.set_session(session)
-        await get_tuning_state_manager().async_save_session(session)
+        await get_db_tuning_state_manager().async_save_session(session)
 
         # Store process reference for management
         session_mgr.register_subprocess(session_id, process)
@@ -324,7 +323,7 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
                         print(
                             f"[Tuning] Session {session_id} ended: status={current_session.status}"
                         )
-                        state_mgr = get_tuning_state_manager()
+                        state_mgr = get_db_tuning_state_manager()
                         state_mgr.save_session(updated_session)
                         break
                 except Exception as e:
@@ -349,7 +348,7 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
                     try:
                         final_session = TuningSession.from_dict(final_data)
                         session_mgr.set_session(final_session)
-                        state_mgr = get_tuning_state_manager()
+                        state_mgr = get_db_tuning_state_manager()
                         state_mgr.save_session(final_session)
                     except Exception:
                         pass
@@ -363,7 +362,7 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
                         )
                         session.updated_at = datetime.now().isoformat()
                         session_mgr.set_session(session)
-                        state_mgr = get_tuning_state_manager()
+                        state_mgr = get_db_tuning_state_manager()
                         state_mgr.save_session(session)
                 break
 
@@ -380,7 +379,7 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
             session.error_message = f"无法启动调优子进程: {str(e)}"
             session.updated_at = datetime.now().isoformat()
             session_mgr.set_session(session)
-            state_mgr = get_tuning_state_manager()
+            state_mgr = get_db_tuning_state_manager()
             state_mgr.save_session(session)
             try:
                 await session_mgr.broadcast(
@@ -483,7 +482,7 @@ async def start_tuning(request: TuningRequest):
     )
 
     # Save session (use async to avoid blocking event loop during slow I/O)
-    state_mgr = get_tuning_state_manager()
+    state_mgr = get_db_tuning_state_manager()
     await state_mgr.async_save_session(session)
     session_mgr.set_session(session)
 
@@ -709,13 +708,13 @@ async def batch_delete_sessions(request: BatchDeleteRequest):
                     # Zombie session - mark as failed
                     session.status = "failed"
                     session.error_message = "Session deleted (was zombie)"
-                    state_mgr = get_tuning_state_manager()
+                    state_mgr = get_db_tuning_state_manager()
                     state_mgr.save_session(session)
 
             # Delete session
             clear_stop_signal(TUNING_STATE_DIR, session_id)
             session_mgr.remove_session(session_id)
-            state_mgr = get_tuning_state_manager()
+            state_mgr = get_db_tuning_state_manager()
             state_mgr.delete_session(session_id)
 
             results.append(
@@ -768,7 +767,7 @@ async def stop_session(session_id: str):
     request_stop_signal(TUNING_STATE_DIR, session_id)
     session.cancel_requested = True
     session.updated_at = datetime.now().isoformat()
-    state_mgr = get_tuning_state_manager()
+    state_mgr = get_db_tuning_state_manager()
     state_mgr.save_session(session)
     session_mgr.set_session(session)
     # Also set in-memory cancel flag for backward compatibility
@@ -838,13 +837,13 @@ async def delete_session(session_id: str, force: bool = Query(default=False)):
             session.error_message = (
                 "Session deleted (was zombie - task was missing or dead)"
             )
-            state_mgr = get_tuning_state_manager()
+            state_mgr = get_db_tuning_state_manager()
             state_mgr.save_session(session)
 
     # Remove from memory and disk
     clear_stop_signal(TUNING_STATE_DIR, session_id)
     session_mgr.remove_session(session_id)
-    state_mgr = get_tuning_state_manager()
+    state_mgr = get_db_tuning_state_manager()
     state_mgr.delete_session(session_id)
 
     return {"status": "deleted", "session_id": session_id}
@@ -861,7 +860,7 @@ async def recover_sessions():
         Dict with count of recovered sessions and their IDs
     """
     session_mgr = get_tuning_session_manager()
-    state_mgr = get_tuning_state_manager()
+    state_mgr = get_db_tuning_state_manager()
     recovered = []
 
     # Check all disk sessions for zombie sessions

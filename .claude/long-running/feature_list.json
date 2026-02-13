@@ -940,7 +940,7 @@
           "title": "清理剩余本地状态写入并提供兼容回退开关",
           "description": "完成全链路数据库主存储后，禁用默认 JSON 状态写入，保留可控的短期回退读取能力与迁移脚本。",
           "priority": "medium",
-          "status": "pending",
+          "status": "in_progress",
           "dependencies": [
             "phase3-004"
           ],
@@ -1038,7 +1038,7 @@
     "estimated_total_sessions": 49,
     "actual_sessions_used": 0,
     "current_focus": "phase1-001",
-    "last_updated": "2026-02-13T22:28:44.196877",
+    "last_updated": "2026-02-13T22:44:52.669998",
     "in_progress_features": 1
   }
 }
