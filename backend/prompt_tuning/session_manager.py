@@ -275,52 +275,18 @@ class TuningSessionManager:
                     del self._websockets[session_id]
 
     async def broadcast(self, session_id: str, message: dict):
-        """Broadcast a message to all WebSocket connections for a session.
+        """Broadcast a message via Event Bus (SSE).
+
+        NOTE: This method is deprecated. Broadcasting now happens via Event Bus.
+        This method is kept for backward compatibility but performs no actual WebSocket operations.
 
         Args:
             session_id: Session identifier
             message: Message to send (will be JSON serialized)
         """
-        websockets = self._websockets.get(session_id, []).copy()
-        if not websockets:
-            return
-
-        payload_size = 0
-        try:
-            payload_size = len(
-                json.dumps(message, ensure_ascii=False, default=str).encode("utf-8")
-            )
-            if payload_size > 200 * 1024:
-                print(
-                    f"[SessionMgr] Large broadcast payload: session={session_id}, "
-                    f"type={message.get('type')}, size={payload_size} bytes"
-                )
-        except Exception:
-            pass
-
-        started_at = time.perf_counter()
-
-        async def _send_one(ws: WebSocket):
-            try:
-                await asyncio.wait_for(ws.send_json(message), timeout=2.0)
-            except asyncio.TimeoutError:
-                print(f"[SessionMgr] WebSocket send timeout for session {session_id}")
-                await self.remove_websocket(session_id, ws)
-            except Exception as e:
-                print(f"[SessionMgr] Failed to send to websocket: {e}")
-                await self.remove_websocket(session_id, ws)
-
-        await asyncio.gather(
-            *[_send_one(ws) for ws in websockets], return_exceptions=True
-        )
-
-        elapsed_ms = (time.perf_counter() - started_at) * 1000
-        if elapsed_ms > 500:
-            print(
-                f"[SessionMgr] Slow broadcast: session={session_id}, "
-                f"type={message.get('type')}, ws={len(websockets)}, "
-                f"size={payload_size}B, elapsed_ms={elapsed_ms:.1f}"
-            )
+        # Deprecated: Broadcasting now happens via Event Bus in orchestrator
+        # This method is kept for backward compatibility
+        pass
 
     def request_cancel(self, session_id: str):
         """Request cancellation of a session.

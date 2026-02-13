@@ -28,6 +28,7 @@ class EventDomain(str, Enum):
     VALIDATION = "validation"
     PORTFOLIO = "portfolio"
     LLM = "llm"
+    TUNING = "tuning"
     SYSTEM = "system"
 
 
@@ -52,6 +53,15 @@ class EventType(str, Enum):
     # LLM 相关
     LLM_REASONING = "llm_reasoning"
     LLM_DECISION = "llm_decision"
+
+    # Prompt Tuning 相关
+    TUNING_INIT = "tuning_init"
+    TUNING_PROGRESS = "tuning_progress"
+    TUNING_BACKTEST_COMPLETE = "tuning_backtest_complete"
+    TUNING_JUDGING = "tuning_judging"
+    TUNING_JUDGE_RESULT = "tuning_judge_result"
+    TUNING_ROUND_COMPLETE = "tuning_round_complete"
+    TUNING_COMPLETED = "tuning_completed"
 
     # 系统事件
     SESSION_CREATED = "session_created"

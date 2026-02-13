@@ -485,7 +485,7 @@
           <el-row :gutter="20">
             <el-col :span="8">
               <el-form-item label="最大轮数">
-                <el-input-number v-model="configForm.maxRounds" :min="1" :max="20" />
+                <el-input-number v-model="configForm.maxRounds" :min="1" :max="10000" />
               </el-form-item>
             </el-col>
             <el-col :span="8">
@@ -962,7 +962,7 @@ import { ref, reactive, computed, watch, onMounted, nextTick, onUnmounted } from
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading, Plus, Minus, Edit } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
-import { tuningApi, createTuningWebSocket } from '../api/tuning'
+import { tuningApi, createTuningSSE } from '../api/tuning'
 import { llmApi } from '../api/index'
 
 // 组件引用
@@ -1538,9 +1538,9 @@ function connectWebSocket(sessionId) {
     return
   }
   if (currentWs.value) {
-    currentWs.value.disconnect()
+    currentWs.value.close()
   }
-  currentWs.value = createTuningWebSocket(sessionId, {
+  currentWs.value = createTuningSSE(sessionId, {
     onBacktestComplete: (data) => {
       console.log('[WS] onBacktestComplete received:', data)
 
@@ -2291,7 +2291,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (currentWs.value) {
-    currentWs.value.disconnect()
+    currentWs.value.close()
   }
   if (scoreChart) {
     scoreChart.dispose()

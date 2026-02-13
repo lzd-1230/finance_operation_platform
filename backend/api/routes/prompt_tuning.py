@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Query
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 # Ensure project root directory is in sys.path for absolute imports
@@ -59,6 +59,15 @@ from backend.training.state_io import (
     read_json_with_retry,
     request_stop_signal,
     clear_stop_signal,
+)
+
+# SSE streaming imports
+from streaming.event_bus import get_event_bus
+from streaming.sse_endpoint import (
+    SSEConfig,
+    EventDomain,
+    get_last_event_id_from_request,
+    create_sse_response,
 )
 
 router = APIRouter()
@@ -976,7 +985,68 @@ async def event_loop_status():
     }
 
 
-# --- WebSocket ---
+# --- SSE Stream (New) ---
+
+
+@router.get("/stream/{session_id}")
+async def tuning_stream(request: Request, session_id: str):
+    """SSE endpoint for real-time tuning progress.
+
+    Features:
+    - Real-time progress updates (round, phase, case_index)
+    - Event types: init, progress, backtest_complete, judging, judge_result, round_complete, completed, error
+    - Last-Event-ID header for reconnection recovery
+    - 15-second heartbeat
+    - Automatic event replay on reconnection
+    """
+    # Get event bus
+    event_bus = get_event_bus()
+
+    # Get last event id for replay
+    last_event_id = get_last_event_id_from_request(request)
+
+    # Create event queue for external event injection
+    event_queue = asyncio.Queue()
+
+    # Get session manager to subscribe to events
+    session_mgr = get_tuning_session_manager()
+
+    # Subscribe to session events
+    def forward_to_queue(event):
+        try:
+            if event.session_id == session_id:
+                asyncio.get_event_loop().run_until_complete(event_queue.put(event.data))
+        except Exception:
+            pass
+
+    subscription_id = event_bus.subscribe(
+        session_id=session_id,
+        event_types=["status", "progress", "backtest_complete", "judging", "judge_result", "round_complete", "completed", "error"],
+        callback=forward_to_queue
+    )
+
+    # Send initial state
+    session = _load_session_with_refresh(session_id)
+    if session:
+        initial_event = {
+            "type": "init",
+            "session_id": session_id,
+            "session": session.to_compact_dict()
+        }
+        await event_queue.put(initial_event)
+
+    return create_sse_response(
+        session_id=session_id,
+        domain=EventDomain.TUNING.value,
+        request=request,
+        event_bus=event_bus,
+        config=SSEConfig(heartbeat_interval=15),
+        last_event_id=last_event_id,
+        event_queue=event_queue
+    )
+
+
+# --- WebSocket (Legacy - Deprecated) ---
 
 
 @router.websocket("/ws/{session_id}")

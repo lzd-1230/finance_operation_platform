@@ -31,6 +31,8 @@ from .scoring import compute_composite_score, compute_round_averages
 from .judge import JudgeLLMClient
 from .state_manager import get_tuning_state_manager
 from .session_manager import get_tuning_session_manager
+from streaming.event_bus import get_event_bus
+from streaming.sse_endpoint import EventDomain
 
 # Import backtest environment and agent
 from envs.backtest_env_factory import create_backtest_env
@@ -680,8 +682,8 @@ class TuningOrchestrator:
         await state_mgr.async_save_session(self.session)
 
     async def _broadcast(self, msg_type: str, data: dict):
-        """Broadcast message via WebSocket."""
-        session_mgr = get_tuning_session_manager()
+        """Broadcast message via Event Bus (SSE)."""
+        event_bus = get_event_bus()
         msg = {
             "type": msg_type,
             "session_id": self.session.session_id,
@@ -690,7 +692,8 @@ class TuningOrchestrator:
         logger.debug(
             f"_broadcast: type={msg_type}, session_id={self.session.session_id}"
         )
-        await session_mgr.broadcast(self.session.session_id, msg)
+        # Publish to EventBus for SSE consumers
+        event_bus.publish(self.session.session_id, msg_type, msg)
 
     def _date_range_to_indices(
         self, dates: List[str], start_date: str, end_date: str, seq_length: int

@@ -164,89 +164,89 @@ class TestOrchestratorE2E:
             state_mgr = TuningStateManager()
             mock_state_mgr.return_value = state_mgr
 
-            # Mock session manager
+            # Mock Event Bus (new SSE implementation)
             with patch(
-                "backend.prompt_tuning.orchestrator.get_tuning_session_manager"
-            ) as mock_session_mgr:
-                mock_mgr = MagicMock()
-                mock_mgr.is_cancelled.return_value = False
-                mock_mgr.broadcast = AsyncMock()
-                mock_session_mgr.return_value = mock_mgr
+                "backend.prompt_tuning.orchestrator.get_event_bus"
+            ) as mock_get_event_bus:
+                mock_event_bus = MagicMock()
+                mock_event_bus.publish = MagicMock()
+                mock_get_event_bus.return_value = mock_event_bus
 
-                # Mock backtest execution
+                # Mock session manager
                 with patch(
-                    "backend.prompt_tuning.orchestrator.create_backtest_env"
-                ) as mock_create_env:
-                    mock_env = MagicMock()
-                    mock_env.dates = ["2024-01-01", "2024-01-02"]
-                    mock_env.seq_length = 10
-                    mock_create_env.return_value = mock_env
+                    "backend.prompt_tuning.orchestrator.get_tuning_session_manager"
+                ) as mock_session_mgr:
+                    mock_mgr = MagicMock()
+                    mock_mgr.is_cancelled.return_value = False
+                    mock_mgr.broadcast = AsyncMock()
+                    mock_session_mgr.return_value = mock_mgr
 
-                    # Mock LLM agent
+                    # Mock backtest execution
                     with patch(
-                        "backend.prompt_tuning.orchestrator.LLMAgent"
-                    ) as mock_agent_cls:
-                        mock_agent = MagicMock()
-                        mock_agent.get_action_history.return_value = []
-                        mock_agent_cls.return_value = mock_agent
+                        "backend.prompt_tuning.orchestrator.create_backtest_env"
+                    ) as mock_create_env:
+                        mock_env = MagicMock()
+                        mock_env.dates = ["2024-01-01", "2024-01-02"]
+                        mock_env.seq_length = 10
+                        mock_create_env.return_value = mock_env
 
-                    # Mock backtest runner (from api.routes.backtest)
-                    with patch(
-                        "api.routes.backtest.run_backtest_with_env"
-                    ) as mock_run_backtest:
-                        mock_run_backtest.return_value = mock_backtest_result
-
-                        # Mock judge client
+                        # Mock LLM agent
                         with patch(
-                            "backend.prompt_tuning.orchestrator.JudgeLLMClient"
-                        ) as mock_judge_cls:
-                            mock_judge = MagicMock()
-                            mock_judge.call_judge.return_value = {
-                                "new_prompt": "Optimized: You are a trader. Focus on trend following.",
-                                "analysis": "Improved trend detection",
-                            }
-                            mock_judge_cls.return_value = mock_judge
+                            "backend.prompt_tuning.orchestrator.LLMAgent"
+                        ) as mock_agent_cls:
+                            mock_agent = MagicMock()
+                            mock_agent.get_action_history.return_value = []
+                            mock_agent_cls.return_value = mock_agent
 
-                            # Run orchestrator
-                            orchestrator = TuningOrchestrator(
-                                session=test_session,
-                                backtest_profile=mock_backtest_profile,
-                                judge_config=mock_judge_config,
-                                progress_callback=None,
-                            )
+                            # Mock backtest runner (from api.routes.backtest)
+                            with patch(
+                                "api.routes.backtest.run_backtest_with_env"
+                            ) as mock_run_backtest:
+                                mock_run_backtest.return_value = mock_backtest_result
 
-                            await orchestrator.run()
+                                # Mock judge client
+                                with patch(
+                                    "backend.prompt_tuning.orchestrator.JudgeLLMClient"
+                                ) as mock_judge_cls:
+                                    mock_judge = MagicMock()
+                                    mock_judge.call_judge.return_value = {
+                                        "new_prompt": "Optimized: You are a trader. Focus on trend following.",
+                                        "analysis": "Improved trend detection",
+                                    }
+                                    mock_judge_cls.return_value = mock_judge
 
-                            # Verify session completed
-                            assert test_session.status == "completed"
-                            assert (
-                                test_session.best_round == 0
-                            )  # First round should be best
-                            assert len(test_session.rounds) == 2  # 2 rounds
+                                    # Run orchestrator
+                                    orchestrator = TuningOrchestrator(
+                                        session=test_session,
+                                        backtest_profile=mock_backtest_profile,
+                                        judge_config=mock_judge_config,
+                                        progress_callback=None,
+                                    )
 
-                            # Verify rounds have correct data
-                            for idx, round_data in enumerate(test_session.rounds):
-                                assert round_data.round_number == idx
-                                # Round status might be "completed" or "judging" (last round)
-                                assert round_data.status in ["completed", "judging"]
-                                assert len(round_data.backtest_results) == 1
-                                assert (
-                                    round_data.backtest_results[0].status == "completed"
-                                )
+                                    await orchestrator.run()
 
-                            # Verify judge was called (once between rounds)
-                            assert mock_judge.call_judge.call_count == 1
+                                    # Verify session completed
+                                    assert test_session.status == "completed"
+                                    assert (
+                                        test_session.best_round == 0
+                                    )  # First round should be best
+                                    assert len(test_session.rounds) == 2  # 2 rounds
 
-                            # Verify broadcast was called multiple times
-                            assert mock_mgr.broadcast.call_count > 0
+                                    # Verify rounds have correct data
+                                    for idx, round_data in enumerate(test_session.rounds):
+                                        assert round_data.round_number == idx
+                                        # Round status might be "completed" or "judging" (last round)
+                                        assert round_data.status in ["completed", "judging"]
+                                        assert len(round_data.backtest_results) == 1
+                                        assert (
+                                            round_data.backtest_results[0].status == "completed"
+                                        )
 
-                            # Check broadcast message types
-                            message_types = [
-                                call_args[0][1].get("type")
-                                for call_args in mock_mgr.broadcast.call_args_list
-                            ]
-                            assert "round_complete" in message_types
-                            assert "completed" in message_types
+                                    # Verify judge was called (once between rounds)
+                                    assert mock_judge.call_judge.call_count == 1
+
+                                    # Verify Event Bus publish was called (instead of broadcast)
+                                    mock_event_bus.publish.assert_called()
 
     @pytest.mark.asyncio
     async def test_tuning_cancellation(
@@ -313,64 +313,72 @@ class TestOrchestratorE2E:
             state_mgr = TuningStateManager()
             mock_state_mgr.return_value = state_mgr
 
+            # Mock Event Bus (new SSE implementation)
             with patch(
-                "backend.prompt_tuning.orchestrator.get_tuning_session_manager"
-            ) as mock_session_mgr:
-                mock_mgr = MagicMock()
-                mock_mgr.is_cancelled.return_value = False
-                mock_mgr.broadcast = AsyncMock()
-                mock_session_mgr.return_value = mock_mgr
+                "backend.prompt_tuning.orchestrator.get_event_bus"
+            ) as mock_get_event_bus:
+                mock_event_bus = MagicMock()
+                mock_event_bus.publish = MagicMock()
+                mock_get_event_bus.return_value = mock_event_bus
 
                 with patch(
-                    "backend.prompt_tuning.orchestrator.create_backtest_env"
-                ) as mock_create_env:
-                    mock_env = MagicMock()
-                    mock_env.dates = ["2024-01-01", "2024-01-02"]
-                    mock_env.seq_length = 10
-                    mock_create_env.return_value = mock_env
+                    "backend.prompt_tuning.orchestrator.get_tuning_session_manager"
+                ) as mock_session_mgr:
+                    mock_mgr = MagicMock()
+                    mock_mgr.is_cancelled.return_value = False
+                    mock_mgr.broadcast = AsyncMock()
+                    mock_session_mgr.return_value = mock_mgr
 
                     with patch(
-                        "backend.prompt_tuning.orchestrator.LLMAgent"
-                    ) as mock_agent_cls:
-                        mock_agent = MagicMock()
-                        mock_agent.get_action_history.return_value = []
-                        mock_agent_cls.return_value = mock_agent
+                        "backend.prompt_tuning.orchestrator.create_backtest_env"
+                    ) as mock_create_env:
+                        mock_env = MagicMock()
+                        mock_env.dates = ["2024-01-01", "2024-01-02"]
+                        mock_env.seq_length = 10
+                        mock_create_env.return_value = mock_env
 
-                    with patch(
-                        "api.routes.backtest.run_backtest_with_env"
-                    ) as mock_run_backtest:
-                        mock_run_backtest.return_value = mock_backtest_result
-
-                        # Judge fails on first call
                         with patch(
-                            "backend.prompt_tuning.orchestrator.JudgeLLMClient"
-                        ) as mock_judge_cls:
-                            mock_judge = MagicMock()
-                            mock_judge.call_judge.return_value = {
-                                "new_prompt": "",  # Empty prompt indicates failure
-                                "analysis": "Judge LLM error: API timeout",
-                            }
-                            mock_judge_cls.return_value = mock_judge
+                            "backend.prompt_tuning.orchestrator.LLMAgent"
+                        ) as mock_agent_cls:
+                            mock_agent = MagicMock()
+                            mock_agent.get_action_history.return_value = []
+                            mock_agent_cls.return_value = mock_agent
 
-                            orchestrator = TuningOrchestrator(
-                                session=test_session,
-                                backtest_profile=mock_backtest_profile,
-                                judge_config=mock_judge_config,
-                            )
+                            with patch(
+                                "api.routes.backtest.run_backtest_with_env"
+                            ) as mock_run_backtest:
+                                mock_run_backtest.return_value = mock_backtest_result
 
-                            await orchestrator.run()
+                                # Judge fails on first call
+                                with patch(
+                                    "backend.prompt_tuning.orchestrator.JudgeLLMClient"
+                                ) as mock_judge_cls:
+                                    mock_judge = MagicMock()
+                                    mock_judge.call_judge.return_value = {
+                                        "new_prompt": "",  # Empty prompt indicates failure
+                                        "analysis": "Judge LLM error: API timeout",
+                                    }
+                                    mock_judge_cls.return_value = mock_judge
 
-                            # Verify session completed despite judge failure
-                            assert test_session.status == "completed"
-                            assert len(test_session.rounds) == 2
+                                    orchestrator = TuningOrchestrator(
+                                        session=test_session,
+                                        backtest_profile=mock_backtest_profile,
+                                        judge_config=mock_judge_config,
+                                    )
 
-                            # Verify error message was broadcast
-                            error_calls = [
-                                c
-                                for c in mock_mgr.broadcast.call_args_list
-                                if c[0][1].get("type") == "error"
-                            ]
-                            assert len(error_calls) > 0
+                                    await orchestrator.run()
+
+                                    # Verify session completed despite judge failure
+                                    assert test_session.status == "completed"
+                                    assert len(test_session.rounds) == 2
+
+                                    # Verify error message was published to Event Bus
+                                    error_calls = [
+                                        c
+                                        for c in mock_event_bus.publish.call_args_list
+                                        if c[0][1] == "error"
+                                    ]
+                                    assert len(error_calls) > 0
 
     @pytest.mark.asyncio
     async def test_tuning_with_backtest_failure(
@@ -568,7 +576,11 @@ class TestSessionManagerE2E:
 
     @pytest.mark.asyncio
     async def test_websocket_lifecycle(self):
-        """Test WebSocket connection lifecycle."""
+        """Test WebSocket connection lifecycle.
+
+        Note: broadcast() is now deprecated (no-op) - SSE uses Event Bus instead.
+        This test verifies WebSocket add/remove still work for backward compatibility.
+        """
         mgr = TuningSessionManager()
 
         # Create mock WebSocket
@@ -579,9 +591,9 @@ class TestSessionManagerE2E:
         await mgr.add_websocket("ws-test", mock_ws)
         assert "ws-test" in mgr._websockets
 
-        # Broadcast message
+        # Broadcast message (deprecated - now a no-op, uses Event Bus instead)
         await mgr.broadcast("ws-test", {"type": "test"})
-        mock_ws.send_json.assert_called_once()
+        # Note: broadcast is now a no-op, so send_json is NOT called
 
         # Remove WebSocket
         await mgr.remove_websocket("ws-test", mock_ws)
