@@ -335,6 +335,58 @@ python3 .claude/long-running/feature_manager.py status
 
 ---
 
+## 🚀 推荐执行命令
+
+### Phase 执行命令
+
+以下命令用于按阶段批量执行任务：
+
+```bash
+# 执行 Phase 1 所有任务 (10个任务)
+python scripts/auto_dev_loop.py --phase=phase1 --auto-complete
+
+# 执行 Phase 2 所有任务 (5个任务)
+python scripts/auto_dev_loop.py --phase=phase2 --auto-complete
+
+# 执行 Phase 2.5 SSE 改造 (12个任务)
+python scripts/auto_dev_loop.py --phase=sse --auto-complete
+
+# 执行 Phase 3 所有任务 (6个任务)
+python scripts/auto_dev_loop.py --phase=phase3 --auto-complete
+```
+
+### 单任务执行命令
+
+```bash
+# 执行单个任务
+python scripts/auto_dev_loop.py --task=phase1-001
+
+# 指定会话数
+python scripts/auto_dev_loop.py --task=phase1-001 --sessions=2
+```
+
+### 循环模式命令
+
+```bash
+# 循环处理 3 个任务
+python scripts/auto_dev_loop.py --loop --count=3
+
+# 跳过初始化
+python scripts/auto_dev_loop.py --loop --count=3 --skip-init
+```
+
+### 快速参考
+
+| 场景 | 推荐命令 |
+|------|---------|
+| 完整阶段执行 | `python scripts/auto_dev_loop.py --phase=phase1 --auto-complete` |
+| 每日任务循环 | `python scripts/auto_dev_loop.py --loop --count=3` |
+| 单任务调试 | `python scripts/auto_dev_loop.py --task=phase1-001` |
+| 查看任务列表 | `python scripts/auto_dev_loop.py --list` |
+| 查看帮助 | `python scripts/auto_dev_loop.py --help` |
+
+---
+
 ## 🛠️ 故障排查
 
 ### 问题1: 没有可执行权限
