@@ -323,6 +323,134 @@
             "backend/api/routes/prompt_tuning.py",
             "backend/prompt_tuning/session_manager.py"
           ]
+        },
+        {
+          "id": "phase1-011",
+          "title": "Prompt 调优主流程真实场景MCP验证与缺陷闭环修复",
+          "description": "由 agent 自行在 backend 与 frontend 目录启动服务，使用 Chrome DevTools MCP 对 Prompt 调优主流程执行真实场景端到端测试，发现缺陷即修复并回归，直至前后端无异常。",
+          "priority": "critical",
+          "status": "in_progress",
+          "dependencies": [
+            "phase1-010"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "agent 必须自行启动 backend 与 frontend 服务并完成可访问性检查",
+            "Prompt 调优流程（参数配置、启动、实时进度、结果查看、会话管理）在 Chrome DevTools MCP 实测通过",
+            "测试中发现的阻断性 bug 必须在同任务内完成修复并通过再次实测",
+            "验证结束时前后端日志无未处理异常、无持续性报错，关键接口状态码符合预期",
+            "验收仅认可 Chrome DevTools MCP 真实场景端到端结果，不允许以 pytest、curl、仅日志比对替代"
+          ],
+          "verification_steps": [
+            "agent 在 backend 目录自行启动后端服务，在 frontend 目录自行启动前端服务，并确认页面可打开。",
+            "仅使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning，执行完整真实场景流程；出现 bug 时立即修复后重跑直到通过。",
+            "记录至少 3 轮关键流程实测结果（含异常分支）并确认前后端无异常后才可完成任务。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/PromptTuning.vue",
+            "frontend/src/api/tuning.js",
+            "backend/api/routes/prompt_tuning.py",
+            "backend/prompt_tuning/session_manager.py",
+            "docs/test_verification/phase1_prompt_tuning_mcp_e2e.md"
+          ]
+        },
+        {
+          "id": "phase1-012",
+          "title": "训练模块真实场景MCP验证与即时修复",
+          "description": "由 agent 自行启动前后端，基于 Chrome DevTools MCP 对训练模块开展真实场景端到端测试，覆盖启动、运行、中断、恢复与结果展示，发现问题即时修复并回归通过。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-011"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "agent 必须自行在 frontend/backend 启动服务并完成训练页面可用性检查",
+            "训练模块核心流程在 Chrome DevTools MCP 实测通过，包含 start、progress、stop/cancel、resume",
+            "任何前后端异常（接口错误、状态漂移、页面卡死）均需修复并验证通过",
+            "最终回归结果要求前后端日志无未处理异常且流程稳定",
+            "验收仅认可 Chrome DevTools MCP 真实场景端到端结果，不允许其他方式替代"
+          ],
+          "verification_steps": [
+            "agent 自行启动 backend/frontend 服务并确认 http://localhost:5000/training 可访问。",
+            "仅使用 Chrome DevTools MCP 执行训练全流程与异常分支测试，出现 bug 后必须修复并重复测试直至通过。",
+            "连续至少 3 次完整回归（含中断恢复）通过且前后端无异常后，记录验证结论。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/Training.vue",
+            "frontend/src/api/index.js",
+            "backend/api/routes/training.py",
+            "backend/training/trainer.py",
+            "docs/test_verification/phase1_training_mcp_e2e.md"
+          ]
+        },
+        {
+          "id": "phase1-013",
+          "title": "回测模块真实场景MCP验证与缺陷修复清零",
+          "description": "由 agent 自行启动前后端后，使用 Chrome DevTools MCP 对回测模块执行真实场景端到端测试，覆盖普通回测与LLM回测；发现 bug 需立即修复并重复验证，直至无异常。",
+          "priority": "critical",
+          "status": "pending",
+          "dependencies": [
+            "phase1-012"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "agent 必须自行启动 backend/frontend 并完成 backtest 页面可访问确认",
+            "普通回测与 LLM 回测在 Chrome DevTools MCP 实测均可完成，进度与终态展示正确",
+            "回测启动失败、取消失败、锁冲突、状态不同步等问题出现时必须在任务内修复并复测通过",
+            "验证结束时前后端无未处理异常、无持续报错、关键接口状态码符合预期",
+            "验收仅认可 Chrome DevTools MCP 真实场景端到端结果，不允许其他方式替代"
+          ],
+          "verification_steps": [
+            "agent 自行启动 backend/frontend 服务并确认 http://localhost:5000/backtest 可访问。",
+            "仅使用 Chrome DevTools MCP 执行普通回测与 LLM 回测完整流程（含取消与异常分支）；出现 bug 后立即修复并重跑。",
+            "连续至少 3 轮回测回归全部通过且前后端无异常，记录关键观测与结论。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/Backtest.vue",
+            "frontend/src/api/index.js",
+            "backend/api/routes/backtest.py",
+            "backend/backtest/manager.py",
+            "backend/backtest/state_manager.py",
+            "backend/backtest_process.py",
+            "docs/test_verification/phase1_backtest_mcp_e2e.md"
+          ]
+        },
+        {
+          "id": "phase1-014",
+          "title": "主要功能综合真实场景MCP回归与无异常验收",
+          "description": "由 agent 自行启动前后端，对主要功能（Prompt 调优、Training、Backtest、Validation、Portfolio）执行 Chrome DevTools MCP 真实场景综合回归；发现 bug 即修复并复测，直到全链路成功且前后端无异常。",
+          "priority": "critical",
+          "status": "pending",
+          "dependencies": [
+            "phase1-013"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "agent 必须自行完成 frontend/backend 启动并保障五大页面均可访问",
+            "主要功能真实场景链路在 Chrome DevTools MCP 下全部通过，覆盖启动、运行、停止/取消、结果确认",
+            "回归过程中出现的缺陷必须完成代码修复并通过复测，不遗留阻断问题",
+            "验收时前后端日志无未处理异常、无持续 4xx/5xx 异常请求（预期异常分支除外并需记录）",
+            "验收仅认可 Chrome DevTools MCP 真实场景端到端结果，不允许其他方式替代"
+          ],
+          "verification_steps": [
+            "agent 自行启动 backend/frontend 服务并逐页检查 http://localhost:5000 的主要功能入口可访问。",
+            "仅使用 Chrome DevTools MCP 完成 Prompt 调优、Training、Backtest、Validation、Portfolio 的真实场景端到端回归，出现问题立即修复并复测。",
+            "输出综合验证记录与异常清单（含修复结果），确认全链路成功且前后端无异常后关闭任务。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/PromptTuning.vue",
+            "frontend/src/views/Training.vue",
+            "frontend/src/views/Backtest.vue",
+            "frontend/src/views/Validation.vue",
+            "frontend/src/views/Portfolio.vue",
+            "backend/api/routes/prompt_tuning.py",
+            "backend/api/routes/training.py",
+            "backend/api/routes/backtest.py",
+            "backend/api/routes/validation.py",
+            "backend/api/routes/portfolio.py",
+            "docs/test_verification/phase1_major_flows_mcp_e2e.md"
+          ]
         }
       ]
     },
@@ -969,7 +1097,7 @@
           "title": "DB迁移回归与一致性验证",
           "description": "在 MySQL 持久化模式下运行全链路回归，验证核心场景功能与历史数据迁移一致性。",
           "priority": "critical",
-          "status": "in_progress",
+          "status": "completed",
           "dependencies": [
             "phase3-005"
           ],
@@ -1005,7 +1133,7 @@
           "title": "更新运维文档与 auto_dev_loop 执行手册",
           "description": "输出最终实施文档，包含 Qwen3-Coder-Next 统一配置、MySQL 连接参数、任务执行顺序、回滚策略与验收清单。",
           "priority": "medium",
-          "status": "pending",
+          "status": "completed",
           "dependencies": [
             "phase3-006"
           ],
@@ -1038,7 +1166,7 @@
     "estimated_total_sessions": 49,
     "actual_sessions_used": 0,
     "current_focus": "phase1-001",
-    "last_updated": "2026-02-13T23:20:21.297766",
+    "last_updated": "2026-02-14T01:01:40.712431",
     "in_progress_features": 1
   }
 }
