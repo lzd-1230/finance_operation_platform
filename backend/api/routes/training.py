@@ -5,7 +5,7 @@ Training management API routes.
 import os
 import sys
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 import asyncio
 import json
@@ -22,7 +22,6 @@ from training.trainer import (
     get_state_file,
     load_state_from_file
 )
-from training.callbacks import WebSocketCallback
 
 router = APIRouter()
 
@@ -164,7 +163,7 @@ class SessionInfo(BaseModel):
     error_message: Optional[str]
 
 
-# NOTE: SSE/WebSocket routes with specific paths MUST be defined BEFORE
+# NOTE: SSE routes with specific paths MUST be defined BEFORE
 # generic /{session_id}/... routes to avoid path conflicts
 
 
@@ -173,7 +172,7 @@ async def start_training(request: TrainingRequest):
     """Start a new training session."""
     manager = get_training_manager()
 
-    # Also register with gateway for event-driven WebSocket updates
+    # Also register with gateway for event-driven SSE updates
     from training.gateway import get_training_gateway
 
     try:
@@ -250,7 +249,7 @@ async def start_training(request: TrainingRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# Import required for SSE and WebSocket endpoints
+# Import required for SSE endpoints
 from streaming.sse_endpoint import (
     create_sse_response,
     get_last_event_id_from_request,
@@ -298,73 +297,6 @@ async def training_stream(request: Request, session_id: str):
         last_event_id=last_event_id,
         event_queue=event_queue
     )
-
-
-# Legacy WebSocket connections (for backward compatibility during transition)
-# DEPRECATED: Use /api/training/stream/{session_id} SSE endpoint instead
-_ws_connections: Dict[str, List[WebSocket]] = {}
-
-
-@router.websocket("/ws/{session_id}")
-async def websocket_endpoint(websocket: WebSocket, session_id: str):
-    """DEPRECATED: WebSocket endpoint for real-time training updates.
-
-    WARNING: This endpoint is deprecated. Use SSE endpoint instead:
-    GET /api/training/stream/{session_id}
-
-    Migration: Replace WebSocket with SSE for better compatibility and simpler client code.
-    """
-    # Get gateway
-    gateway = get_training_gateway()
-
-    # Accept connection
-    await websocket.accept()
-    print(f"[Training WS] New connection for session: {session_id}")
-
-    # Register with gateway
-    registered = await gateway.add_websocket(session_id, websocket)
-    if not registered:
-        print(f"[Training WS] Session {session_id} not found")
-        await websocket.close(code=4004, reason="Session not found")
-        return
-
-    # Send initial status
-    session = gateway.get_session(session_id)
-    if session:
-        initial_data = session.to_progress_dict()
-        # Also get full status from manager
-        manager = get_training_manager()
-        full_status = manager.get_session_status(session_id)
-        if full_status:
-            initial_data.update({
-                "config": full_status.get("config"),
-                "model_path": full_status.get("model_path"),
-                "partial_weight_loaded": full_status.get("partial_weight_loaded"),
-            })
-        await websocket.send_json(initial_data)
-        print(f"[Training WS] Initial status sent: step={session.current_step}")
-
-    try:
-        # Keep connection alive - updates come via gateway broadcast
-        while True:
-            await asyncio.sleep(60)  # Long sleep, updates are event-driven
-            # Send heartbeat to keep connection alive
-            try:
-                await websocket.send_json({"type": "heartbeat", "timestamp": datetime.now().isoformat()})
-            except Exception:
-                # Connection closed
-                break
-
-    except WebSocketDisconnect:
-        print(f"[Training WS] Client disconnected: {session_id}")
-    except Exception as e:
-        print(f"[Training WS] Error: {e}")
-    finally:
-        # Cleanup
-        await gateway.remove_websocket(session_id, websocket)
-        # Remove from legacy connections too
-        if session_id in _ws_connections:
-            _ws_connections[session_id] = [ws for ws in _ws_connections[session_id] if ws != websocket]
 
 
 @router.post("/{session_id}/stop")
@@ -606,22 +538,3 @@ async def get_loss_chart(session_id: str):
     chart_data = generator.generate_training_loss_chart_data(metrics)
     
     return chart_data
-
-
-# Legacy broadcast function
-async def broadcast_to_session(session_id: str, message: dict):
-    """Broadcast message to all WebSocket connections for a session.
-
-    Supports both new gateway and legacy connection list.
-    """
-    # Try gateway first
-    gateway = get_training_gateway()
-    await gateway.broadcast_message(session_id, message)
-
-    # Also support legacy connections
-    if session_id in _ws_connections:
-        for ws in _ws_connections[session_id]:
-            try:
-                await ws.send_json(message)
-            except Exception:
-                pass

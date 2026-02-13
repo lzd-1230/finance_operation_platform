@@ -10,7 +10,7 @@ import asyncio
 import subprocess
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any, Literal
-from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 import pandas as pd
 import numpy as np
@@ -1158,107 +1158,6 @@ async def list_validations() -> Dict:
         "validations": all_sessions,
         "total": len(all_sessions)
     }
-
-
-@router.websocket("/ws/{session_id}")
-async def validation_websocket(websocket: WebSocket, session_id: str):
-    """WebSocket endpoint for real-time validation progress.
-
-    Actively polls for progress updates every 0.3 seconds.
-    For subprocess mode, reads state from file.
-    """
-    manager = get_session_manager()
-    state_manager = get_state_manager()
-
-    # Try to get session from memory first
-    session = manager.get_session(session_id)
-
-    # If not in memory, try to restore from file
-    if not session:
-        session = manager.restore_session_from_file(session_id)
-
-    if not session:
-        await websocket.close(code=4004, reason="Session not found")
-        return
-
-    await websocket.accept()
-    print(f"[Validation WS] Connected: session={session_id}, process_type={session.process_type}")
-
-    try:
-        while True:
-            # For subprocess mode, read state from file
-            if session.process_type == "subprocess":
-                state = state_manager.load_raw_state(session_id)
-                if state:
-                    status = state.get('status', 'unknown')
-                    current_step = state.get('current_step', 0)
-                    total_steps = state.get('total_steps', 0)
-                    progress_percent = state.get('progress_percent', 0.0)
-                    elapsed_time = state.get('elapsed_time', 0.0)
-                    current_date = state.get('current_date', '')
-                    validation_info = state.get('validation_info', {})
-                    metrics = state.get('metrics')
-                    error = state.get('error_message') or state.get('error')
-                    logs = state.get('logs', [])
-                    streaming_chunks = state.get('streaming_chunks', [])
-
-                    # Estimate remaining time
-                    estimated_remaining = 0.0
-                    if current_step > 0 and total_steps > 0:
-                        time_per_step = elapsed_time / current_step
-                        remaining_steps = total_steps - current_step
-                        estimated_remaining = time_per_step * remaining_steps
-
-                    data = {
-                        "type": "progress",
-                        "session_id": session_id,
-                        "status": status,
-                        "current_step": current_step,
-                        "total_steps": total_steps,
-                        "progress_percent": round(progress_percent, 1),
-                        "current_date": current_date,
-                        "agent_type": "llm_validation",
-                        "elapsed_time": round(elapsed_time, 1),
-                        "estimated_remaining": round(estimated_remaining, 1),
-                        "validation_info": validation_info,
-                        "metrics": metrics,
-                        "logs": logs,
-                        "streaming_chunks": streaming_chunks
-                    }
-
-                    # Check if completed
-                    if status in ("completed", "failed", "cancelled"):
-                        data["type"] = "completed"
-                        data["error"] = error
-
-                    await websocket.send_json(data)
-
-                    if status in ("completed", "failed", "cancelled"):
-                        break
-                else:
-                    # State file not found
-                    await websocket.send_json({
-                        "type": "error",
-                        "session_id": session_id,
-                        "message": "State file not found"
-                    })
-                    break
-            else:
-                # Thread mode: use session from memory
-                data = session.to_progress_dict()
-                await websocket.send_json(data)
-
-                if session.status in (BacktestStatus.COMPLETED, BacktestStatus.FAILED, BacktestStatus.CANCELLED):
-                    break
-
-            await asyncio.sleep(0.3)
-
-    except WebSocketDisconnect:
-        print(f"[Validation WS] Client disconnected: session={session_id}")
-    except Exception as e:
-        print(f"[Validation WS] Error: session={session_id}, error={e}")
-    finally:
-        print(f"[Validation WS] Connection closed: session={session_id}")
 
 
 # SSE Endpoint for validation real-time progress

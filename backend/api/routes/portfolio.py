@@ -13,7 +13,7 @@ import json
 import asyncio
 from typing import List, Dict, Optional
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Request
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
 from pydantic import BaseModel, Field, field_validator
 import numpy as np
 import torch
@@ -372,50 +372,6 @@ async def resume_training(session_id: str):
         return TrainingStatusResponse(**status)
 
     return {"message": "Training resume requested", "session_id": session_id}
-
-
-@router.websocket("/ws/{session_id}")
-async def portfolio_training_websocket(websocket: WebSocket, session_id: str):
-    """
-    Portfolio training WebSocket endpoint for real-time progress updates.
-
-    Messages:
-    - progress: Training progress update
-    - completed: Training completed
-    - error: Error occurred
-    """
-    from fastapi import status
-
-    await websocket.accept()
-    gateway = get_portfolio_gateway()
-
-    # Add WebSocket connection
-    success = await gateway.add_websocket(session_id, websocket)
-    if not success:
-        await websocket.close(code=status.WS_1008_GOING_AWAY)
-        return
-
-    try:
-        # Send initial status
-        session = gateway.get_session(session_id)
-        if session:
-            await websocket.send_json(session.to_progress_dict())
-
-        # Keep connection alive and handle incoming messages
-        while True:
-            # Receive client messages (e.g., ping)
-            data = await websocket.receive_text()
-
-            # Handle ping/pong for keep-alive
-            if data == "ping":
-                await websocket.send_json({"type": "pong"})
-
-    except WebSocketDisconnect:
-        print(f"[Portfolio WS] Client disconnected from session {session_id}")
-    except Exception as e:
-        print(f"[Portfolio WS] Error for session {session_id}: {e}")
-    finally:
-        await gateway.remove_websocket(session_id, websocket)
 
 
 # Import required for SSE endpoint

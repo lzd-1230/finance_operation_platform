@@ -16,21 +16,13 @@ if project_root not in sys.path:
 
 from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning, sse_test
 from backtest.manager import get_process_manager
-from training.gateway import get_training_gateway
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan handler for startup and shutdown events."""
-    # Startup: Restore running backtests and prepare training gateway
+    # Startup: Restore running backtests
     print("[API] Server starting up...")
-
-    # Initialize training gateway (lazy, starts when first WebSocket connects)
-    try:
-        gateway = get_training_gateway()
-        print("[API] Training gateway initialized")
-    except Exception as e:
-        print(f"[API] Warning: Failed to initialize training gateway: {e}")
 
     # Restore running backtests
     try:
@@ -43,14 +35,8 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown: Stop training gateway watcher
+    # Shutdown
     print("[API] Server shutting down...")
-    try:
-        gateway = get_training_gateway()
-        await gateway.stop_watcher()
-        print("[API] Training gateway watcher stopped")
-    except Exception as e:
-        print(f"[API] Warning: Failed to stop training gateway: {e}")
 
     # By default, do NOT stop detached backtests.
     # Use BACKTEST_STOP_ON_SHUTDOWN=1 to restore legacy behavior.
