@@ -392,6 +392,184 @@ class TestSessionRecovery:
         assert session_id in clean_manager.sessions
 
 
+class TestZombieSessionDetection:
+    """测试僵尸会话检测"""
+
+    def test_zombie_session_marked_as_failed(self, mock_state_dir):
+        """测试僵尸会话（running但进程已死亡）被标记为failed"""
+        session_id = "zombie_session"
+        state = {
+            'session_id': session_id,
+            'status': 'running',
+            'episode': 5,
+            'total_episodes': 10,
+            'pid': 99999,  # 假的 PID
+            'config': {
+                'stock_pool': [{'code': '600019', 'dataset': 'raw'}],
+                'num_episodes': 10
+            }
+        }
+        save_state(session_id, state)
+
+        with patch('portfolio.trainer.is_process_running') as mock_running:
+            # 模拟进程已死亡
+            mock_running.return_value = False
+
+            # 创建 Manager（会自动恢复）
+            manager = PortfolioTrainingManager()
+
+            # 验证会话已恢复
+            assert session_id in manager.sessions
+
+            # 验证状态标记为 failed（因为进程已死）
+            session = manager.sessions[session_id]
+            assert session.status == PortfolioTrainingStatus.FAILED
+            assert session.error_message == "Process terminated unexpectedly"
+
+    def test_running_session_still_running_when_process_alive(self, mock_state_dir):
+        """测试运行中的会话（进程存活）保持running状态"""
+        session_id = "alive_session"
+        state = {
+            'session_id': session_id,
+            'status': 'running',
+            'episode': 5,
+            'total_episodes': 10,
+            'pid': 99999,
+            'config': {'num_episodes': 10}
+        }
+        save_state(session_id, state)
+
+        with patch('portfolio.trainer.is_process_running') as mock_running:
+            # 模拟进程存活
+            mock_running.return_value = True
+
+            # 创建 Manager
+            manager = PortfolioTrainingManager()
+
+            # 验证会话状态保持 running
+            session = manager.sessions[session_id]
+            assert session.status == PortfolioTrainingStatus.RUNNING
+
+
+class TestStateFieldConsistency:
+    """测试状态字段一致性"""
+
+    def test_list_sessions_and_status_return_consistent_fields(self, clean_manager, sample_config, mock_state_dir):
+        """测试 list_sessions 和 get_session_status 返回的字段一致"""
+        request_data = {'num_episodes': 10}
+        session_id = clean_manager.create_session(sample_config, request_data)
+
+        # 创建状态文件
+        state = {
+            'session_id': session_id,
+            'status': 'running',
+            'episode': 5,
+            'total_episodes': 10,
+            'current_reward': 0.5,
+            'best_reward': 0.8,
+            'curriculum_phase': 'B',
+            'portfolio_value': 150000.0,
+            'portfolio_return': 0.5,
+            'cash_ratio': 0.1,
+            'pid': 12345,
+            'episode_history': [1, 2, 3, 4, 5]
+        }
+        save_state(session_id, state)
+
+        # 获取 list_sessions 的结果
+        sessions = clean_manager.list_sessions()
+        list_result = sessions[0]
+
+        # 获取 get_session_status 的结果
+        status_result = clean_manager.get_session_status(session_id)
+
+        # 验证关键字段一致
+        assert list_result['id'] == status_result['id']
+        assert list_result['status'] == status_result['status']
+        assert list_result['current_episode'] == status_result['current_episode']
+        assert list_result['total_episodes'] == status_result['total_episodes']
+        assert list_result['current_reward'] == status_result['current_reward']
+        assert list_result['best_reward'] == status_result['best_reward']
+
+    def test_detail_has_all_status_fields(self, clean_manager, sample_config, mock_state_dir):
+        """测试 detail 端点包含所有状态字段"""
+        request_data = {'num_episodes': 10}
+        session_id = clean_manager.create_session(sample_config, request_data)
+
+        # 创建状态文件（模拟 detail 返回的完整内容）
+        state = {
+            'session_id': session_id,
+            'status': 'running',
+            'episode': 5,
+            'total_episodes': 10,
+            'current_reward': 0.5,
+            'best_reward': 0.8,
+            'curriculum_phase': 'B',
+            'portfolio_value': 150000.0,
+            'portfolio_return': 0.5,
+            'cash_ratio': 0.1,
+            'pid': 12345,
+            'config': sample_config.portfolio.__dict__,
+            'episode_history': [1, 2, 3, 4, 5],
+            'metrics_history': [],
+            'start_time': '2024-01-01T00:00:00'
+        }
+        save_state(session_id, state)
+
+        # 从 manager 获取状态
+        status_result = clean_manager.get_session_status(session_id)
+
+        # 加载完整状态文件
+        from portfolio.state_io import load_state
+        detail_result = load_state(session_id)
+
+        # 验证 detail 包含 status 中的所有关键字段
+        assert detail_result['status'] == status_result['status']
+        assert detail_result['episode'] == status_result['current_episode']
+        assert detail_result['current_reward'] == status_result['current_reward']
+
+
+class TestOrphanedSessionHandling:
+    """测试孤儿会话处理"""
+
+    def test_orphaned_session_scanned_on_list(self, mock_state_dir):
+        """测试孤儿会话在 list_sessions 时被扫描"""
+        # 先创建一个初始会话，确保 manager 已初始化
+        init_session_id = "init_session"
+        init_state = {
+            'session_id': init_session_id,
+            'status': 'completed',
+            'episode': 10,
+            'total_episodes': 10,
+            'config': {'num_episodes': 10}
+        }
+        save_state(init_session_id, init_state)
+
+        # 创建 Manager
+        manager = PortfolioTrainingManager()
+        initial_session_count = len(manager.sessions)
+
+        # 现在创建一个新的状态文件（模拟在 manager 初始化后添加的孤儿文件）
+        orphan_session_id = "orphan_file_only"
+        orphan_state = {
+            'session_id': orphan_session_id,
+            'status': 'completed',
+            'episode': 10,
+            'total_episodes': 10,
+            'config': {'num_episodes': 10}
+        }
+        save_state(orphan_session_id, orphan_state)
+
+        # 调用 _scan_for_new_sessions 手动扫描
+        manager._scan_for_new_sessions()
+
+        # 验证会话数量增加
+        assert len(manager.sessions) == initial_session_count + 1
+
+        # 验证孤儿会话已被扫描并加入列表
+        assert orphan_session_id in manager.sessions
+
+
 class TestProcessManagement:
     """测试进程管理"""
 
