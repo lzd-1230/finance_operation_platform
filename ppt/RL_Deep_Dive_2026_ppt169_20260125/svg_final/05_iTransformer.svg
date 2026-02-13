@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+    <svg width="1280" height="720" viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg">
+    
+    <!-- Simple Solid Background -->
+    <rect width="100%" height="100%" fill="#020617" />
+    <!-- Grid simulated with opacity if needed, but keeping it simple for now -->
+
+    
+    <g transform="translate(60, 60)">
+        <text x="0" y="0" font-family="Arial" font-weight="bold" font-size="48" fill="#F8FAFC">iTransformer Backbone</text>
+        <text x="5" y="40" font-family="Arial" font-size="24" fill="#94A3B8">Inverted Transformer for Time-Series</text>
+        <line x1="0" y1="60" x2="1160" y2="60" stroke="#38BDF8" stroke-width="2" />
+        <rect x="0" y="58" width="200" height="4" fill="#38BDF8" />
+    </g>
+    
+    <g transform="translate(100, 150)">
+        <!-- Comparison Logic -->
+        <g transform="translate(0, 0)">
+            <text x="0" y="0" font-family="Arial" font-size="24" fill="#94A3B8" font-weight="bold">Vanilla Transformer</text>
+            <rect x="0" y="20" width="400" height="150" fill="#0F172A" stroke="#64748B" rx="5"/>
+            <text x="200" y="100" text-anchor="middle" fill="#64748B">Embeds Time Steps (t1, t2...)</text>
+        </g>
+        
+        <g transform="translate(600, 0)">
+             <text x="0" y="0" font-family="Arial" font-size="24" fill="#22D3EE" font-weight="bold">iTransformer (Ours)</text>
+             <rect x="0" y="20" width="400" height="150" fill="#0F172A" stroke="#22D3EE" stroke-width="2" rx="5" />
+             <text x="200" y="100" text-anchor="middle" fill="#22D3EE" font-size="20">Embeds Series / Features (Open, High...)</text>
+        </g>
+        
+        <!-- Architecture Detail -->
+        <g transform="translate(100, 250)">
+             <!-- Input -->
+             <rect x="300" y="0" width="400" height="50" fill="#1E293B"/>
+             <text x="500" y="32" text-anchor="middle" fill="#FFF">Multivariate Series [N, T]</text>
+             <line x1="500" y1="50" x2="500" y2="100" stroke="#FFF" stroke-width="2" marker-end="url(#arrow)"/>
+             
+             <!-- Inverted Embedding -->
+             <rect x="250" y="100" width="500" height="60" fill="#4F46E5" rx="5"/>
+             <text x="500" y="137" text-anchor="middle" fill="#FFF" font-weight="bold">Inverted Embedding Layer</text>
+             
+             <!-- Attention Blcok -->
+             <rect x="250" y="200" width="500" height="120" fill="#4F46E5" fill-opacity="0.5" rx="5"/>
+             <text x="500" y="260" text-anchor="middle" fill="#FFF">Self-Attention on Variables</text>
+             <text x="500" y="290" text-anchor="middle" fill="#C7D2FE" font-size="14">Correlates Open vs Close vs RSI...</text>
+             
+             <!-- Output -->
+             <line x1="500" y1="320" x2="500" y2="380" stroke="#FFF" stroke-width="2"/>
+             <rect x="350" y="380" width="300" height="50" fill="#F43F5E"/>
+             <text x="500" y="412" text-anchor="middle" fill="#FFF">Representation Vector</text>
+        </g>
+    </g>
+    
+    </svg>

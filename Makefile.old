@@ -1,0 +1,210 @@
+.PHONY: help agent agent-next agent-complete agent-loop agent-list agent-loop-n test lint init clean
+
+# 默认目标：显示帮助
+help:
+	@echo "长运行 Agent 自动化命令"
+	@echo ""
+	@echo "使用方法: make [目标] [参数]"
+	@echo ""
+	@echo "可用目标:"
+	@echo "  agent              显示下一个任务"
+	@echo "  agent-next        完成当前任务并继续下一个"
+	@echo "  agent-complete     手动标记任务完成"
+	@echo "  agent-list        列出所有任务"
+	@echo "  agent-loop        交互式循环处理所有待办任务"
+	@echo "  agent-loop-n      自动循环处理 N 个任务"
+	@echo "  test              运行后端测试"
+	@echo "  lint              运行前端代码检查"
+	@echo "  init              运行初始化脚本"
+	@echo "  clean             清理临时文件"
+	@echo ""
+	@echo "示例:"
+	@echo "  make agent                    # 查看下一个任务"
+	@echo "  make agent-complete            # 完成任务（会提示输入ID）"
+	@echo "  make agent-next ID=xxx         # 完成指定任务并继续"
+	@echo "  make agent-loop-n N=3         # 自动循环处理 3 个任务"
+
+# 显示下一个任务
+agent:
+	@echo "========================================="
+	@echo "  长运行 Agent - 下一个任务"
+	@echo "========================================="
+	@echo ""
+	@if [ -f ".claude/long-running/feature_list.json" ]; then \
+		python3 .claude/long-running/feature_manager.py status; \
+	else \
+		echo "❌ 未找到 feature_list.json"; \
+		echo "请先创建长运行任务配置"; \
+	fi
+
+# 完成当前任务并继续下一个
+agent-next:
+	@if [ -n "$(ID)" ]; then \
+		echo "✅ 完成任务: $(ID)"; \
+		python3 .claude/long-running/feature_manager.py update-status $(ID) completed; \
+		echo ""; \
+		echo "继续下一个任务..."; \
+		echo ""; \
+		make agent; \
+	else \
+		read -p "输入要完成的任务ID: " task_id; \
+		python3 .claude/long-running/feature_manager.py update-status $$task_id completed; \
+		echo ""; \
+		echo "继续下一个任务..."; \
+		echo ""; \
+		make agent; \
+	fi
+
+# 手动标记任务完成
+agent-complete:
+	@read -p "输入要完成的任务ID: " task_id; \
+	python3 .claude/long-running/feature_manager.py update-status $$task_id completed
+	@echo ""
+	@echo "✅ 任务 $$task_id 已标记为完成"
+	@echo ""
+	@make agent
+
+# 列出所有任务
+agent-list:
+	@echo "========================================="
+	@echo "  长运行 Agent - 所有任务"
+	@echo "========================================="
+	@echo ""
+	@if [ -f ".claude/long-running/feature_list.json" ]; then \
+		python3 .claude/long-running/feature_manager.py status; \
+	else \
+		echo "❌ 未找到 feature_list.json"; \
+	fi
+
+# 循环处理所有待办任务
+agent-loop:
+	@echo "========================================="
+	@echo "  长运行 Agent - 循环模式"
+	@echo "========================================="
+	@echo ""
+	@echo "按 Ctrl+C 随时退出循环"
+	@echo ""
+	@while true; do \
+		next_task=$$(python3 .claude/long-running/feature_manager.py next); \
+		if [ -z "$$next_task" ]; then \
+			echo ""; \
+			echo "✅ 所有任务已完成！"; \
+			break; \
+		fi; \
+		echo ""; \
+		echo "🎯 当前任务: $$next_task"; \
+		read -p "按 Enter 处理此任务，或 Ctrl+C 退出..." dummy; \
+		echo ""; \
+		echo "开始处理任务: $$next_task..."; \
+		echo ""; \
+		read -p "完成后按 Enter 标记完成..." dummy; \
+		python3 .claude/long-running/feature_manager.py update-status $$next_task completed; \
+		echo "✅ 任务 $$next_task 已完成"; \
+	done
+
+# 自动循环处理 N 个任务
+agent-loop-n:
+	@if [ -z "$(N)" ]; then \
+		echo "错误: 请指定任务数量"; \
+		echo "用法: make agent-loop-n N=3"; \
+		exit 1; \
+	fi
+	@echo "========================================="
+	@echo "  长运行 Agent - 自动循环模式"
+	@echo "========================================="
+	@echo ""
+	@echo "🔄 将自动处理 $(N) 个任务"
+	@echo ""
+	@./scripts/start-agent.sh --task-count=$(N)
+
+# 运行后端测试
+test:
+	@echo "🧪 运行后端测试..."
+	@echo ""
+	@cd backend && pytest tests/ -v
+
+# 运行特定模块测试
+test-unit:
+	@echo "🧪 运行单元测试..."
+	@echo ""
+	@cd backend && pytest tests/training/ -v
+
+test-integration:
+	@echo "🧪 运行集成测试..."
+	@echo ""
+	@cd backend && pytest tests/integration/ -v
+
+# 运行前端代码检查
+lint:
+	@echo "🔍 运行前端代码检查..."
+	@echo ""
+	@cd frontend && npm run lint
+
+# 自动修复 lint 问题
+lint-fix:
+	@echo "🔧 自动修复 lint 问题..."
+	@echo ""
+	@cd frontend && npm run lint:fix
+
+# TypeScript 类型检查
+type-check:
+	@echo "🔍 运行 TypeScript 类型检查..."
+	@echo ""
+	@cd frontend && npm run type-check
+
+# 前端构建
+build-frontend:
+	@echo "📦 构建前端..."
+	@echo ""
+	@cd frontend && npm run build
+
+# 运行初始化脚本
+init:
+	@echo "🚀 运行初始化脚本..."
+	@echo ""
+	@bash .claude/long-running/init.sh
+
+# 清理临时文件
+clean:
+	@echo "🧹 清理临时文件..."
+	@find . -type f -name "*.pyc" -delete
+	@find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+	@find . -type d -name ".pytest_cache" -exec rm -rf {} + 2>/dev/null || true
+	@rm -rf frontend/dist
+	@rm -rf frontend/.vite
+	@echo "✅ 清理完成"
+
+# Git 状态
+status:
+	@echo "📊 Git 状态:"
+	@echo ""
+	@git status --short
+	@echo ""
+	@echo "📜 最近提交:"
+	@git log --oneline -5
+
+# 快速提交（使用消息）
+commit:
+	@read -p "输入提交消息: " msg; \
+	git add -A; \
+	git commit -m "$$msg"; \
+	echo ""; \
+	echo "✅ 提交完成"
+
+# 推送到远程
+push:
+	@echo "📤 推送到远程仓库..."
+	@echo ""
+	@git push
+
+# 显示项目统计
+stats:
+	@echo "📊 项目统计:"
+	@echo ""
+	@echo "代码行数:"
+	@find . -name "*.py" -not -path "*/venv/*" -not -path "*/node_modules/*" | xargs wc -l | tail -1
+	@echo ""
+	@echo "特性统计:"
+	@if [ -f ".claude/long-running/feature_list.json" ]; then \
+		python3 .claude/long-running/feature_manager.py status; \
+	fi

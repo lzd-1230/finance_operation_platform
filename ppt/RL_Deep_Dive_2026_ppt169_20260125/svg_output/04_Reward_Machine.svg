@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+    <svg width="1280" height="720" viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg">
+    
+    <!-- Simple Solid Background -->
+    <rect width="100%" height="100%" fill="#020617" />
+    <!-- Grid simulated with opacity if needed, but keeping it simple for now -->
+
+    
+    <g transform="translate(60, 60)">
+        <text x="0" y="0" font-family="Arial" font-weight="bold" font-size="48" fill="#F8FAFC">Dual-Layer Reward Machine</text>
+        <text x="5" y="40" font-family="Arial" font-size="24" fill="#94A3B8">Intrinsic Learning Implementation</text>
+        <line x1="0" y1="60" x2="1160" y2="60" stroke="#38BDF8" stroke-width="2" />
+        <rect x="0" y="58" width="200" height="4" fill="#38BDF8" />
+    </g>
+    
+    <g transform="translate(50, 150)">
+        <!-- Formula Breakdown -->
+        <rect x="0" y="0" width="1180" height="120" fill="#0F172A" stroke="#22D3EE" rx="10"/>
+        <text x="590" y="50" text-anchor="middle" font-family="Times New Roman" font-style="italic" font-size="36" fill="#F8FAFC">
+            R = w₁R_norm - w₂σ_down + w₃D_ret + w₄T_ry
+        </text>
+        <line x1="100" y1="70" x2="1080" y2="70" stroke="#334155"/>
+        
+        <!-- Components -->
+        <g transform="translate(40, 150)">
+             <!-- R_norm -->
+             <g transform="translate(0, 0)">
+                 <rect width="260" height="200" fill="#1E293B" stroke="#22D3EE"/>
+                 <text x="130" y="40" text-anchor="middle" fill="#22D3EE" font-weight="bold">Absolute Return</text>
+                 <text x="130" y="100" text-anchor="middle" fill="#94A3B8" font-size="14">Log-Return with Tanh compression</text>
+                 <text x="130" y="150" text-anchor="middle" fill="#FFF" font-family="monospace">20 * tanh(r/20)</text>
+             </g>
+             
+             <!-- Downside Risk -->
+             <g transform="translate(280, 0)">
+                 <rect width="260" height="200" fill="#1E293B" stroke="#F43F5E"/>
+                 <text x="130" y="40" text-anchor="middle" fill="#F43F5E" font-weight="bold">Downside Risk</text>
+                 <text x="130" y="100" text-anchor="middle" fill="#94A3B8" font-size="14">Penalize only negative/loss volatility</text>
+                 <text x="130" y="150" text-anchor="middle" fill="#FFF" font-family="monospace">√[Σ min(0, r)²]</text>
+             </g>
+             
+             <!-- Diff Return -->
+             <g transform="translate(560, 0)">
+                 <rect width="260" height="200" fill="#1E293B" stroke="#A78BFA"/>
+                 <text x="130" y="40" text-anchor="middle" fill="#A78BFA" font-weight="bold">Alpha (Differential)</text>
+                 <text x="130" y="100" text-anchor="middle" fill="#94A3B8" font-size="14">Excess return over Market / Beta</text>
+                 <text x="130" y="150" text-anchor="middle" fill="#FFF" font-family="monospace">(Rp - Rm) / β</text>
+             </g>
+
+             <!-- Treynor -->
+             <g transform="translate(840, 0)">
+                 <rect width="260" height="200" fill="#1E293B" stroke="#34D399"/>
+                 <text x="130" y="40" text-anchor="middle" fill="#34D399" font-weight="bold">Treynor Ratio</text>
+                 <text x="130" y="100" text-anchor="middle" fill="#94A3B8" font-size="14">Risk-adjusted return vs systematic risk</text>
+                 <text x="130" y="150" text-anchor="middle" fill="#FFF" font-family="monospace">(Rp - Rf) / β</text>
+             </g>
+        </g>
+    </g>
+    
+    </svg>

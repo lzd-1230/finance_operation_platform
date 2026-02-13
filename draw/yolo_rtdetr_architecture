@@ -1,0 +1,73 @@
+// Model Architecture
+digraph YOLO_RTDETR_MSLA {
+	rankdir=TB
+	splines=ortho
+	nodesep=0.6 ranksep=0.5
+	node [fontname="Times-Roman" fontsize=12 shape=record style=filled]
+	edge [color="#555555" fontname="Times-Roman" fontsize=10]
+	subgraph cluster_backbone {
+		color=gray fontname="Times-Bold" fontsize=14 label="Backbone (CSP-Darknet Variant)" style=dashed
+		input [label="{Input | 640x640x3}" fillcolor="#EEEEEE" shape=Mrecord]
+		p1 [label="{Layer 0-1: Conv | P1/2 (320x320)}" fillcolor="#E1F5FE"]
+		p2 [label="{Layer 2: C2f | P2/4 (160x160x128)}" fillcolor="#E1F5FE"]
+		p3 [label="{Layer 4: C2f_LGLB_Eff | P3/8 (80x80x256)}" fillcolor="#E1F5FE"]
+		p4 [label="{Layer 6: C2f_LGLB_Eff | P4/16 (40x40x384)}" fillcolor="#E1F5FE"]
+		p5 [label="{Layer 8: C2f_LGLB_Eff | P5/32 (20x20x384)}" fillcolor="#E1F5FE"]
+		input -> p1
+		p1 -> p2
+		p2 -> p3
+		p3 -> p4
+		p4 -> p5
+	}
+	proj_p5 [label="{Layer 9: Conv | Projection}" fillcolor="#E8F5E9"]
+	msla [label="{<b1>Layer 10: Transformer Encoder|<b2>Simplified MSLA (Single Branch)}" fillcolor="#FFF9C4" penwidth=2.0 style="filled,rounded"]
+	y5_conv [label="{Layer 11: Conv | Y5 (20x20x256)}" fillcolor="#E8F5E9"]
+	p5 -> proj_p5
+	proj_p5 -> msla
+	msla -> y5_conv
+	up_p5 [label="{Layer 12: Upsample | 40x40}" fillcolor="#E0E0E0" height=0.4 shape=trapezium]
+	proj_p4 [label="{Layer 13: Conv | P4 Proj (256)}" fillcolor="#E8F5E9"]
+	concat_p4 [label="{Layer 14: Concat}" fillcolor="#B2DFDB" shape=circle width=0.6]
+	repc3_p4 [label="{Layer 15: RepC3 | FPN Block}" fillcolor="#E8F5E9"]
+	y4_conv [label="{Layer 16: Conv | Y4 (40x40x128)}" fillcolor="#E8F5E9"]
+	y5_conv -> up_p5
+	up_p5 -> concat_p4
+	p4 -> proj_p4
+	proj_p4 -> concat_p4
+	concat_p4 -> repc3_p4
+	repc3_p4 -> y4_conv
+	up_p4 [label="{Layer 17: Upsample | 80x80}" fillcolor="#E0E0E0" height=0.4 shape=trapezium]
+	spddw [label="{Layer 18: SPDDWConv | P2 Processing}" fillcolor="#FFF9C4"]
+	concat_p3 [label="{Layer 19: Concat | 3-Way Fusion}" fillcolor="#FFCC80" shape=doublecircle width=0.8]
+	omni [label="{<b1>Layer 20: CSPOmniKernel|<b2>Large Kernel Fusion}" fillcolor="#FFF9C4" penwidth=2.0 style="filled,rounded"]
+	repc3_p3 [label="{Layer 21: RepC3 | Output P3 (80x80x256)}" fillcolor="#FFF3E0"]
+	y4_conv -> up_p4
+	up_p4 -> concat_p3
+	p1 -> spddw [label="From P2/4"]
+	spddw -> concat_p3
+	p3 -> concat_p3
+	concat_p3 -> omni
+	omni -> repc3_p3
+	down_p3 [label="{Layer 22: Conv | Stride 2 (40x40)}" fillcolor="#FFF3E0"]
+	concat_pan_p4 [label="{Layer 23: Concat}" fillcolor="#B2DFDB" shape=circle width=0.6]
+	repc3_pan_p4 [label="{Layer 24: RepC3 | Output P4 (40x40x256)}" fillcolor="#FFF3E0"]
+	repc3_p3 -> down_p3
+	down_p3 -> concat_pan_p4
+	repc3_p4 -> concat_pan_p4 [label="Skip (Layer 15)"]
+	concat_pan_p4 -> repc3_pan_p4
+	down_p4 [label="{Layer 25: Conv | Stride 2 (20x20)}" fillcolor="#FFF3E0"]
+	concat_pan_p5 [label="{Layer 26: Concat}" fillcolor="#B2DFDB" shape=circle width=0.6]
+	repc3_pan_p5 [label="{Layer 27: RepC3 | Output P5 (20x20x256)}" fillcolor="#FFF3E0"]
+	repc3_pan_p4 -> down_p4
+	down_p4 -> concat_pan_p5
+	msla -> concat_pan_p5 [label="Skip (Layer 10)
+(MSLA Out)" style=dashed]
+	concat_pan_p5 -> repc3_pan_p5
+	subgraph cluster_head {
+		color=gray fontname="Times-Bold" fontsize=14 label="Head / Decoder" style=dashed
+		decoder [label="{<in>RT-DETR Decoder|{Inputs: P3, P4, P5 | Query Selection | Denoising}|<out>Detect}" fillcolor="#F3E5F5" height=1.5 shape=Mrecord]
+	}
+	repc3_p3 -> decoder:in [label=P3]
+	repc3_pan_p4 -> decoder:in [label=P4]
+	repc3_pan_p5 -> decoder:in [label=P5]
+}

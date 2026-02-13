@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+    <svg width="1280" height="720" viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg">
+    
+    <!-- Simple Solid Background -->
+    <rect width="100%" height="100%" fill="#020617" />
+    <!-- Grid simulated with opacity if needed, but keeping it simple for now -->
+
+    
+    <g transform="translate(60, 60)">
+        <text x="0" y="0" font-family="Arial" font-weight="bold" font-size="48" fill="#F8FAFC">PPO-Clip Architecture</text>
+        <text x="5" y="40" font-family="Arial" font-size="24" fill="#94A3B8">Proximal Policy Optimization with Finance-Specific Tweaks</text>
+        <line x1="0" y1="60" x2="1160" y2="60" stroke="#38BDF8" stroke-width="2" />
+        <rect x="0" y="58" width="200" height="4" fill="#38BDF8" />
+    </g>
+    
+    <g transform="translate(100, 150)">
+        <!-- Diagram Flow -->
+        <rect x="50" y="150" width="100" height="200" rx="10" fill="#334155" stroke="#94A3B8"/>
+        <text x="100" y="250" text-anchor="middle" fill="#FFF" font-weight="bold">Input State</text>
+        
+        <!-- Backbone -->
+        <path d="M 150 250 L 300 250" stroke="#94A3B8" stroke-width="2" marker-end="url(#arrow)"/>
+        <rect x="300" y="100" width="200" height="300" rx="10" fill="#4F46E5" fill-opacity="0.3" stroke="#4F46E5" stroke-width="2"/>
+        <text x="400" y="230" text-anchor="middle" fill="#818CF8" font-size="24" font-weight="bold">Backbone</text>
+        <text x="400" y="270" text-anchor="middle" fill="#C7D2FE" font-size="18">iTransformer / LSTM</text>
+        
+        <!-- Heads -->
+        <path d="M 500 250 L 600 150" stroke="#F472B6" stroke-width="2"/> 
+        <path d="M 500 250 L 600 350" stroke="#38BDF8" stroke-width="2"/>
+        
+        <!-- Actor Head -->
+        <rect x="600" y="80" width="200" height="120" rx="10" fill="#BE185D" fill-opacity="0.2" stroke="#F472B6"/>
+        <text x="700" y="130" text-anchor="middle" fill="#F472B6" font-weight="bold" font-size="20">ACTOR Head</text>
+        <text x="700" y="160" text-anchor="middle" fill="#FBCFE8" font-family="monospace">μ(s), σ(s)</text>
+        
+        <!-- Critic Head -->
+        <rect x="600" y="300" width="200" height="120" rx="10" fill="#0369A1" fill-opacity="0.2" stroke="#38BDF8"/>
+        <text x="700" y="350" text-anchor="middle" fill="#38BDF8" font-weight="bold" font-size="20">CRITIC Head</text>
+        <text x="700" y="380" text-anchor="middle" fill="#BAE6FD" font-family="monospace">V(s)</text>
+        
+        <!-- Features Box -->
+        <g transform="translate(850, 100)">
+             <text x="0" y="0" font-family="Arial" font-size="22" fill="#F8FAFC" font-weight="bold">Key Enhancements</text>
+             <rect x="0" y="20" width="330" height="280" fill="#1E293B" stroke="#64748B"/>
+             <text x="20" y="60" fill="#F472B6" font-weight="bold">1. Dual Optimizers</text>
+             <text x="20" y="90" fill="#94A3B8" font-size="16">Separate LR for Actor (1e-4) &amp; Critic (3e-4)</text>
+             
+             <text x="20" y="140" fill="#F472B6" font-weight="bold">2. Normalized Returns</text>
+             <text x="20" y="170" fill="#94A3B8" font-size="16">Target V(s) scaled to μ=0, σ=1</text>
+             
+             <text x="20" y="220" fill="#F472B6" font-weight="bold">3. GAE (Avg Est)</text>
+             <text x="20" y="250" fill="#94A3B8" font-size="16">λ=0.95 for bias-variance trade-off</text>
+        </g>
+    </g>
+    
+    </svg>

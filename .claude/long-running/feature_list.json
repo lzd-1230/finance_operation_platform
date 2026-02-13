@@ -1,0 +1,1044 @@
+{
+  "version": "1.0",
+  "created_at": "2026-02-12T22:45:00Z",
+  "project_name": "强化学习金融系统三阶段稳定性与持久化改造",
+  "description": "按阶段解决 Prompt Tuning 卡死、Portfolio 会话训练打通，并在前两阶段稳定后将本地状态文件持久化迁移至 MySQL（LLM 统一采用 Qwen3-Coder-Next 配置）。",
+  "categories": [
+    {
+      "name": "阶段1-LLM调优稳定性修复",
+      "id": "phase1",
+      "features": [
+        {
+          "id": "phase1-001",
+          "title": "补齐前端 lint 脚本，确保自动化循环可执行前端任务",
+          "description": "为 frontend 增加可执行的 lint 命令和基础配置，避免 auto_dev_loop 在前端任务阶段因 npm run lint 缺失而中断。",
+          "priority": "high",
+          "status": "completed",
+          "dependencies": [],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "frontend/package.json 提供可执行的 lint 与 lint:fix 命令",
+            "前端代码在当前配置下可以完成 lint 检查（或明确列出临时忽略项）",
+            "auto_dev_loop 执行前端任务时不再出现 missing script: lint",
+            "必须完成 Chrome DevTools MCP 全链路端到端验证（页面加载、参数配置、启动任务、实时进度、终态结果）。"
+          ],
+          "verification_steps": [
+            "cd frontend && npm run lint",
+            "cd frontend && npm run test -- tests/portfolio.test.js",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning 并执行完整调优流程，验证前端实时反馈与后端会话状态一致。",
+            "将 E2E 验证过程、关键观察点与结论记录到 docs/test_verification/phase1_chrome_e2e.md。"
+          ],
+          "files_to_modify": [
+            "frontend/package.json",
+            "frontend/eslint.config.js",
+            "frontend/.eslintignore"
+          ]
+        },
+        {
+          "id": "phase1-002",
+          "title": "复现并定位 LLM 自动调优启动后无响应与后端卡死根因",
+          "description": "建立可重复复现路径，定位 /api/tuning/start、子进程轮询、状态写入、WebSocket 推送中的阻塞点，输出最小根因说明。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-001"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "可稳定复现“前端无反应+后端卡住”问题并记录复现步骤",
+            "明确阻塞发生在具体函数/代码路径，不是泛化结论",
+            "新增至少一个诊断信息用于观测事件循环和任务健康状态",
+            "必须完成 Chrome DevTools MCP 全链路端到端验证（页面加载、参数配置、启动任务、实时进度、终态结果）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_non_blocking.py -q",
+            "cd backend && pytest tests/prompt_tuning/test_api.py -k \"start or status\" -q",
+            "curl http://localhost:8000/api/tuning/diagnostics/event-loop-status",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning 并执行完整调优流程，验证前端实时反馈与后端会话状态一致。",
+            "将 E2E 验证过程、关键观察点与结论记录到 docs/test_verification/phase1_chrome_e2e.md。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/prompt_tuning.py",
+            "backend/prompt_tuning/session_manager.py",
+            "backend/prompt_tuning/state_manager.py",
+            "backend/tests/prompt_tuning/test_non_blocking.py"
+          ]
+        },
+        {
+          "id": "phase1-003",
+          "title": "修复调优启动链路的非阻塞执行与状态同步",
+          "description": "确保 start 接口快速返回，子进程与轮询任务正确落盘并同步内存状态，避免阻塞 FastAPI 事件循环。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-002"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "POST /api/tuning/start 在正常条件下可快速返回 session_id",
+            "会话状态能稳定从 pending 进入 running，并持续更新 heartbeat",
+            "调优运行期间 event-loop-status 延迟维持在可接受范围，无长时间卡死",
+            "必须完成 Chrome DevTools MCP 全链路端到端验证（页面加载、参数配置、启动任务、实时进度、终态结果）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_non_blocking.py tests/prompt_tuning/test_session_management.py -q",
+            "cd backend && pytest tests/prompt_tuning/test_concurrent_sessions.py -q",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning 并执行完整调优流程，验证前端实时反馈与后端会话状态一致。",
+            "将 E2E 验证过程、关键观察点与结论记录到 docs/test_verification/phase1_chrome_e2e.md。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/prompt_tuning.py",
+            "backend/prompt_tuning/session_manager.py",
+            "backend/prompt_tuning/state_manager.py",
+            "backend/tune_process.py"
+          ]
+        },
+        {
+          "id": "phase1-004",
+          "title": "修复 Prompt Tuning WebSocket 首包与进度推送协议",
+          "description": "保障 /api/tuning/ws/{session_id} 在连接后快速返回 init，并在运行期稳定推送 progress/session_ended，支持重连恢复。",
+          "priority": "critical",
+          "status": "in_progress",
+          "dependencies": [
+            "phase1-003"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "WebSocket 连接后能够收到 init 包且包含当前会话 compact 状态",
+            "运行中可持续收到 progress 更新，结束后能收到终态事件",
+            "断线重连后可恢复最新会话状态，不出现重复终态广播",
+            "必须完成 Chrome DevTools MCP 全链路端到端验证（页面加载、参数配置、启动任务、实时进度、终态结果）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_websocket.py tests/prompt_tuning/test_websocket_reconnect.py -q",
+            "cd backend && pytest tests/prompt_tuning/test_e2e.py -q",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning 并执行完整调优流程，验证前端实时反馈与后端会话状态一致。",
+            "将 E2E 验证过程、关键观察点与结论记录到 docs/test_verification/phase1_chrome_e2e.md。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/prompt_tuning.py",
+            "backend/prompt_tuning/session_manager.py",
+            "backend/tests/prompt_tuning/test_websocket.py",
+            "backend/tests/prompt_tuning/test_websocket_reconnect.py"
+          ]
+        },
+        {
+          "id": "phase1-005",
+          "title": "修复 PromptTuning 前端启动无反馈问题并增强会话恢复",
+          "description": "前端在点击启动后立即进入可见状态，稳定连接 WebSocket，并在刷新后恢复正在运行的调优会话。",
+          "priority": "high",
+          "status": "in_progress",
+          "dependencies": [
+            "phase1-004"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "点击开始后前端立即显示 loading/进行中状态并展示 session_id",
+            "WebSocket 连接失败时给出明确错误提示与可重试路径",
+            "页面刷新后可自动恢复当前运行会话并继续展示进度",
+            "必须完成 Chrome DevTools MCP 全链路端到端验证（页面加载、参数配置、启动任务、实时进度、终态结果）。"
+          ],
+          "verification_steps": [
+            "cd frontend && npm run lint",
+            "cd frontend && npm run test -- tests/JudgeAnalysisCard.test.js",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning 并执行完整调优流程，验证前端实时反馈与后端会话状态一致。",
+            "将 E2E 验证过程、关键观察点与结论记录到 docs/test_verification/phase1_chrome_e2e.md。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/PromptTuning.vue",
+            "frontend/src/api/tuning.js",
+            "frontend/src/utils/websocket-manager.js"
+          ]
+        },
+        {
+          "id": "phase1-005a",
+          "title": "修复 LLM 回测 async_generator 迭代异常导致连续失败终止",
+          "description": "回测失败: LLM连续失败达到阈值(3)，已终止回测。 last_error=Error: Queue.__init__() got an unexpected keyword argument 'max_size'. Did you mean 'maxsize'?",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "LLM 回测流程不再报错！",
+            "同一配置下回测可持续推进，不再因该异常触发连续失败阈值(3)终止",
+            "异常路径有明确日志与错误上下文，便于后续排障"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/backtest/test_llm_backtest_session.py tests/backtest/test_backtest_process.py -q",
+            "cd backend && pytest tests/backtest/test_cancel_endpoint_subprocess.py -q",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/backtest，执行 LLM 回测并验证不再出现 async_generator 迭代错误"
+          ],
+          "files_to_modify": [
+            "backend/backtest/manager.py",
+            "backend/backtest_process.py",
+            "backend/api/routes/backtest.py",
+            "backend/tests/backtest/test_llm_backtest_session.py"
+          ]
+        },
+        {
+          "id": "phase1-006",
+          "title": "统一调优链路默认 LLM 为 Qwen3-Coder-Next",
+          "description": "将 Prompt Tuning 与 Judge 配置默认模型统一为 Qwen3-Coder-Next，避免配置缺失时回退到其他模型。",
+          "priority": "high",
+          "status": "completed",
+          "dependencies": [
+            "phase1-005"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "LLM 模型列表包含 Qwen3-Coder-Next 且调优链路优先使用该模型",
+            "resolve_judge_config 在 profile 存在时不应意外回退到 gpt-4o",
+            "quick-test/start 流程在未显式指定模型时默认走 Qwen3-Coder-Next profile",
+            "必须完成 Chrome DevTools MCP 全链路端到端验证（页面加载、参数配置、启动任务、实时进度、终态结果）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_judge_config.py tests/prompt_tuning/test_resolve_judge_config.py -q",
+            "cd backend && pytest tests/prompt_tuning/test_api.py -k \"quick_test or start\" -q",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning 并执行完整调优流程，验证前端实时反馈与后端会话状态一致。",
+            "将 E2E 验证过程、关键观察点与结论记录到 docs/test_verification/phase1_chrome_e2e.md。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/llm_config.py",
+            "backend/api/routes/prompt_tuning.py",
+            "backend/config/llm_profiles/vllm-judge.json",
+            "backend/tests/prompt_tuning/test_judge_config.py"
+          ]
+        },
+        {
+          "id": "phase1-007",
+          "title": "修复 LLM Backtest 异步会话卡死与锁文件异常",
+          "description": "修复 /api/backtest/start-async 启动后 long time 停留 step=0/0、总步数初始化异常、以及 Windows 下 lock 文件释放失败导致会话失败的问题，优先保证回测可用性。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-006"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "start-async 返回后会话 total_steps 正确初始化（不再长期为 0）",
+            "回测运行期间进度可从 0 持续推进，前端不再长期停留 step=0/0",
+            "BacktestStateManager 在 Windows 下不再频繁出现 lock release WinError 32 并导致会话失败",
+            "必须完成 Chrome DevTools MCP 端到端验证（Backtest 页面完整执行：配置参数、启动、实时进度、完成结果、失败信息可观测）"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/backtest/test_backtest_process.py tests/backtest/test_session_persistence.py tests/backtest/test_state_lock.py -q",
+            "cd backend && pytest tests/backtest/test_llm_backtest_session.py tests/backtest/test_cancel_endpoint_subprocess.py -q",
+            "使用 Chrome DevTools MCP 打开 http://localhost:5000/backtest，执行 LLM 回测完整流程并验证实时进度与终态展示",
+            "将 E2E 验证过程与关键日志记录到 docs/test_verification/backtest_llm_e2e.md"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/backtest.py",
+            "backend/backtest/manager.py",
+            "backend/backtest/state_manager.py",
+            "backend/backtest_process.py",
+            "backend/tests/backtest/test_backtest_process.py",
+            "backend/tests/backtest/test_state_lock.py"
+          ]
+        },
+        {
+          "id": "phase1-008",
+          "title": "修复交互式回测取消功能失效",
+          "description": "修复交互式回测运行中点击取消后未及时停止、状态未正确进入 cancelled 或前端仍持续推进进度的问题，确保取消链路可观测、可重复、可恢复。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-007"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "交互式回测运行中触发取消后，任务必须在可接受时间内停止且终态为 cancelled",
+            "取消后前端不再继续累计进度，后端不再继续执行后续回测步骤",
+            "重复执行 start -> cancel 场景时行为稳定，不出现假取消或僵尸会话",
+            "必须使用 Chrome DevTools MCP 完成端到端完整功能验证并通过；不允许以 pytest、curl、仅日志比对等任何其他方式替代验收"
+          ],
+          "verification_steps": [
+            "仅使用 Chrome DevTools MCP 打开 http://localhost:5000/backtest，执行交互式回测 start -> cancel -> 终态确认 全流程验证（含UI状态、实时进度、终态与错误提示）。",
+            "仅使用 Chrome DevTools MCP 连续至少执行 3 轮 start -> cancel 回归验证，确认稳定性后记录关键步骤、观测结果与结论。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/Backtest.vue",
+            "frontend/src/api/index.js",
+            "backend/api/routes/backtest.py",
+            "backend/backtest/manager.py",
+            "backend/backtest_process.py"
+          ]
+        },
+        {
+          "id": "phase1-009",
+          "title": "紧急修复 LLM 调优启动422与回测锁冲突导致流程中断",
+          "description": "修复 LLM System Prompt 自动调优启动接口 POST /api/tuning/start 返回 422 Unprocessable Content、BacktestStateManager 在 Windows 下 lock 文件释放失败与超时、以及 POST /api/push-output 返回 404 的链路问题，恢复调优-回测闭环可用性。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-008"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "POST /api/tuning/start 在有效参数下不再返回 422，调优会话可正常创建并进入运行态",
+            "BacktestStateManager 不再高频出现 WinError 32 的 lock 释放失败，锁竞争场景不再反复触发 3.0s timeout",
+            "POST /api/push-output 不再返回 404，输出推送链路可被正确消费或兼容处理",
+            "LLM 调优触发回测链路可稳定运行，不因上述错误导致启动失败或中途中断",
+            "必须使用 Chrome DevTools MCP 完成端到端完整功能验证并通过；不允许以 pytest、curl、仅日志比对等方式替代验收"
+          ],
+          "verification_steps": [
+            "仅使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning，执行 LLM System Prompt 自动调优完整流程并验证启动成功（不再出现 422）、运行进度与终态可观测。",
+            "仅使用 Chrome DevTools MCP 在调优过程中覆盖触发回测的交互链路，验证不再出现 lock release WinError 32、lock timeout 与 /api/push-output 404 导致的流程中断。",
+            "仅使用 Chrome DevTools MCP 连续执行至少 3 轮端到端回归（启动->运行->结束/失败处理），记录关键观测、请求状态码与最终结论。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/prompt_tuning.py",
+            "backend/api/routes/backtest.py",
+            "backend/backtest/state_manager.py",
+            "backend/backtest/manager.py",
+            "backend/backtest_process.py",
+            "backend/api/main.py",
+            "frontend/src/views/PromptTuning.vue"
+          ]
+        },
+        {
+          "id": "phase1-010",
+          "title": "修复 Prompt 调优僵尸会话删除并支持多选批量删除",
+          "description": "修复 Prompt 调优会话列表中无 session_id 的僵尸会话无法删除的问题，并新增会话多选批量删除能力，确保异常会话可清理且批量操作可用。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-009"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "会话列表中缺失 session_id 的僵尸会话可被识别并可执行删除，不再出现“无法删除”",
+            "前端支持会话多选与批量删除，删除结果与后端状态保持一致",
+            "批量删除包含正常会话与异常僵尸会话时，部分失败可见且不会阻断其它可删除会话清理",
+            "删除后会话列表与详情状态即时刷新，不残留幽灵条目或脏选中状态",
+            "必须使用 Chrome DevTools MCP 完成端到端完整功能验证并通过；不允许以 pytest、curl、仅日志比对等方式替代验收"
+          ],
+          "verification_steps": [
+            "仅使用 Chrome DevTools MCP 打开 http://localhost:5000/prompt-tuning，验证无 session_id 僵尸会话可在 UI 中删除并从列表消失。",
+            "仅使用 Chrome DevTools MCP 选择多条会话执行批量删除，覆盖成功/失败混合场景并验证结果提示、列表刷新与最终状态一致。",
+            "仅使用 Chrome DevTools MCP 连续执行至少 3 轮会话删除回归（单删+批量删），记录关键步骤、观测结果与结论。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/PromptTuning.vue",
+            "frontend/src/api/tuning.js",
+            "backend/api/routes/prompt_tuning.py",
+            "backend/prompt_tuning/session_manager.py"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "阶段2-Portfolio流程打通",
+      "id": "phase2",
+      "features": [
+        {
+          "id": "phase2-001",
+          "title": "统一 Portfolio 会话状态源并修复恢复逻辑",
+          "description": "梳理 trainer/gateway/route 之间的状态读取优先级，修复内存状态与持久化文件不一致的问题。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase1-007"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "list/status/detail 返回的会话状态字段一致且无冲突",
+            "服务重启后可恢复可恢复的会话，僵尸会话被正确标记",
+            "孤儿状态文件可被识别并纳入会话列表"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/portfolio/test_portfolio_session.py tests/portfolio/test_state_io.py -q",
+            "cd backend && pytest tests/portfolio/test_smoke.py -q"
+          ],
+          "files_to_modify": [
+            "backend/portfolio/trainer.py",
+            "backend/portfolio/state_io.py",
+            "backend/api/routes/portfolio.py",
+            "backend/tests/portfolio/test_portfolio_session.py"
+          ]
+        },
+        {
+          "id": "phase2-002",
+          "title": "打通 Portfolio 训练控制流（start/stop/resume/delete）",
+          "description": "实现可稳定停止、恢复和删除训练会话，确保子进程与状态标记一致，避免假运行和无法恢复。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase2-001"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "start 能正确启动训练并写入可追踪状态",
+            "stop 能终止训练并在状态中标记 cancelled",
+            "resume 能从已有会话继续训练，delete 仅允许终态会话并清理资源"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/portfolio/test_subprocess.py tests/portfolio/test_resume_functionality.py -q",
+            "cd backend && pytest tests/portfolio/test_api_portfolio.py -q"
+          ],
+          "files_to_modify": [
+            "backend/portfolio/trainer.py",
+            "backend/portfolio_train_process.py",
+            "backend/api/routes/portfolio.py",
+            "backend/tests/portfolio/test_subprocess.py"
+          ]
+        },
+        {
+          "id": "phase2-003",
+          "title": "修复 Portfolio WebSocket 进度推送可靠性",
+          "description": "优化 gateway 轮询与广播逻辑，确保训练中持续推送进度并正确广播 completed/failed/cancelled。",
+          "priority": "high",
+          "status": "completed",
+          "dependencies": [
+            "phase2-002"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "训练期间 WebSocket 在可接受间隔内持续推送 progress",
+            "终态事件仅发送一次且状态正确",
+            "失效连接被清理且不影响其他连接接收消息"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/portfolio/test_gateway.py tests/portfolio/test_api_integration.py -q"
+          ],
+          "files_to_modify": [
+            "backend/portfolio/gateway.py",
+            "backend/api/routes/portfolio.py",
+            "backend/tests/portfolio/test_gateway.py"
+          ]
+        },
+        {
+          "id": "phase2-004",
+          "title": "Portfolio 前端会话管理与训练流程打通",
+          "description": "修复 Portfolio.vue 的会话切换、恢复、删除、指标展示和 WebSocket 联动，形成完整可用流程。",
+          "priority": "high",
+          "status": "completed",
+          "dependencies": [
+            "phase2-003"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "会话列表可正确展示并与后端状态一致",
+            "view/resume/delete 操作能稳定驱动后端并更新页面状态",
+            "当前会话指标面板会随会话切换正确刷新"
+          ],
+          "verification_steps": [
+            "cd frontend && npm run lint",
+            "cd frontend && npm run test -- tests/portfolio.test.js"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/Portfolio.vue",
+            "frontend/src/api/index.js",
+            "frontend/src/utils/websocket-manager.js",
+            "frontend/tests/portfolio.test.js"
+          ]
+        },
+        {
+          "id": "phase2-005",
+          "title": "阶段2回归：验证两大问题已闭环",
+          "description": "对 Prompt Tuning 与 Portfolio 进行端到端回归，确保“前端无响应+后端卡死”与“Portfolio流程未打通”均已消除。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase2-004"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "Prompt Tuning 启动后前端能持续收到状态并可正常完成/停止",
+            "Portfolio 从启动到删除流程可完整闭环，无状态漂移",
+            "阶段1和阶段2关键回归测试全部通过",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_e2e.py tests/portfolio/test_complete_flow.py -q",
+            "cd backend && pytest tests/portfolio/test_api_full.py tests/prompt_tuning/test_integration.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/tests/prompt_tuning/test_e2e.py",
+            "backend/tests/portfolio/test_complete_flow.py",
+            "backend/tests/portfolio/test_api_full.py",
+            "docs/test_verification/phase2_regression.md"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "阶段2.5-全模块SSE统一实时流改造",
+      "id": "sse",
+      "features": [
+        {
+          "id": "sse-001",
+          "title": "建立 backend/streaming 统一事件总线基座",
+          "description": "新增 event_bus、aggregator、session_registry 与通用配置，形成跨模块可复用的实时事件发布与缓冲能力。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "phase2-005"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "backend/streaming/event_bus.py 支持会话级发布订阅、环形缓冲、事件序号与 replay",
+            "backend/streaming/aggregator.py 支持平衡档批处理（16 chunk 或 100ms flush）",
+            "backend/streaming/session_registry.py 管理会话生命周期与健康状态",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/streaming/test_event_bus.py -q",
+            "cd backend && pytest tests/streaming/test_aggregator.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/streaming/event_bus.py",
+            "backend/streaming/aggregator.py",
+            "backend/streaming/session_registry.py",
+            "backend/core/config.py"
+          ]
+        },
+        {
+          "id": "sse-002",
+          "title": "实现统一 SSE Endpoint 与事件协议封装",
+          "description": "基于 sse-starlette 构建通用 SSE 输出层，统一 envelope、heartbeat、Last-Event-ID 与 since_event_id 续传。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-001"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "backend/streaming/sse_endpoint.py 输出统一 envelope（event_id/domain/type/session_id/ts/payload）",
+            "支持 Last-Event-ID header 与 since_event_id query 的续传逻辑",
+            "服务端默认每 15s 发送 heartbeat",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/streaming/test_sse_endpoint.py -q",
+            "cd backend && pytest tests/streaming/test_sse_replay.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/streaming/sse_endpoint.py",
+            "backend/streaming/event_protocol.py",
+            "backend/requirements.txt"
+          ]
+        },
+        {
+          "id": "sse-003",
+          "title": "实现跨进程事件注入 IPC 通道",
+          "description": "新增 streaming/ipc.py，优先采用本地回环 UDP 注入子进程事件到主进程 Event Bus，避免文件轮询作为实时主链路。",
+          "priority": "high",
+          "status": "completed",
+          "dependencies": [
+            "sse-002"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "子进程可通过 IPC 发送 progress/log/metric/delta 事件到主进程",
+            "IPC 失败时有明确降级与错误日志前缀 [Stream]",
+            "状态文件仅保留恢复与历史用途，不作为实时传输主通道",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/streaming/test_ipc.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/streaming/ipc.py",
+            "backend/tune_process.py",
+            "backend/train_process.py",
+            "backend/backtest_process.py",
+            "backend/portfolio_train_process.py"
+          ]
+        },
+        {
+          "id": "sse-004",
+          "title": "Training 模块改造为 SSE 主链路",
+          "description": "移除 training WebSocket 路由与 WS gateway 广播职责，改为 /api/training/stream/{session_id} 统一 SSE。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-003"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "提供 GET /api/training/stream/{session_id} SSE 路由",
+            "训练关键节点通过统一 Event Bus 发出 init/progress/metric/completed/error",
+            "旧 createTrainingWebSocket 与 training WS 路由删除",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/backend/test_session_api.py tests/training/test_stage1_metrics_fix.py -q",
+            "cd backend && pytest tests/streaming/test_training_stream_integration.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/training.py",
+            "backend/training/gateway.py",
+            "backend/train_process.py",
+            "backend/streaming/adapters/training_adapter.py"
+          ]
+        },
+        {
+          "id": "sse-005",
+          "title": "Backtest 模块改造为 SSE 主链路",
+          "description": "删除 backtest WebSocket 路由轮询，新增 /api/backtest/stream/{session_id}，将 streaming_chunks/logs/progress 统一事件化。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-003"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "提供 GET /api/backtest/stream/{session_id} SSE 路由",
+            "回测过程事件通过 Event Bus 推送，不再依赖 WS 组包",
+            "保留 backtest_state 仅用于恢复与历史查询",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/backtest/test_backtest_process.py tests/backtest/test_session_persistence.py -q",
+            "cd backend && pytest tests/streaming/test_backtest_stream_integration.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/backtest.py",
+            "backend/backtest_process.py",
+            "backend/backtest/manager.py",
+            "backend/streaming/adapters/backtest_adapter.py"
+          ]
+        },
+        {
+          "id": "sse-006",
+          "title": "Validation 模块改造为 SSE 主链路",
+          "description": "替换 validation WebSocket 通道，新增 /api/validation/stream/{session_id}，统一走事件总线与 SSE 输出。",
+          "priority": "high",
+          "status": "completed",
+          "dependencies": [
+            "sse-003"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "提供 GET /api/validation/stream/{session_id} SSE 路由",
+            "验证过程支持 init/progress/log/completed/error 统一协议输出",
+            "原 validation WS 代码路径删除",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/validation/test_validation_process.py tests/validation/test_api_validation_improvements.py -q",
+            "cd backend && pytest tests/streaming/test_validation_stream_integration.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/validation.py",
+            "backend/validation_process.py",
+            "backend/streaming/adapters/validation_adapter.py"
+          ]
+        },
+        {
+          "id": "sse-007",
+          "title": "PromptTuning 模块改造为 SSE 主链路",
+          "description": "删除 /api/tuning/ws/{session_id} 以及 session_manager 的 websocket 集合维护，改用 /api/tuning/stream/{session_id}。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-003"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "提供 GET /api/tuning/stream/{session_id} SSE 路由",
+            "orchestrator 的 round_detail/judging/judge_result/progress 广播统一走 Event Bus",
+            "session_manager 不再管理 websocket 列表与广播",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_api.py tests/prompt_tuning/test_e2e.py -q",
+            "cd backend && pytest tests/streaming/test_tuning_stream_integration.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/prompt_tuning.py",
+            "backend/prompt_tuning/session_manager.py",
+            "backend/prompt_tuning/orchestrator.py",
+            "backend/streaming/adapters/prompt_tuning_adapter.py"
+          ]
+        },
+        {
+          "id": "sse-008",
+          "title": "Portfolio 模块改造为 SSE 主链路",
+          "description": "删除 /api/portfolio/ws/{session_id} 与 gateway WS 逻辑，新增 /api/portfolio/training/stream/{session_id}。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-003"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "提供 GET /api/portfolio/training/stream/{session_id} SSE 路由",
+            "portfolio 训练关键状态通过 Event Bus 推送",
+            "portfolio gateway 不再承担 websocket 生命周期管理",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/portfolio/test_gateway.py tests/portfolio/test_api_integration.py -q",
+            "cd backend && pytest tests/streaming/test_portfolio_stream_integration.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/api/routes/portfolio.py",
+            "backend/portfolio/gateway.py",
+            "backend/portfolio/trainer.py",
+            "backend/portfolio_train_process.py",
+            "backend/streaming/adapters/portfolio_adapter.py"
+          ]
+        },
+        {
+          "id": "sse-009",
+          "title": "前端统一流客户端实现（Fetch + ReadableStream）",
+          "description": "新增 frontend/src/streaming 统一流层，替换各页面 websocket-manager，支持粘包拆包、重连、续传与批量渲染。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-002"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "新增 sse-client.js、stream-controller.js、event-normalizer.js 并可复用于五个页面",
+            "客户端 45s 未收到消息判定 stale 并自动重连",
+            "支持 Last-Event-ID/ since_event_id 续传与 replay_miss 处理",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd frontend && npm run test -- tests/streaming/sse-client.test.js",
+            "cd frontend && npm run lint",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "frontend/src/streaming/sse-client.js",
+            "frontend/src/streaming/stream-controller.js",
+            "frontend/src/streaming/event-normalizer.js",
+            "frontend/src/utils/websocket-manager.js"
+          ]
+        },
+        {
+          "id": "sse-010",
+          "title": "五大页面接入 SSE 并删除 WS API 工厂",
+          "description": "Training/Backtest/Validation/PromptTuning/Portfolio 页面统一接入 stream-controller，删除 create*WebSocket 系列方法。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-004",
+            "sse-005",
+            "sse-006",
+            "sse-007",
+            "sse-008",
+            "sse-009"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "五个页面全部通过 SSE 实时显示，无 WS 依赖",
+            "删除 createTrainingWebSocket/createBacktestWebSocket/createValidationWebSocket/createTuningWebSocket/createPortfolioTrainingWebSocket",
+            "首包前 skeleton、delta 合并渲染与页面隐藏节流策略生效",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd frontend && npm run lint",
+            "cd frontend && npm run test -- tests/portfolio.test.js tests/JudgeAnalysisCard.test.js",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "frontend/src/views/Training.vue",
+            "frontend/src/views/Backtest.vue",
+            "frontend/src/views/Validation.vue",
+            "frontend/src/views/PromptTuning.vue",
+            "frontend/src/views/Portfolio.vue",
+            "frontend/src/api/index.js",
+            "frontend/src/api/tuning.js"
+          ]
+        },
+        {
+          "id": "sse-011",
+          "title": "清理后端 WS 路由与启动逻辑，完成一次性切换",
+          "description": "移除五模块 WS 路由及仅服务于 WS 的 watcher 启停逻辑，在 api/main.py 注册新的 SSE handlers。",
+          "priority": "high",
+          "status": "completed",
+          "dependencies": [
+            "sse-010"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "代码库不再包含五模块实时 WS 路由定义",
+            "api/main.py 不再初始化仅 WS 使用的逻辑",
+            "SSE 路由在服务启动后可被发现并可访问",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "rg -n \"@router.websocket\\(\" backend/api/routes",
+            "cd backend && pytest tests/streaming/test_route_registry.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/api/main.py",
+            "backend/api/routes/training.py",
+            "backend/api/routes/backtest.py",
+            "backend/api/routes/validation.py",
+            "backend/api/routes/prompt_tuning.py",
+            "backend/api/routes/portfolio.py"
+          ]
+        },
+        {
+          "id": "sse-012",
+          "title": "SSE 全链路契约/E2E/回归与性能验收",
+          "description": "完成协议契约测试、五域集成测试、前端重连续传测试及回归，验证 CPU/网络包数量与交互流畅度目标。",
+          "priority": "critical",
+          "status": "completed",
+          "dependencies": [
+            "sse-011"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "五个域 start -> stream -> completed 全链路通过",
+            "Last-Event-ID 续传与 replay_miss 补偿路径通过",
+            "关键路径无实时 WS 依赖，SSE 稳定重连，回归测试通过",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/streaming -q",
+            "cd backend && pytest tests/prompt_tuning/test_e2e.py tests/portfolio/test_e2e.py tests/backtest/test_llm_backtest_session.py -q",
+            "cd frontend && npm run test -- tests/streaming/*.test.js",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/tests/streaming/test_event_bus.py",
+            "backend/tests/streaming/test_sse_endpoint.py",
+            "backend/tests/streaming/test_replay_resume.py",
+            "frontend/tests/streaming/sse-client.test.js",
+            "docs/test_verification/sse_migration_acceptance.md"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "阶段3-状态持久化迁移MySQL",
+      "id": "phase3",
+      "features": [
+        {
+          "id": "phase3-001",
+          "title": "建立 MySQL 持久化基础设施与连接配置",
+          "description": "新增数据库连接层、配置管理、建表/迁移脚本，为状态数据迁移做基础设施准备。",
+          "priority": "critical",
+          "status": "in_progress",
+          "dependencies": [
+            "sse-012"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "后端支持通过环境变量加载 MySQL 连接配置并建立连接池",
+            "提供初始化 schema 的迁移脚本（至少覆盖会话主表与事件表）",
+            "数据库健康检查可用于快速验证连通性",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "mysql -uroot -h 0.0.0.0 -P3306 -pLzdhomeDb1122! -e \"SELECT 1;\"",
+            "cd backend && pytest tests/backend/test_session_api.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/core/config.py",
+            "backend/database/mysql.py",
+            "backend/database/migrations/001_init.sql",
+            "backend/requirements.txt"
+          ]
+        },
+        {
+          "id": "phase3-002",
+          "title": "迁移 Prompt Tuning 状态存储到 MySQL",
+          "description": "将 prompt_tuning 的 session 状态读写从 tuning_state/*.json 迁移为 DB 优先，保留一次性历史导入能力。",
+          "priority": "high",
+          "status": "pending",
+          "dependencies": [
+            "phase3-001"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "Prompt Tuning 的 save/load/list/delete 以数据库为主存储",
+            "WebSocket 与 status API 从数据库读取最新会话状态",
+            "历史 JSON 会话可以执行一次性迁移导入",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_session_management.py tests/prompt_tuning/test_api.py -q",
+            "cd backend && pytest tests/prompt_tuning/test_websocket_reconnect.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/prompt_tuning/state_manager.py",
+            "backend/prompt_tuning/session_manager.py",
+            "backend/api/routes/prompt_tuning.py",
+            "backend/tune_process.py"
+          ]
+        },
+        {
+          "id": "phase3-003",
+          "title": "迁移 Portfolio 训练状态存储到 MySQL",
+          "description": "将 portfolio_state 文件依赖迁移为数据库持久化，覆盖会话元数据、进度、metrics_history 与 episode_history。",
+          "priority": "high",
+          "status": "pending",
+          "dependencies": [
+            "phase3-002"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "Portfolio trainer/state_io/gateway 使用数据库存储会话与进度",
+            "resume/list/status/delete 全部基于数据库状态工作",
+            "会话恢复与终态一致性不再依赖本地 JSON 文件",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/portfolio/test_state_io.py tests/portfolio/test_portfolio_session.py -q",
+            "cd backend && pytest tests/portfolio/test_api_integration.py tests/portfolio/test_complete_flow.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/portfolio/state_io.py",
+            "backend/portfolio/trainer.py",
+            "backend/portfolio/gateway.py",
+            "backend/portfolio_train_process.py",
+            "backend/api/routes/portfolio.py"
+          ]
+        },
+        {
+          "id": "phase3-004",
+          "title": "迁移 Training/Backtest/Validation 状态存储到 MySQL",
+          "description": "将 training_state/backtest_state/validation 状态写入迁移到数据库，统一状态查询与会话恢复行为。",
+          "priority": "high",
+          "status": "pending",
+          "dependencies": [
+            "phase3-003"
+          ],
+          "estimated_sessions": 3,
+          "acceptance_criteria": [
+            "training/backtest/validation 状态存储完成数据库化并通过关键流程",
+            "相关 list/status/cancel/resume API 以数据库数据为准",
+            "核心流程在服务重启后可从数据库恢复会话状态",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/backtest/test_session_persistence.py tests/backtest/test_running_sessions_visibility.py -q",
+            "cd backend && pytest tests/validation/test_validation_process.py tests/backend/test_session_api.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/training/state_io.py",
+            "backend/training/trainer.py",
+            "backend/backtest/state_manager.py",
+            "backend/api/routes/training.py",
+            "backend/api/routes/backtest.py",
+            "backend/api/routes/validation.py",
+            "backend/validation_process.py"
+          ]
+        },
+        {
+          "id": "phase3-005",
+          "title": "清理剩余本地状态写入并提供兼容回退开关",
+          "description": "完成全链路数据库主存储后，禁用默认 JSON 状态写入，保留可控的短期回退读取能力与迁移脚本。",
+          "priority": "medium",
+          "status": "pending",
+          "dependencies": [
+            "phase3-004"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "默认运行路径不再向 tuning_state/portfolio_state/training_state/backtest_state 写入新状态",
+            "提供受控回退开关用于紧急兼容读取旧文件",
+            "提供历史状态目录迁移脚本和执行说明",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "rg -n \"atomic_write_json|save_state\\(|open\\(.*\\.json.*['\\\"]w\" backend/prompt_tuning backend/portfolio backend/training backend/backtest",
+            "cd backend && pytest tests/test_state_consistency.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/prompt_tuning/state_manager.py",
+            "backend/portfolio/state_io.py",
+            "backend/training/state_io.py",
+            "backend/backtest/state_manager.py",
+            "scripts/migrate_state_to_db.py"
+          ]
+        },
+        {
+          "id": "phase3-006",
+          "title": "DB迁移回归与一致性验证",
+          "description": "在 MySQL 持久化模式下运行全链路回归，验证核心场景功能与历史数据迁移一致性。",
+          "priority": "critical",
+          "status": "pending",
+          "dependencies": [
+            "phase3-005"
+          ],
+          "estimated_sessions": 2,
+          "acceptance_criteria": [
+            "Prompt Tuning、Portfolio、Backtest、Validation 关键场景在 DB 模式下通过",
+            "迁移前后关键字段一致（状态、进度、指标、错误信息）",
+            "无阻塞性回归问题和数据丢失问题",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "cd backend && pytest tests/prompt_tuning/test_e2e.py tests/portfolio/test_e2e.py -q",
+            "cd backend && pytest tests/backtest/test_llm_backtest_session.py tests/validation/test_validation_reuse_backtest.py -q",
+            "cd backend && pytest tests/test_state_consistency.py -q",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "backend/tests/prompt_tuning/test_e2e.py",
+            "backend/tests/portfolio/test_e2e.py",
+            "backend/tests/backtest/test_llm_backtest_session.py",
+            "backend/tests/test_state_consistency.py",
+            "docs/test_verification/phase3_db_migration.md"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "文档交付",
+      "id": "docs",
+      "features": [
+        {
+          "id": "docs-001",
+          "title": "更新运维文档与 auto_dev_loop 执行手册",
+          "description": "输出最终实施文档，包含 Qwen3-Coder-Next 统一配置、MySQL 连接参数、任务执行顺序、回滚策略与验收清单。",
+          "priority": "medium",
+          "status": "pending",
+          "dependencies": [
+            "phase3-006"
+          ],
+          "estimated_sessions": 1,
+          "acceptance_criteria": [
+            "文档包含从 phase1 到 phase3 的执行顺序与依赖关系",
+            "明确 MySQL 配置项、迁移脚本、回滚开关与故障处理步骤",
+            "提供基于 scripts/auto_dev_loop.py 的推荐执行命令示例",
+            "必须完成 Chrome DevTools MCP 端到端完整功能验证（覆盖页面加载、参数配置、任务启动、实时进度、终态结果与异常处理）。"
+          ],
+          "verification_steps": [
+            "python .claude/long-running/feature_manager.py status",
+            "Get-Content -Raw docs/plan/long_running_execution.md",
+            "使用 Chrome DevTools MCP 对对应功能执行端到端完整验证（含正常流程与异常分支），并记录关键步骤、观测与结论。"
+          ],
+          "files_to_modify": [
+            "docs/plan/long_running_execution.md",
+            "docs/test_verification/final_acceptance_checklist.md",
+            "LOOP_MODE_GUIDE.md"
+          ]
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "total_features": 31,
+    "completed_features": 0,
+    "pending_features": 31,
+    "blocked_features": 0,
+    "estimated_total_sessions": 49,
+    "actual_sessions_used": 0,
+    "current_focus": "phase1-001",
+    "last_updated": "2026-02-13T21:34:05.435965",
+    "in_progress_features": 1
+  }
+}

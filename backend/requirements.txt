@@ -7,6 +7,10 @@ numpy>=1.23.0
 pandas>=2.0.0
 scipy>=1.10.0
 
+# Database dependencies
+pymysql>=1.1.0
+dbutils>=3.0.0
+
 # LLM dependencies
 openai>=1.0.0
 

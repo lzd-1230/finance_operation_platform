@@ -1,0 +1,44 @@
+{
+  "$schema": "./feature_list.schema.json",
+  "version": "1.0",
+  "created_at": "YYYY-MM-DDTHH:MM:SSZ",
+  "project_name": "项目名称",
+  "description": "项目详细描述",
+  "categories": [
+    {
+      "name": "核心功能",
+      "id": "core",
+      "features": []
+    },
+    {
+      "name": "前端界面",
+      "id": "frontend",
+      "features": []
+    },
+    {
+      "name": "后端API",
+      "id": "backend",
+      "features": []
+    },
+    {
+      "name": "测试验证",
+      "id": "test",
+      "features": []
+    },
+    {
+      "name": "文档编写",
+      "id": "docs",
+      "features": []
+    }
+  ],
+  "metadata": {
+    "total_features": 0,
+    "completed_features": 0,
+    "in_progress_features": 0,
+    "blocked_features": 0,
+    "estimated_total_sessions": 0,
+    "actual_sessions_used": 0,
+    "current_focus": null,
+    "last_updated": "YYYY-MM-DDTHH:MM:SSZ"
+  }
+}
