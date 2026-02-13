@@ -14,12 +14,14 @@ from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime
 from fastapi import WebSocket
+import asyncio
 
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from training.state_io import read_json_with_retry
+from streaming.event_bus import get_event_bus
 
 
 class TrainingGatewayStatus(Enum):
@@ -206,6 +208,9 @@ class TrainingGateway:
         # WebSocket connections: session_id -> set of websockets
         self._websockets: Dict[str, Set[WebSocket]] = {}
 
+        # Event queues for SSE subscriptions: session_id -> asyncio.Queue
+        self._event_queues: Dict[str, asyncio.Queue] = {}
+
         # Lock for thread-safe operations - lazy init in async context
         self._lock: Optional[asyncio.Lock] = None
 
@@ -219,6 +224,9 @@ class TrainingGateway:
 
         # Polling interval for file changes (seconds)
         self._poll_interval = 0.3
+
+        # Event bus for SSE
+        self._event_bus = get_event_bus()
 
         self._initialized = True
         print("[TrainingGateway] Initialized")
@@ -412,16 +420,28 @@ class TrainingGateway:
                 print(f"[TrainingGateway] WebSocket removed for session {session_id}, remaining: {len(self._websockets[session_id])}")
 
     async def _broadcast_progress(self, session_id: str):
-        """Broadcast progress update to all connected WebSockets."""
+        """Broadcast progress update to all connected WebSockets and SSE."""
         session = self._sessions.get(session_id)
         if not session:
             return
 
         websockets = self._websockets.get(session_id, set()).copy()
-        if not websockets:
-            return
 
         data = session.to_progress_dict()
+
+        # Publish to Event Bus for SSE
+        self._publish_event_to_bus(session_id, "progress", data)
+
+        # Also push to event queues for SSE subscribers
+        event_queue = self._event_queues.get(session_id)
+        if event_queue:
+            try:
+                await event_queue.put({"type": "progress", "payload": data})
+            except Exception as e:
+                print(f"[TrainingGateway] Error pushing to event queue: {e}")
+
+        if not websockets:
+            return
 
         dead_sockets = []
         for ws in websockets:
@@ -435,16 +455,32 @@ class TrainingGateway:
             await self.remove_websocket(session_id, ws)
 
     async def _broadcast_completion(self, session_id: str):
-        """Broadcast completion message to all connected WebSockets."""
+        """Broadcast completion message to all connected WebSockets and SSE."""
         session = self._sessions.get(session_id)
         if not session:
             return
 
         websockets = self._websockets.get(session_id, set()).copy()
-        if not websockets:
-            return
 
         data = session.to_complete_dict()
+
+        # Publish to Event Bus for SSE
+        event_type = "completed" if session.status.value == "completed" else "error"
+        if session.status.value == "failed":
+            event_type = "error"
+            data["error_message"] = data.get("error_message", "Training failed")
+        self._publish_event_to_bus(session_id, event_type, data)
+
+        # Also push to event queues for SSE subscribers
+        event_queue = self._event_queues.get(session_id)
+        if event_queue:
+            try:
+                await event_queue.put({"type": event_type, "payload": data})
+            except Exception as e:
+                print(f"[TrainingGateway] Error pushing to event queue: {e}")
+
+        if not websockets:
+            return
 
         for ws in websockets:
             try:
@@ -453,6 +489,34 @@ class TrainingGateway:
                 pass
 
         print(f"[TrainingGateway] Broadcast completion for session {session_id}")
+
+    async def subscribe_to_events(self, session_id: str, event_queue: asyncio.Queue):
+        """Subscribe to training events for SSE.
+
+        Args:
+            session_id: The training session ID
+            event_queue: Queue to receive event notifications
+        """
+        async with (await self._get_lock()):
+            self._event_queues[session_id] = event_queue
+            # Start watcher if not running
+            await self.start_watcher()
+            print(f"[TrainingGateway] Subscribed to events for session {session_id}")
+
+    async def unsubscribe_from_events(self, session_id: str):
+        """Unsubscribe from training events for SSE."""
+        async with (await self._get_lock()):
+            if session_id in self._event_queues:
+                del self._event_queues[session_id]
+                print(f"[TrainingGateway] Unsubscribed from events for session {session_id}")
+
+    def _publish_event_to_bus(self, session_id: str, event_type: str, data: Dict[str, Any]):
+        """Publish training event to Event Bus for SSE."""
+        try:
+            # Publish to event bus
+            self._event_bus.publish(session_id, event_type, data)
+        except Exception as e:
+            print(f"[TrainingGateway] Error publishing event to bus: {e}")
 
     async def broadcast_message(self, session_id: str, message: Dict[str, Any]):
         """Broadcast a custom message to all connected WebSockets."""

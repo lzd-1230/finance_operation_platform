@@ -5,7 +5,7 @@ Training management API routes.
 import os
 import sys
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Request
 from pydantic import BaseModel
 import asyncio
 import json
@@ -207,6 +207,26 @@ async def start_training(request: TrainingRequest):
         success = manager.start_training(session_id, resume_from=request.resume_from)
 
         if success:
+            # Publish init event to Event Bus for SSE
+            from streaming.sse_endpoint import publish_sse_event, EventDomain, EventType
+            try:
+                publish_sse_event(
+                    session_id=session_id,
+                    event_type="init",
+                    payload={
+                        "session_id": session_id,
+                        "status": "started",
+                        "config": {
+                            "stock_code": request.stock_code,
+                            "env_name": config.get_env_name()
+                        },
+                        "resume_from": request.resume_from
+                    },
+                    domain=EventDomain.TRAINING.value
+                )
+            except Exception as e:
+                print(f"[Training] Warning: Failed to publish init event: {e}")
+
             return {
                 "status": "started",
                 "session_id": session_id,
@@ -216,7 +236,8 @@ async def start_training(request: TrainingRequest):
                     "env_name": config.get_env_name()
                 },
                 "resume_from": request.resume_from,
-                "websocket_url": f"/api/training/ws/{session_id}"
+                "websocket_url": f"/api/training/ws/{session_id}",
+                "sse_url": f"/api/training/stream/{session_id}"
             }
         else:
             raise HTTPException(status_code=500, detail="Failed to start training")
@@ -468,19 +489,71 @@ async def get_loss_chart(session_id: str):
 
 # Import training gateway for event-driven WebSocket
 from training.gateway import get_training_gateway, TrainingGatewayStatus
+from streaming.sse_endpoint import (
+    create_sse_response,
+    get_last_event_id_from_request,
+    publish_sse_event,
+    SSEConfig,
+    EventDomain,
+    EventType
+)
+from streaming.event_bus import get_event_bus
+
+# SSE endpoint for training stream - replaces WebSocket for most use cases
+@router.get("/stream/{session_id}")
+async def training_stream(request: Request, session_id: str):
+    """
+    SSE endpoint for training real-time updates.
+
+    Features:
+    - Real-time progress updates (episode, step, metrics)
+    - Event types: init, progress, metric, completed, error
+    - Last-Event-ID header for reconnection recovery
+    - 15-second heartbeat
+    - Automatic event replay on reconnection
+    """
+    # Get event bus
+    event_bus = get_event_bus()
+
+    # Get last event id for replay
+    last_event_id = get_last_event_id_from_request(request)
+
+    # Create event queue for external event injection
+    event_queue = asyncio.Queue()
+
+    # Subscribe to training events from gateway
+    gateway = get_training_gateway()
+    await gateway.subscribe_to_events(session_id, event_queue)
+
+    return create_sse_response(
+        session_id=session_id,
+        domain=EventDomain.TRAINING.value,
+        request=request,
+        event_bus=event_bus,
+        config=SSEConfig(heartbeat_interval=15),
+        last_event_id=last_event_id,
+        event_queue=event_queue
+    )
+
 
 # Legacy WebSocket connections (for backward compatibility during transition)
+# DEPRECATED: Use /api/training/stream/{session_id} SSE endpoint instead
 _ws_connections: Dict[str, List[WebSocket]] = {}
 
 
 @router.websocket("/ws/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str):
-    """WebSocket endpoint for real-time training updates.
+    """DEPRECATED: WebSocket endpoint for real-time training updates.
 
-    Uses event-driven architecture via TrainingGateway:
+    WARNING: This endpoint is deprecated. Use SSE endpoint instead:
+    GET /api/training/stream/{session_id}
+
+    Features (deprecated):
     - Registers connection with gateway for broadcast
     - Receives immediate updates when training state changes
     - Supports multiple concurrent clients per session
+
+    Migration: Replace WebSocket with SSE for better compatibility and simpler client code.
     """
     # Get gateway
     gateway = get_training_gateway()
