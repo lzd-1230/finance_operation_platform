@@ -275,18 +275,38 @@ class TuningSessionManager:
                     del self._websockets[session_id]
 
     async def broadcast(self, session_id: str, message: dict):
-        """Broadcast a message via Event Bus (SSE).
+        """Broadcast a message via WebSocket connections.
 
-        NOTE: This method is deprecated. Broadcasting now happens via Event Bus.
-        This method is kept for backward compatibility but performs no actual WebSocket operations.
+        This method sends messages to:
+        1. WebSocket connections managed by session_manager (legacy)
+        2. WebSocket connections managed by tuning_ws_manager (new)
 
         Args:
             session_id: Session identifier
             message: Message to send (will be JSON serialized)
         """
-        # Deprecated: Broadcasting now happens via Event Bus in orchestrator
-        # This method is kept for backward compatibility
-        pass
+        # Send to session_manager's own websockets (legacy support)
+        if session_id in self._websockets:
+            disconnected = []
+            for connection in self._websockets[session_id]:
+                try:
+                    # Use await directly to ensure proper error handling
+                    await connection.send_json(message)
+                except Exception:
+                    disconnected.append(connection)
+            # Clean up dead connections
+            for conn in disconnected:
+                if conn in self._websockets.get(session_id, []):
+                    self._websockets[session_id].remove(conn)
+
+        # Also send to the new WebSocket manager
+        try:
+            from backend.api.routes.prompt_tuning import get_tuning_ws_manager
+            ws_manager = get_tuning_ws_manager()
+            await ws_manager.send_message(session_id, message)
+        except Exception as e:
+            # Silently ignore errors from ws_manager (may not be initialized)
+            pass
 
     def request_cancel(self, session_id: str):
         """Request cancellation of a session.

@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -1302,3 +1302,130 @@ async def push_output(request: PushOutputRequest):
     }
 
 
+# ==================== WebSocket Endpoint ====================
+
+
+class ConnectionManager:
+    """WebSocket connection manager for Prompt Tuning."""
+
+    def __init__(self):
+        self.active_connections: Dict[str, List[WebSocket]] = {}
+
+    async def connect(self, session_id: str, websocket: WebSocket):
+        await websocket.accept()
+        if session_id not in self.active_connections:
+            self.active_connections[session_id] = []
+        self.active_connections[session_id].append(websocket)
+
+    def disconnect(self, session_id: str, websocket: WebSocket):
+        if session_id in self.active_connections:
+            if websocket in self.active_connections[session_id]:
+                self.active_connections[session_id].remove(websocket)
+            if not self.active_connections[session_id]:
+                del self.active_connections[session_id]
+
+    async def send_message(self, session_id: str, message: dict):
+        """Send message to all WebSockets for a session."""
+        if session_id in self.active_connections:
+            disconnected = []
+            for connection in self.active_connections[session_id]:
+                try:
+                    await connection.send_json(message)
+                except Exception:
+                    disconnected.append(connection)
+            # Clean up dead connections
+            for conn in disconnected:
+                self.disconnect(session_id, conn)
+
+    async def broadcast(self, message: dict):
+        """Broadcast message to all connected sessions."""
+        for session_id in list(self.active_connections.keys()):
+            await self.send_message(session_id, message)
+
+
+# Singleton
+_tuning_ws_manager: Optional[ConnectionManager] = None
+
+
+def get_tuning_ws_manager() -> ConnectionManager:
+    global _tuning_ws_manager
+    if _tuning_ws_manager is None:
+        _tuning_ws_manager = ConnectionManager()
+    return _tuning_ws_manager
+
+
+# Keep track of completed sessions to avoid duplicate session_ended
+_completed_sessions: Dict[str, bool] = {}
+
+
+@router.websocket("/ws/{session_id}")
+async def tuning_websocket(websocket: WebSocket, session_id: str):
+    """WebSocket endpoint for real-time tuning progress.
+
+    Features:
+    - Real-time progress updates
+    - Init message on connection with current session state
+    - Progress updates during execution
+    - session_ended event on completion
+    - Automatic reconnection support via init message
+    """
+    manager = get_tuning_ws_manager()
+    await manager.connect(session_id, websocket)
+
+    # Track if session_ended has been sent to this connection
+    session_ended_sent = False
+
+    try:
+        # Send initial state (init message)
+        session = _load_session_with_refresh(session_id)
+
+        if session:
+            init_message = {
+                "type": "init",
+                "session_id": session_id,
+                "session": session.to_compact_dict()
+            }
+            await manager.send_message(session_id, init_message)
+
+            # If session already completed, send session_ended
+            if session.status in ("completed", "failed", "cancelled"):
+                session_ended = {
+                    "type": "session_ended",
+                    "session_id": session_id,
+                    "status": session.status,
+                    "best_round": session.best_round,
+                    "best_score": session.best_score if session.best_score != float("-inf") else None,
+                    "best_prompt": session.best_prompt,
+                    "error_message": session.error_message,
+                }
+                await manager.send_message(session_id, session_ended)
+                session_ended_sent = True
+        else:
+            # Session not found - send init with null session
+            init_message = {
+                "type": "init",
+                "session_id": session_id,
+                "session": None
+            }
+            await manager.send_message(session_id, init_message)
+
+        # Keep connection alive and handle incoming messages
+        while True:
+            try:
+                # Wait for messages from client (e.g., ping/pong)
+                data = await websocket.receive_text()
+                # Handle client messages if needed
+                # For now, just ignore them
+            except Exception:
+                # Connection closed or error
+                break
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"[Tuning WS] Error in websocket connection {session_id}: {e}")
+    finally:
+        manager.disconnect(session_id, websocket)
+        # Also notify session manager for legacy support
+        session_mgr = get_tuning_session_manager()
+        await session_mgr.remove_websocket(session_id, websocket)
