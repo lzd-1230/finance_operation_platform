@@ -110,6 +110,20 @@ class DatabaseTuningStateManager:
             logger.error("No storage backend available")
             return False
 
+    async def async_save_session(self, session: TuningSession) -> bool:
+        """Save session state asynchronously (non-blocking).
+
+        Args:
+            session: 要保存的会话对象
+
+        Returns:
+            bool: 保存是否成功
+        """
+        import asyncio
+
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self.save_session, session)
+
     def load_session(self, session_id: str) -> Optional[TuningSession]:
         """
         加载会话状态（优先数据库，失败时回退到 JSON）

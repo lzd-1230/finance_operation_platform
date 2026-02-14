@@ -573,7 +573,7 @@ class TestMarkSessionFailed:
         manager.set_session(session)
 
         with patch(
-            "backend.prompt_tuning.session_manager.get_tuning_state_manager"
+            "backend.prompt_tuning.session_manager.get_db_tuning_state_manager"
         ) as mock_sm:
             mock_state_mgr = MagicMock()
             mock_sm.return_value = mock_state_mgr

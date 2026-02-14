@@ -39,6 +39,7 @@ from backend.prompt_tuning.models import (
     JudgeLLMConfig,
 )
 from backend.prompt_tuning.session_manager import get_tuning_session_manager
+from backend.prompt_tuning.session_manager import get_tuning_state_manager
 from backend.prompt_tuning.db_state_manager import get_db_tuning_state_manager
 from backend.prompt_tuning.mcp_server import (
     get_case_metrics,

@@ -223,11 +223,12 @@ class TestJudgeSystemPrompt:
 
     def test_system_prompt_contains_key_elements(self):
         """Test that system prompt contains key elements."""
-        assert "评分公式" in JUDGE_SYSTEM_PROMPT
-        assert "综合评分" in JUDGE_SYSTEM_PROMPT
-        assert "超额收益" in JUDGE_SYSTEM_PROMPT
-        assert "绝对收益" in JUDGE_SYSTEM_PROMPT
-        assert "最大回撤" in JUDGE_SYSTEM_PROMPT
+        # Prompt is in English, check for English keywords
+        assert "Scoring Formula" in JUDGE_SYSTEM_PROMPT
+        assert "Composite Score" in JUDGE_SYSTEM_PROMPT
+        assert "Excess Return" in JUDGE_SYSTEM_PROMPT
+        assert "Absolute Return" in JUDGE_SYSTEM_PROMPT
+        assert "Max Drawdown" in JUDGE_SYSTEM_PROMPT
 
     def test_system_prompt_contains_constraints(self):
         """Test that system prompt contains constraints."""
