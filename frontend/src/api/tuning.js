@@ -68,6 +68,11 @@ export const createTuningSSE = (sessionId, callbacks = {}) => {
     const reconnectDelay = 1000
 
     const connect = () => {
+        // Notify that we are attempting to connect
+        if (callbacks.onConnecting) {
+            callbacks.onConnecting()
+        }
+
         const url = `/api/tuning/stream/${sessionId}` + (lastEventId ? `?since_event_id=${encodeURIComponent(lastEventId)}` : '')
 
         eventSource = new EventSource(url)
@@ -179,7 +184,15 @@ export const createTuningSSE = (sessionId, callbacks = {}) => {
             if (!isManualClose && reconnectAttempts < maxReconnectAttempts) {
                 reconnectAttempts++
                 console.log(`[Tuning SSE] Reconnecting (${reconnectAttempts}/${maxReconnectAttempts})...`)
+                if (callbacks.onReconnecting) {
+                    callbacks.onReconnecting(reconnectAttempts, maxReconnectAttempts)
+                }
                 reconnectTimer = setTimeout(connect, reconnectDelay * reconnectAttempts)
+            } else if (!isManualClose && reconnectAttempts >= maxReconnectAttempts) {
+                // Max reconnect attempts reached, notify the callback
+                if (callbacks.onMaxReconnectAttemptsReached) {
+                    callbacks.onMaxReconnectAttemptsReached(maxReconnectAttempts)
+                }
             }
         }
     }

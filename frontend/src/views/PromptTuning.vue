@@ -544,7 +544,10 @@
             <div class="status-tags">
               <el-tag :type="statusType">{{ statusText }}</el-tag>
               <!-- 心跳状态显示 -->
-              <el-tag :type="heartbeatStatus.isConnected ? (heartbeatStatus.isStale ? 'warning' : 'success') : 'info'" size="small">
+              <el-tag v-if="isWsConnecting" type="warning" size="small">
+                连接中...
+              </el-tag>
+              <el-tag v-else :type="heartbeatStatus.isConnected ? (heartbeatStatus.isStale ? 'warning' : 'success') : 'info'" size="small">
                 <template v-if="heartbeatStatus.isConnected">
                   {{ heartbeatStatus.isStale ? '连接可能断开' : '已连接' }}
                 </template>
@@ -1007,6 +1010,7 @@ const zombieSessionCount = ref(0)
 const zombieSessionMessage = ref('')
 const wsConnectionError = ref(null)  // WebSocket 连接错误信息
 const isRetryingWs = ref(false)  // 是否正在重试 WebSocket 连接
+const isWsConnecting = ref(false)  // WebSocket 是否正在连接
 const applyDialogVisible = ref(false)
 
 // 批量删除相关
@@ -1791,18 +1795,32 @@ function connectWebSocket(sessionId) {
       console.error('[WS] Error:', data)
       wsConnectionError.value = data?.message || data?.error || 'WebSocket 连接失败，请检查网络连接'
       heartbeatStatus.isConnected = false
+      isWsConnecting.value = false
     },
     onClose: (event) => {
       heartbeatStatus.isConnected = false
+      isWsConnecting.value = false
       // 如果不是正常关闭（1000）且会话还在运行，显示错误提示
       if (event.code !== 1000 && isRunning.value && !wsConnectionError.value) {
         wsConnectionError.value = 'WebSocket 连接已断开，请点击重试或刷新页面'
       }
     },
+    onConnecting: () => {
+      isWsConnecting.value = true
+      wsConnectionError.value = null
+      console.log('[WS] Connecting...')
+    },
     onReconnecting: (attempt, maxAttempts) => {
+      isWsConnecting.value = true
       heartbeatStatus.reconnectAttempts = attempt
       heartbeatStatus.isConnected = false
       console.log(`[WS] Reconnecting ${attempt}/${maxAttempts}`)
+    },
+    onMaxReconnectAttemptsReached: (maxAttempts) => {
+      isWsConnecting.value = false
+      wsConnectionError.value = `连接失败，已尝试重连 ${maxAttempts} 次。请检查网络后点击重试按钮手动重连。`
+      heartbeatStatus.isConnected = false
+      ElMessage.error('WebSocket 连接失败，请点击重试按钮重新连接')
     },
     onStale: (timeSinceLastMessage) => {
       heartbeatStatus.isStale = true
@@ -1818,6 +1836,7 @@ function connectWebSocket(sessionId) {
       heartbeatStatus.reconnectAttempts = 0
       // 连接成功时清除错误状态
       wsConnectionError.value = null
+      isWsConnecting.value = false
       isRestoringSession.value = false
     },
     onMessage: (data) => {
