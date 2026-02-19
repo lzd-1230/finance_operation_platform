@@ -200,6 +200,45 @@ def run_tuning(
                 session.best_round = round_num
                 session.best_prompt = current_prompt
 
+            # Phase 3.5: 检测连续下降并可能回滚
+            rollback_threshold = config_dict.get("rollback_threshold", 5)
+
+            if round_num > 0:
+                prev_round = session.rounds[round_num - 1]
+                if round_state.avg_composite_score < prev_round.avg_composite_score:
+                    session.consecutive_decline_count += 1
+                    logger.info(
+                        f"[{session_id}] Round {round_num + 1}: Score declined, consecutive_drops={session.consecutive_decline_count}"
+                    )
+                else:
+                    session.consecutive_decline_count = 0
+                    logger.info(
+                        f"[{session_id}] Round {round_num + 1}: Score improved or stable, reset consecutive_drops"
+                    )
+
+            if (
+                session.consecutive_decline_count >= rollback_threshold
+                and session.best_prompt
+            ):
+                logger.warning(
+                    f"[{session_id}] Rollback triggered: {session.consecutive_decline_count} consecutive declines >= threshold {rollback_threshold}"
+                )
+                current_prompt = session.best_prompt
+                session.consecutive_decline_count = 0
+                round_state.rollback_performed = True
+
+                from streaming.event_bus import get_event_bus
+
+                event_bus = get_event_bus()
+                rollback_msg = {
+                    "type": "rollback_performed",
+                    "session_id": session_id,
+                    "round": round_num,
+                    "rollback_to_round": session.best_round,
+                    "reason": f"连续{rollback_threshold}轮评分下降",
+                }
+                event_bus.publish(session_id, "rollback_performed", rollback_msg)
+
             round_state.status = "completed"
             _update_progress(session, max_rounds, test_cases)
             update_tuning_state(session_id, session)
@@ -226,15 +265,65 @@ def run_tuning(
                     for r in session.rounds
                     if r.round_number < round_state.round_number
                 ]
-                judge_result = judge_client.call_judge(
+
+                # 工具调用记录列表
+                tool_calls_list = []
+
+                def on_tool_call(tool_info):
+                    """回调函数：记录并广播工具调用"""
+                    tool_calls_list.append(
+                        {
+                            "tool": tool_info.get("tool"),
+                            "arguments": tool_info.get("arguments"),
+                            "timestamp": datetime.now().isoformat(),
+                        }
+                    )
+                    # 广播工具调用事件
+                    from streaming.event_bus import get_event_bus
+
+                    event_bus = get_event_bus()
+                    msg = {
+                        "type": "judge_tool_call",
+                        "session_id": session_id,
+                        "round": round_state.round_number,
+                        "tool": tool_info.get("tool"),
+                        "arguments": tool_info.get("arguments"),
+                        "tool_calls_count": len(tool_calls_list),
+                        "timestamp": datetime.now().isoformat(),
+                    }
+                    event_bus.publish(session_id, "judge_tool_call", msg)
+
+                # 使用 call_with_tools 支持function call
+                judge_result = judge_client.call_with_tools(
                     current_prompt,
                     round_state,
                     history_rounds,
                     weights,
-                    3,  # max_retries
                     session_id,
                     round_state.round_number,
+                    None,  # tools - use default
+                    "auto",  # tool_choice
+                    5,  # max_tool_iterations
+                    3,  # max_retries
+                    on_tool_call,  # callback
                 )
+
+                # 工具调用完成后广播
+                if tool_calls_list:
+                    round_state.judge_tool_calls = tool_calls_list
+                    from streaming.event_bus import get_event_bus
+
+                    event_bus = get_event_bus()
+                    complete_msg = {
+                        "type": "judge_tool_calls_complete",
+                        "session_id": session_id,
+                        "round": round_state.round_number,
+                        "tool_calls": tool_calls_list,
+                        "total_calls": len(tool_calls_list),
+                    }
+                    event_bus.publish(
+                        session_id, "judge_tool_calls_complete", complete_msg
+                    )
 
                 if judge_result.get("new_prompt"):
                     logger.info(
