@@ -4,7 +4,7 @@
 
 See: .planning/PROJECT.md (updated 2026-04-23)
 
-**Core value:** PPO reinforcement learning trading strategy training and backtest running end-to-end, with Web UI showing training process and results.
+**Core value:** PPO 强化学习交易策略训练和回测完整运行，Web 界面直观展示训练过程和回测结果
 **Current focus:** Phase 1: Security & Structure
 
 ## Current Position
@@ -12,7 +12,7 @@ See: .planning/PROJECT.md (updated 2026-04-23)
 Phase: 1 of 4 (Security & Structure)
 Plan: 0 of TBD in current phase
 Status: Ready to plan
-Last activity: 2026-04-23 -- Roadmap created
+Last activity: 2026-04-23 -- Roadmap created from codebase map analysis
 
 Progress: [░░░░░░░░░░] 0%
 
@@ -42,8 +42,9 @@ Progress: [░░░░░░░░░░] 0%
 Decisions are logged in PROJECT.md Key Decisions table.
 Recent decisions affecting current work:
 
-- Roadmap: Coarse granularity (4 phases) for graduation project timeline
-- Phase order: Security first (答辩前必须清理), quality second, iTransformer third (核心创新点), visualization last (展示效果)
+- Roadmap: Coarse granularity (4 phases), aligned with graduation project timeline
+- Phase order: Security first (eliminate leaks before sharing code), quality second (clean code for integration), iTransformer third (core innovation), visualization last (defense presentation)
+- iTransformer integration: Use existing `backend/models/itransformer.py` via `BaseBackbone` registry, NOT rewrite from scratch
 
 ### Pending Todos
 
@@ -51,8 +52,9 @@ None yet.
 
 ### Blockers/Concerns
 
-- [Phase 3]: iTransformer tensor dimension handling (variante-as-token vs time-step-as-token) needs careful validation -- research flagged this as a watch point
-- [Phase 2]: Route file splitting must avoid circular imports -- architecture notes this as fragile area
+- [Phase 3]: iTransformer uses "variate-as-token" (inverted attention) — tensor shape `(batch, n_vars, seq_len)` differs from LSTM-ResNet's `(batch, seq_len, hidden)`. Must verify alignment with `stock_day_env.py` state space.
+- [Phase 2]: Route file splitting may introduce circular imports — plan import graph before splitting.
+- [Phase 1]: `git rm --cached` for secrets requires force push or history rewrite to fully remove from git history — consider if this is needed.
 
 ## Session Continuity
 

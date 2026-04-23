@@ -1,8 +1,8 @@
-# Roadmap: RL Finance Trading System
+# Roadmap: RL Finance Trading System (强化学习金融交易系统)
 
 ## Overview
 
-Transform the existing brownfield codebase into a secure, well-structured system with iTransformer model integration and enhanced visualization. The journey starts with eliminating security risks and normalizing project structure, then improves internal code quality, adds the iTransformer as a new backbone option for training and backtest, and finishes with visualization enhancements that showcase multi-model comparison and benchmark analysis.
+将现有代码库从「可运行但积累大量债务」的状态，改造为「安全、结构清晰、核心创新点完整」的毕业设计系统。从安全修复和结构规范化开始，经过代码质量提升，完成 iTransformer 模型集成这一核心创新点，最后完善前端可视化展示。
 
 ## Phases
 
@@ -10,60 +10,58 @@ Transform the existing brownfield codebase into a secure, well-structured system
 - Integer phases (1, 2, 3, 4): Planned milestone work
 - Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
 
-Decimal phases appear between their surrounding integers in numeric order.
-
-- [ ] **Phase 1: Security & Structure** - Remove secrets from git, fix unsafe deserialization, normalize project packaging
-- [ ] **Phase 2: Code Quality** - Deduplicate shared state management, split monolithic route files, adopt structured logging, fix error handling
-- [ ] **Phase 3: iTransformer Integration** - Integrate iTransformer backbone into training and backtest pipeline with frontend selection support
-- [ ] **Phase 4: Visualization** - Multi-model comparison dashboard, benchmark analysis, complete missing frontend pages
+- [ ] **Phase 1: Security & Structure** — 消除安全隐患，规范化项目打包
+- [ ] **Phase 2: Code Quality** — 去重、拆分、结构化日志
+- [ ] **Phase 3: iTransformer Integration** — 核心创新点：集成 iTransformer 骨干网络
+- [ ] **Phase 4: Visualization** — 多模型对比、基准线、前端补全
 
 ## Phase Details
 
 ### Phase 1: Security & Structure
-**Goal**: The codebase is safe to share and properly installable -- no secrets in git, no unsafe deserialization, and `pip install -e .` works cleanly.
+**Goal**: 代码库可以安全分享（无密钥泄露），项目可通过 `pip install -e .` 正常安装，所有导入无需 `sys.path.insert`。
 **Depends on**: Nothing (first phase)
 **Requirements**: SEC-01, SEC-02, SEC-03, SEC-04, STR-01, STR-02, STR-03
-**Success Criteria** (what must be TRUE):
-  1. `git clone` produces a repo with zero API keys or .env files in tracked history
-  2. `pip install -e .` succeeds and all imports resolve without any `sys.path.insert` calls
-  3. All `torch.load()` calls use `weights_only=True` -- no arbitrary pickle deserialization
-  4. IPC module uses JSON serialization exclusively -- no `pickle.loads()` on network data
-  5. `pip install -r requirements.txt` succeeds without whitespace parsing errors
+**Success Criteria**:
+  1. `git log` 中不再包含 API 密钥和 .env 文件（`git rm --cached` 后提交）
+  2. `pip install -e .` 成功，所有 Python 导入在无 `sys.path.insert` 的情况下正常解析
+  3. `grep -r "torch.load(" backend/` 所有结果均包含 `weights_only=True`
+  4. `grep -r "pickle.loads" backend/streaming/` 无结果（IPC 已改用 JSON）
+  5. `pip install -r backend/requirements.txt` 无前导空格解析错误
 **Plans**: TBD
 
 ### Phase 2: Code Quality
-**Goal**: The codebase is maintainable -- shared state logic lives in one place, route files are navigable, logging is structured, and errors are caught explicitly.
-**Depends on**: Phase 1
+**Goal**: 代码可维护——共享状态逻辑集中管理，路由文件可导航，核心模块使用结构化日志，异常被正确捕获。
+**Depends on**: Phase 1（需要 pyproject.toml 先就位）
 **Requirements**: QUAL-01, QUAL-02, QUAL-03, QUAL-04, QUAL-05
-**Success Criteria** (what must be TRUE):
-  1. A single shared state management module exists and all 5 domain modules use it instead of their own copies
-  2. `backtest.py` is split into sub-modules where no single file exceeds 600 lines
-  3. `prompt_tuning.py` is split into sub-modules where no single file exceeds 600 lines
-  4. Core training and backtest modules emit structured log output via `logging` instead of `print()`
-  5. No bare `except:` clauses remain anywhere in the codebase -- all catch specific exception types
+**Success Criteria**:
+  1. `backend/core/state_management/` 存在且被所有 5 个业务模块引用（不再有各自的 `db_state_manager.py`）
+  2. `backtest.py` 路由拆为子包，单文件不超过 600 行
+  3. `prompt_tuning.py` 路由拆为子包，单文件不超过 600 行
+  4. `grep -r "print(" backend/training/ backend/backtest/ backend/agents/` 无结果（核心模块使用 logging）
+  5. `grep -rn "except:" backend/ --include="*.py"` 无裸 except 子句
 **Plans**: TBD
 
 ### Phase 3: iTransformer Integration
-**Goal**: Users can select iTransformer as a backbone and run complete training and backtest pipelines with it, alongside the existing LSTM-ResNet model.
-**Depends on**: Phase 2
+**Goal**: 用户可在前端选择 iTransformer 作为骨干网络，完成端到端的训练和回测，与 LSTM-ResNet 形成对比。
+**Depends on**: Phase 2（需要干净的结构来集成）
 **Requirements**: TRANS-01, TRANS-02, TRANS-03, TRANS-04, TRANS-05
-**Success Criteria** (what must be TRUE):
-  1. iTransformer appears in the backbone registry and can be instantiated via `BaseBackbone` factory
-  2. Training config accepts `iTransformer` as a backbone choice and trains successfully end-to-end
-  3. Trained iTransformer models save to disk and load back correctly with matching architecture and weights
-  4. iTransformer tensor dimensions are correct through the full pipeline (input state, backbone output, actor-critic input)
-  5. Frontend training and backtest forms show iTransformer as a selectable backbone option
+**Success Criteria**:
+  1. `backend/models/model_registry.py` 包含 `"itransformer"` 注册项，可通过 `BaseBackbone.from_config()` 实例化
+  2. 传入 `ModelConfig(architecture="itransformer")` 后 PPO 训练可端到端完成（不报错）
+  3. 训练产出的 iTransformer 模型 `.pt` 文件可正确加载，权重维度匹配
+  4. iTransformer 的 `(batch, n_vars, seq_len)` 输入维度与 `SingleStockDayEnv` 状态空间对齐，无 shape 报错
+  5. 前端训练和回测页面的骨干网络下拉框包含 "iTransformer" 选项
 **Plans**: TBD
 **UI hint**: yes
 
 ### Phase 4: Visualization
-**Goal**: Users can visually compare LSTM-ResNet and iTransformer backtest results side-by-side, see benchmark performance, and navigate a complete frontend without broken pages.
-**Depends on**: Phase 3
+**Goal**: 答辩展示效果完整——多模型对比面板、买入持有基准、所有前端页面可用。
+**Depends on**: Phase 3（需要 iTransformer 回测结果来对比）
 **Requirements**: VIS-01, VIS-02, VIS-03
-**Success Criteria** (what must be TRUE):
-  1. A dashboard view displays backtest results for LSTM-ResNet and iTransformer side-by-side with shared chart axes
-  2. Every backtest result panel includes a buy-and-hold benchmark line on the equity curve for comparison
-  3. All frontend routes resolve to working pages with no 404s or blank views
+**Success Criteria**:
+  1. 存在对比面板页面，同时展示 LSTM-ResNet 和 iTransformer 回测的资产曲线和关键指标
+  2. 回测结果资产曲线图中包含买入持有策略的虚线基准线
+  3. 访问前端所有路由（/training、/backtest、/models、/data、/portfolio、/validation、/tuning）均无 404
 **Plans**: TBD
 **UI hint**: yes
 
