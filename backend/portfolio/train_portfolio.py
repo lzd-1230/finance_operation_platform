@@ -404,11 +404,12 @@ class PortfolioTrainer:
 
             # 获取动作
             with torch.no_grad():
-                weight_logits, value, _, _ = self.policy(state_tensor)
+                actor_logits, critic_values, cash_logits, action_std = self.policy(state_tensor)
+                value = critic_values.mean()
 
             # 直接使用 softmax 权重（确定性策略）
             # 方案 A：直接权重分配，支持细粒度组合权重
-            weights = F.softmax(weight_logits, dim=-1)
+            weights = F.softmax(actor_logits, dim=-1)
             action = weights
 
             # 计算对数概率（用于 PPO 更新）
@@ -550,10 +551,11 @@ class PortfolioTrainer:
 
         for epoch in range(update_epochs):
             # Forward pass
-            weight_logits, state_values, _, head_values = self.policy(states)
+            actor_logits, critic_values, cash_logits, action_std = self.policy(states)
+            state_values = critic_values.mean(dim=-1)
 
             # 计算当前策略的 softmax 权重和对数概率
-            current_weights = F.softmax(weight_logits, dim=-1)
+            current_weights = F.softmax(actor_logits, dim=-1)
             current_log_probs = torch.log(current_weights + 1e-8)
 
             # Policy loss: 使用确定性权重的 KL 散度近似
@@ -564,22 +566,8 @@ class PortfolioTrainer:
             # Entropy bonus（基于 softmax 权重的熵）
             entropy = -(current_weights * current_log_probs).sum(dim=-1).mean()
 
-            # Value loss: 使用MHV多头价值估计
-            if self.config.training.use_mhv and head_values is not None:
-                # MHV loss: 每个头独立计算与对应奖励组件的TD误差
-                mhv_loss = 0
-                head_weights = [1.0, 0.5, 5.0, 0.3, 1.0]  # Head权重对应奖励权重
-
-                for i in range(5):
-                    head_value = head_values[:, i]
-                    head_target = self._get_head_target(i, episode_data)
-                    mhv_loss += head_weights[i] * nn.MSELoss()(head_value, head_target)
-
-                # 归一化loss
-                value_loss = mhv_loss / sum(head_weights)
-            else:
-                # 单头loss（兼容模式）
-                value_loss = nn.MSELoss()(state_values.squeeze(), returns)
+            # Value loss: critic_values 来自 ReturnPredictionHead，mean 作为标量价值估计
+            value_loss = nn.MSELoss()(state_values, returns)
 
             # Entropy bonus
             entropy_loss = -entropy.mean()
@@ -792,4 +780,5 @@ if __name__ == "__main__":
     ]
 
     trainer = PortfolioTrainer(config)
-    print(f"Trainable parameters: {trainer.policy.get_trainable_params()}")
+    trainable = sum(p.numel() for p in trainer.policy.parameters() if p.requires_grad)
+    print(f"Trainable parameters: {trainable}")
