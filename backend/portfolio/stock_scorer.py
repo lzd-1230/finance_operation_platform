@@ -75,14 +75,53 @@ class PortfolioStockScorer:
             return SystemConfig()
 
     def _load_model(self) -> PortfolioActorCritic:
-        """加载模型"""
-        checkpoint = torch.load(self.model_path, map_location=self.device)
+        """加载模型，自动识别 Portfolio checkpoint 或单股票 RL checkpoint 格式"""
+        checkpoint = torch.load(self.model_path, map_location='cpu', weights_only=False)
 
-        # Get model dimensions
-        state_dim = 30 + 3  # Default features + account features
+        is_single_stock_format = (
+            'actor_state_dict' in checkpoint or 'actor_backbone' in checkpoint
+        )
+
+        if is_single_stock_format:
+            return self._load_from_single_stock_checkpoint(checkpoint)
+        else:
+            return self._load_from_portfolio_checkpoint(checkpoint)
+
+    def _load_from_single_stock_checkpoint(self, checkpoint) -> PortfolioActorCritic:
+        """从单股票RL训练的checkpoint加载（只加载backbone，heads随机初始化）"""
+        model_config = checkpoint.get('model_config', {})
+        state_dim = model_config.get('state_dim', None)
+        if state_dim is None:
+            actor_sd = checkpoint.get('actor_state_dict', {})
+            backbone_sd = actor_sd.get('actor_backbone', {})
+            emb_w = backbone_sd.get('enc_embedding.value_embedding.weight')
+            state_dim = emb_w.shape[1] if emb_w is not None else 37
+
+        hidden_dim = model_config.get('hidden_dim', 256)
+
+        policy = PortfolioActorCritic(
+            state_dim=state_dim,
+            max_stocks=10,
+            hidden_dim=hidden_dim,
+        ).to(self.device)
+
+        # 只加载 backbone（特征提取器），actor/critic heads 维度不匹配，用随机初始化
+        actor_sd = checkpoint.get('actor_state_dict', {})
+        backbone_sd = actor_sd.get('actor_backbone', {})
+        if backbone_sd:
+            missing, unexpected = policy.backbone.load_state_dict(backbone_sd, strict=False)
+            print(f"[PortfolioStockScorer] Loaded backbone from single-stock checkpoint "
+                  f"({len(backbone_sd)} keys, missing={len(missing)}, unexpected={len(unexpected)})")
+        print("[PortfolioStockScorer] Actor/critic heads use random init (single-stock format)")
+
+        policy.eval()
+        return policy
+
+    def _load_from_portfolio_checkpoint(self, checkpoint) -> PortfolioActorCritic:
+        """从 Portfolio 自有 checkpoint 格式加载"""
+        state_dim = 30 + 3
         max_stocks = self.config.portfolio.max_stocks
 
-        # Create model
         policy = PortfolioActorCritic(
             state_dim=state_dim,
             max_stocks=max_stocks,
@@ -92,10 +131,8 @@ class PortfolioStockScorer:
             dropout=self.config.model.dropout
         ).to(self.device)
 
-        # Load weights
         policy.load_state_dict(checkpoint['policy_state_dict'])
         policy.eval()
-
         return policy
 
     def _get_single_stock_state(
