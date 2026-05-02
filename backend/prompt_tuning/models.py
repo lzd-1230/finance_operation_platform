@@ -31,7 +31,13 @@ class JudgeLLMConfig(BaseModel):
     api_key: str = Field(default="", description="API key (if inline)")
     model: str = Field(default="Qwen3-Coder-Next", description="Model name")
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=8192, ge=256, le=32768)
+    max_tokens: int = Field(default=262144, ge=256, le=262144)
+    use_function_call: bool = Field(
+        default=True, description="Enable function call for Judge to analyze backtest results"
+    )
+    max_tool_iterations: int = Field(
+        default=5, ge=1, le=10, description="Maximum tool call iterations for function call mode"
+    )
 
     def resolve_to_dict(self, profile_loader=None) -> dict:
         """
@@ -96,7 +102,7 @@ class JudgeLLMConfig(BaseModel):
                     "model": model_from_profile if model_from_profile else "Qwen3-Coder-Next",
                     "temperature": profile.get("temperature", 0.3),
                     "include_history_days": profile.get("include_history_days", 30),
-                    "max_tokens": profile.get("max_tokens", 8192),
+                    "max_tokens": profile.get("max_tokens", 262144),
                 }
                 print(
                     f"[JudgeLLMConfig] Loaded profile '{profile_id}': model={result['model']}, api_base_url={result['api_base_url']}"
@@ -112,7 +118,7 @@ class JudgeLLMConfig(BaseModel):
                     "model": "Qwen3-Coder-Next",
                     "temperature": 0.3,
                     "include_history_days": 30,
-                    "max_tokens": 8192,
+                    "max_tokens": 262144,
                 }
         else:
             # 没有profile_id，使用内联配置
@@ -123,7 +129,7 @@ class JudgeLLMConfig(BaseModel):
                 "api_key": inline_config.get("api_key", ""),
                 "model": inline_config.get("model", "Qwen3-Coder-Next"),
                 "temperature": inline_config.get("temperature", 0.3),
-                "max_tokens": inline_config.get("max_tokens", 8192),
+                "max_tokens": inline_config.get("max_tokens", 262144),
                 "include_history_days": 30,
             }
 
@@ -168,7 +174,17 @@ class DetailCaptureConfig(BaseModel):
     """Capture policy for step-level backtest details."""
 
     enabled: bool = Field(
-        default=False, description="Whether to persist step-level details"
+        default=True, description="Whether to persist step-level details"
+    )
+    capture_mode: str = Field(
+        default="hybrid",
+        description="Capture mode: hybrid (minimal input snapshot + full output text)",
+    )
+    persist_full_input_text: bool = Field(
+        default=False, description="Persist full per-step input prompt text"
+    )
+    persist_full_output_text: bool = Field(
+        default=True, description="Persist full per-step LLM output text"
     )
     prompt_max_chars: int = Field(
         default=2000, ge=200, le=20000, description="Max chars kept per prompt text"
@@ -196,7 +212,14 @@ class TuningRequest(BaseModel):
     test_cases: List[TestCase] = Field(..., min_length=1, max_length=20)
     backtest_profile_id: str = Field(..., description="LLM Profile ID to tune")
     judge_config: JudgeLLMConfig = Field(default_factory=JudgeLLMConfig)
-    max_rounds: int = Field(default=5, ge=1, le=20)
+    max_rounds: int = Field(default=5, ge=1, le=100)
+    case_parallelism: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description="Max number of backtest cases processed in parallel per round",
+    )
+    rollback_threshold: int = Field(default=5, ge=1, le=20, description="Number of consecutive score declines before triggering rollback")
     initial_system_prompt: Optional[str] = Field(
         default=None,
         description="Override initial system prompt (if None, uses profile's prompt)",
@@ -305,8 +328,21 @@ class TuningRound:
     avg_excess_return: float = 0.0
     avg_absolute_return: float = 0.0
     avg_max_drawdown: float = 0.0
+    baseline_source: str = "fresh_backtest"  # fresh_backtest / reused
+    baseline_prompt_hash: str = ""
     judge_analysis: str = ""
     judge_suggested_prompt: str = ""
+    judge_case_analyses: List[Dict[str, Any]] = field(default_factory=list)
+    judge_tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    judge_final_tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    judge_tool_timeline: List[Dict[str, Any]] = field(default_factory=list)
+    judge_strategy_baseline: Dict[str, float] = field(default_factory=dict)
+    judge_strategy_results: List[Dict[str, Any]] = field(default_factory=list)
+    judge_strategy_winner: Dict[str, Any] = field(default_factory=dict)
+    judge_strategy_top2: List[Dict[str, Any]] = field(default_factory=list)
+    candidate_pool_size: int = 0
+    judge_debug: Dict[str, Any] = field(default_factory=dict)
+    rollback_performed: bool = False
     round_comparison_snapshot: Dict[str, Any] = field(default_factory=dict)
     status: str = (
         "pending"  # pending / running_backtests / judging / completed / failed
@@ -324,8 +360,21 @@ class TuningRound:
             "avg_excess_return": self.avg_excess_return,
             "avg_absolute_return": self.avg_absolute_return,
             "avg_max_drawdown": self.avg_max_drawdown,
+            "baseline_source": self.baseline_source,
+            "baseline_prompt_hash": self.baseline_prompt_hash,
             "judge_analysis": self.judge_analysis,
             "judge_suggested_prompt": self.judge_suggested_prompt,
+            "judge_case_analyses": self.judge_case_analyses,
+            "judge_tool_calls": self.judge_tool_calls,
+            "judge_final_tool_calls": self.judge_final_tool_calls,
+            "judge_tool_timeline": self.judge_tool_timeline,
+            "judge_strategy_baseline": self.judge_strategy_baseline,
+            "judge_strategy_results": self.judge_strategy_results,
+            "judge_strategy_winner": self.judge_strategy_winner,
+            "judge_strategy_top2": self.judge_strategy_top2,
+            "candidate_pool_size": self.candidate_pool_size,
+            "judge_debug": self.judge_debug,
+            "rollback_performed": self.rollback_performed,
             "round_comparison_snapshot": self.round_comparison_snapshot,
             "status": self.status,
         }
@@ -343,8 +392,21 @@ class TuningRound:
             avg_excess_return=data.get("avg_excess_return", 0.0),
             avg_absolute_return=data.get("avg_absolute_return", 0.0),
             avg_max_drawdown=data.get("avg_max_drawdown", 0.0),
+            baseline_source=data.get("baseline_source", "fresh_backtest"),
+            baseline_prompt_hash=data.get("baseline_prompt_hash", ""),
             judge_analysis=data.get("judge_analysis", ""),
             judge_suggested_prompt=data.get("judge_suggested_prompt", ""),
+            judge_case_analyses=data.get("judge_case_analyses", []),
+            judge_tool_calls=data.get("judge_tool_calls", []),
+            judge_final_tool_calls=data.get("judge_final_tool_calls", []),
+            judge_tool_timeline=data.get("judge_tool_timeline", []),
+            judge_strategy_baseline=data.get("judge_strategy_baseline", {}),
+            judge_strategy_results=data.get("judge_strategy_results", []),
+            judge_strategy_winner=data.get("judge_strategy_winner", {}),
+            judge_strategy_top2=data.get("judge_strategy_top2", []),
+            candidate_pool_size=data.get("candidate_pool_size", 0),
+            judge_debug=data.get("judge_debug", {}),
+            rollback_performed=data.get("rollback_performed", False),
             round_comparison_snapshot=data.get("round_comparison_snapshot", {}),
             status=data.get("status", "pending"),
         )
@@ -372,6 +434,10 @@ class TuningSession:
     process_type: str = "subprocess"  # "subprocess" or "task"
     pid: Optional[int] = None
     cancel_requested: bool = False
+    consecutive_decline_count: int = 0
+    no_improve_streak: int = 0
+    carryover_seeds: List[Dict[str, Any]] = field(default_factory=list)
+    early_stop_reason: str = ""
 
     def to_dict(self, view: str = "full") -> dict:
         include_details = view != "compact"
@@ -394,6 +460,10 @@ class TuningSession:
             "process_type": self.process_type,
             "pid": self.pid,
             "cancel_requested": self.cancel_requested,
+            "consecutive_decline_count": self.consecutive_decline_count,
+            "no_improve_streak": self.no_improve_streak,
+            "carryover_seeds": self.carryover_seeds,
+            "early_stop_reason": self.early_stop_reason,
             "view": view,
         }
 
@@ -427,6 +497,10 @@ class TuningSession:
             process_type=data.get("process_type", "subprocess"),
             pid=data.get("pid"),
             cancel_requested=bool(data.get("cancel_requested", False)),
+            consecutive_decline_count=data.get("consecutive_decline_count", 0),
+            no_improve_streak=data.get("no_improve_streak", 0),
+            carryover_seeds=data.get("carryover_seeds", []),
+            early_stop_reason=data.get("early_stop_reason", ""),
         )
 
     def to_summary_dict(self) -> dict:
@@ -445,4 +519,7 @@ class TuningSession:
             "test_cases_count": len(self.config.get("test_cases", [])),
             "process_type": self.process_type,
             "pid": self.pid,
+            "consecutive_decline_count": self.consecutive_decline_count,
+            "no_improve_streak": self.no_improve_streak,
+            "early_stop_reason": self.early_stop_reason,
         }

@@ -77,7 +77,7 @@ class TestJudgeLLMConfig:
         assert config.api_key == ""
         assert config.model == "Qwen3-Coder-Next"
         assert config.temperature == 0.3
-        assert config.max_tokens == 8192
+        assert config.max_tokens == 262144
 
     def test_with_profile(self):
         """Test configuration using existing profile."""
@@ -116,7 +116,7 @@ class TestJudgeLLMConfig:
             JudgeLLMConfig(max_tokens=100)
 
         with pytest.raises(ValueError):
-            JudgeLLMConfig(max_tokens=50000)
+            JudgeLLMConfig(max_tokens=300000)
 
 
 class TestTuningRequest:
@@ -135,7 +135,11 @@ class TestTuningRequest:
         assert len(request.test_cases) == 1
         assert request.backtest_profile_id == "profile123"
         assert request.max_rounds == 5
-        assert request.detail_capture.enabled is False
+        assert request.case_parallelism == 4
+        assert request.detail_capture.enabled is True
+        assert request.detail_capture.capture_mode == "hybrid"
+        assert request.detail_capture.persist_full_input_text is False
+        assert request.detail_capture.persist_full_output_text is True
 
     def test_min_test_cases(self):
         """Test that at least one test case is required."""
@@ -169,7 +173,32 @@ class TestTuningRequest:
             TuningRequest(
                 test_cases=[TestCase(stock_code="600019", start_date="2024-01-01", end_date="2024-06-30")],
                 backtest_profile_id="profile123",
-                max_rounds=25
+                max_rounds=101  # max is 100
+            )
+
+    def test_max_rounds_25_is_valid(self):
+        """Test that max_rounds=25 is valid (was previously rejected due to le=20 limit)."""
+        request = TuningRequest(
+            test_cases=[TestCase(stock_code="600019", start_date="2024-01-01", end_date="2024-06-30")],
+            backtest_profile_id="profile123",
+            max_rounds=25
+        )
+        assert request.max_rounds == 25
+
+    def test_case_parallelism_bounds(self):
+        """Test case_parallelism validation."""
+        with pytest.raises(ValueError):
+            TuningRequest(
+                test_cases=[TestCase(stock_code="600019", start_date="2024-01-01", end_date="2024-06-30")],
+                backtest_profile_id="profile123",
+                case_parallelism=0,
+            )
+
+        with pytest.raises(ValueError):
+            TuningRequest(
+                test_cases=[TestCase(stock_code="600019", start_date="2024-01-01", end_date="2024-06-30")],
+                backtest_profile_id="profile123",
+                case_parallelism=9,
             )
 
 
@@ -251,6 +280,16 @@ class TestTuningRound:
         assert round_state.system_prompt == ""
         assert round_state.backtest_results == []
         assert round_state.avg_composite_score == 0.0
+        assert round_state.baseline_source == "fresh_backtest"
+        assert round_state.baseline_prompt_hash == ""
+        assert round_state.judge_case_analyses == []
+        assert round_state.judge_tool_calls == []
+        assert round_state.judge_final_tool_calls == []
+        assert round_state.judge_strategy_baseline == {}
+        assert round_state.judge_strategy_results == []
+        assert round_state.judge_strategy_winner == {}
+        assert round_state.judge_strategy_top2 == []
+        assert round_state.candidate_pool_size == 0
         assert round_state.round_comparison_snapshot == {}
         assert round_state.status == "pending"
 
@@ -269,8 +308,47 @@ class TestTuningRound:
         assert d["round_number"] == 1
         assert d["system_prompt"] == "You are a trader..."
         assert d["avg_composite_score"] == 0.25
+        assert d["baseline_source"] == "fresh_backtest"
+        assert d["baseline_prompt_hash"] == ""
+        assert d["judge_case_analyses"] == []
+        assert d["judge_tool_calls"] == []
+        assert d["judge_final_tool_calls"] == []
+        assert d["judge_strategy_baseline"] == {}
+        assert d["judge_strategy_results"] == []
+        assert d["judge_strategy_winner"] == {}
+        assert d["judge_strategy_top2"] == []
+        assert d["candidate_pool_size"] == 0
         assert d["round_comparison_snapshot"]["score_delta"] == 0.05
         assert d["status"] == "completed"
+
+    def test_from_dict_with_new_fields(self):
+        data = {
+            "round_number": 2,
+            "system_prompt": "prompt",
+            "judge_case_analyses": [{"case_index": 0, "status": "completed"}],
+            "judge_tool_calls": [{"tool": "compare_with_best"}],
+            "judge_final_tool_calls": [{"tool": "get_full_metrics"}],
+            "judge_strategy_baseline": {"avg_composite_score": 0.3},
+            "judge_strategy_results": [{"style_id": "disruptive", "status": "completed"}],
+            "judge_strategy_winner": {"style_id": "disruptive"},
+            "judge_strategy_top2": [{"style_id": "disruptive"}, {"style_id": "conservative"}],
+            "candidate_pool_size": 8,
+            "baseline_source": "reused",
+            "baseline_prompt_hash": "abc",
+            "status": "judging",
+        }
+        round_state = TuningRound.from_dict(data)
+        assert round_state.round_number == 2
+        assert round_state.judge_case_analyses[0]["case_index"] == 0
+        assert round_state.judge_tool_calls[0]["tool"] == "compare_with_best"
+        assert round_state.judge_final_tool_calls[0]["tool"] == "get_full_metrics"
+        assert round_state.judge_strategy_baseline["avg_composite_score"] == 0.3
+        assert round_state.judge_strategy_results[0]["style_id"] == "disruptive"
+        assert round_state.judge_strategy_winner["style_id"] == "disruptive"
+        assert round_state.judge_strategy_top2[1]["style_id"] == "conservative"
+        assert round_state.candidate_pool_size == 8
+        assert round_state.baseline_source == "reused"
+        assert round_state.baseline_prompt_hash == "abc"
 
 
 class TestDetailCaptureConfig:
@@ -278,7 +356,10 @@ class TestDetailCaptureConfig:
 
     def test_default_values(self):
         cfg = DetailCaptureConfig()
-        assert cfg.enabled is False
+        assert cfg.enabled is True
+        assert cfg.capture_mode == "hybrid"
+        assert cfg.persist_full_input_text is False
+        assert cfg.persist_full_output_text is True
         assert cfg.prompt_max_chars == 2000
         assert cfg.reasoning_max_chars == 1000
         assert cfg.step_sample_interval == 1
@@ -298,6 +379,9 @@ class TestTuningSession:
         assert session.current_round == 0
         assert session.best_round == -1
         assert session.best_score == float('-inf')
+        assert session.no_improve_streak == 0
+        assert session.carryover_seeds == []
+        assert session.early_stop_reason == ""
 
     def test_to_dict(self):
         """Test converting to dict."""
@@ -322,6 +406,9 @@ class TestTuningSession:
         assert d["process_type"] == "subprocess"
         assert d["pid"] is None
         assert d["cancel_requested"] is False
+        assert d["no_improve_streak"] == 0
+        assert d["carryover_seeds"] == []
+        assert d["early_stop_reason"] == ""
 
     def test_to_summary_dict(self):
         """Test converting to summary dict."""
@@ -343,6 +430,8 @@ class TestTuningSession:
         assert summary["best_score"] == 0.35
         assert summary["total_rounds"] == 5
         assert summary["test_cases_count"] == 2
+        assert summary["no_improve_streak"] == 0
+        assert summary["early_stop_reason"] == ""
 
     def test_from_dict(self):
         """Test creating from dict."""
@@ -364,6 +453,9 @@ class TestTuningSession:
             "error_message": "",
             "created_at": "2024-01-01T10:00:00",
             "updated_at": "2024-01-01T12:00:00",
+            "no_improve_streak": 2,
+            "carryover_seeds": [{"seed_rank": 1, "prompt": "p"}],
+            "early_stop_reason": "test reason",
         }
 
         session = TuningSession.from_dict(data)
@@ -372,6 +464,9 @@ class TestTuningSession:
         assert session.status == "completed"
         assert session.best_round == 1
         assert session.best_score == 0.2
+        assert session.no_improve_streak == 2
+        assert session.carryover_seeds[0]["seed_rank"] == 1
+        assert session.early_stop_reason == "test reason"
 
 
 if __name__ == "__main__":

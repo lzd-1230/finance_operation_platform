@@ -117,8 +117,11 @@ class SingleStockDayEnv:
         self.market_returns_history = []     # Track market daily returns
         self.reward_window = 20  # Window size for rolling statistics
 
+        # Reward config reference (for multi-mode reward support)
+        self.reward_config = config.reward
+
         # Risk-free rate: 3% annualized = 0.03/252 daily (approx)
-        self.risk_free_rate_daily = 0.03 / 252  # ~0.000119
+        self.risk_free_rate_daily = self.reward_config.default_risk_free_rate_annual / 252  # ~0.000119
 
         # Episode tracking for cumulative differential return (Formula 4 compliance)
         self.episode_excess_returns = []
@@ -271,7 +274,7 @@ class SingleStockDayEnv:
         """
         feature_counts = {}  # Track feature count for each stock
         preprocessor = DataPreprocessor()  # For adding technical indicators
-        train_ratio = 0.7  # Default train/test split ratio
+        train_ratio = getattr(self.config, 'train_ratio', 0.8)  # Default 0.8 consistent with config comments
 
         for code, dataset in self.stock_list:
             # Always load from raw data path for consistent feature engineering
@@ -651,16 +654,10 @@ class SingleStockDayEnv:
         # 3. D_ret: Differential return - Formula (4)
         # 4. T_ry: Treynor ratio - Formula (5)
         #
-        # Weights (from paper: grid search over simplex where Σw_i = 1)
-        # 修复: 调整权重，差分收益惩罚略大于年化收益奖励
-        w1 = 1.0    # Annualized return: [-10, +10]
-        w2 = 0.5    # Downside risk: 增加风险惩罚权重
-        w3 = 5.0    # Differential return: 略大于w1，强调超越Buy&Hold
-        w4 = 0.3    # Treynor ratio weight
+        # 获取 reward config
+        rc = self.reward_config
 
-        # 1. Normalized Return - 使用收盘价计算，与市场基准保持一致
-        # 修复核心: 策略收益和市场基准都使用收盘价，确保公平比较
-        # curr_close is already defined above
+        # 公用变量：收盘价资产、reward denominator
         asset_at_close = self.balance + self.stock_owned * curr_close
         reward_denominator = self._get_reward_denominator()
         if curr_close <= 0:
@@ -669,164 +666,287 @@ class SingleStockDayEnv:
                 f"close={curr_close}, offset={self.current_price_offset}, idx={price_idx}"
             )
 
-        asset_change = asset_at_close - self.prev_asset_at_close
-        if self.prev_asset_at_close > 0 and asset_at_close > 0:
-            # Use Log Return: ln(current_asset / prev_asset) * 100
-            # Property: Sum of log returns = Total log return (ln(Final/Initial))
-            # This ensures the accumulated reward perfectly aligns with the final episode result
-            daily_log_return = np.log(asset_at_close / self.prev_asset_at_close) * 100
+        if rc.reward_mode == "swing":
+            # ===== SWING TRADING REWARD =====
+            # 1. Simple PnL change (每步资产变化率)
+            pnl_change = 0.0
+            if prev_asset > 0:
+                pnl_change = (self.asset - prev_asset) / prev_asset * 100  # 百分比
+            swing_pnl = rc.swing_pnl_scale * np.tanh(pnl_change / rc.swing_pnl_scale)
 
-            # Store simple return for history (more intuitive for charts)
-            self.portfolio_returns_history.append((asset_at_close - self.prev_asset_at_close) / self.prev_asset_at_close)
+            # 2. Buy&Hold benchmark update and alpha calculation
+            self.benchmark_asset = self.benchmark_shares * curr_close
 
-            # Use log return as the reward signal
-            # 修复: 统一压缩系数为10.0，与基准收益保持一致
-            # 日常波动 ±2%: ±2 → tanh(0.2) ≈ ±0.2 → ±2.0
-            # 涨停 +10%: +9.5 → tanh(0.95) ≈ 0.74 → 7.4
-            RETURN_SCALE = 10.0  # 统一压缩系数
-            normalized_return = RETURN_SCALE * np.tanh(daily_log_return / RETURN_SCALE)
+            benchmark_return_pct = 0.0
+            if self.prev_benchmark_asset > 0:
+                benchmark_return_pct = (
+                    (self.benchmark_asset - self.prev_benchmark_asset)
+                    / self.prev_benchmark_asset
+                    * 100
+                )
+
+            strategy_return_pct = 0.0
+            if self.prev_asset_at_close > 0:
+                strategy_return_pct = (
+                    (asset_at_close - self.prev_asset_at_close)
+                    / self.prev_asset_at_close
+                    * 100
+                )
+
+            excess_asset = (
+                asset_at_close
+                - self.prev_asset_at_close
+                - (self.benchmark_asset - self.prev_benchmark_asset)
+            )
+            excess_pct = excess_asset / reward_denominator * 100
+            swing_alpha = rc.swing_alpha_scale * np.tanh(excess_pct / rc.swing_alpha_scale)
+
+            # 3. Inaction bonus (不交易时给小正奖励，鼓励耐心持有)
+            inaction_bonus = 0.0
+            if abs(action) < ActionSpaceConfig.HOLD_THRESHOLD:
+                inaction_bonus = rc.swing_inaction_bonus
+
+            # 4. Transaction penalty
+            transaction_penalty = 0.0
+            if trade_cost > 0 and prev_asset > 0:
+                fee_percentage = (trade_cost / prev_asset) * 100
+                transaction_penalty = fee_percentage * rc.swing_transaction_multiplier
+                transaction_penalty = min(rc.swing_transaction_cap, transaction_penalty)
+
+            # 5. Drawdown penalty — only penalize the breach beyond threshold
+            drawdown_penalty = 0.0
+            if reward_denominator > 0:
+                asset_ratio = self.asset / reward_denominator
+                if asset_ratio < rc.swing_drawdown_threshold:
+                    drawdown_breach = rc.swing_drawdown_threshold - asset_ratio
+                    drawdown_penalty = drawdown_breach * rc.swing_drawdown_penalty_scale
+
+            # Step reward = PnL + alpha + inaction - transaction - drawdown
+            reward = (
+                swing_pnl
+                + rc.swing_alpha_weight * swing_alpha
+                + inaction_bonus
+                - transaction_penalty
+                - drawdown_penalty
+            )
+
+            # 6. Terminal reward (episode 结束时)
+            terminal_reward = 0.0
+            terminal_diff_reward = 0.0
+
+            # Advance date
+            self.date += 1
+
+            # Check termination
+            terminated = self.date >= self.end_date
+            truncated = False
+
+            if terminated:
+                episode_return = (self.asset - reward_denominator) / reward_denominator * 100
+                terminal_reward = rc.swing_terminal_scale * np.tanh(
+                    episode_return / rc.swing_terminal_scale
+                )
+                reward += terminal_reward
+
+                final_excess_asset = self.asset - self.benchmark_asset
+                final_excess_pct = final_excess_asset / reward_denominator * 100
+                terminal_diff_reward = rc.swing_terminal_alpha_scale * np.tanh(
+                    final_excess_pct / rc.swing_terminal_alpha_scale
+                )
+                reward += terminal_diff_reward
+
+            # Update rolling state before next step
+            self.prev_benchmark_asset = self.benchmark_asset
+            self.prev_asset_at_close = asset_at_close
+            self.episode_excess_returns.append(excess_pct)
+
+            # Swing mode logging (compatible with info dict)
+            w1 = 1.0
+            w2 = 1.0
+            w3 = rc.swing_alpha_weight
+            w4 = 0.0
+
+            normalized_return = swing_pnl
+            downside_penalty = 0.0
+            differential_return = swing_alpha
+            treynor_component = 0.0
+
+            invalid_penalty = 0.0
+            frequency_penalty = 0.0
+            holding_bonus = inaction_bonus
+            risk_penalty = drawdown_penalty
+            market_log_return = benchmark_return_pct
+
         else:
-            self.portfolio_returns_history.append(0.0)
-            normalized_return = 0.0
+            # ===== DEFAULT REWARD (保持原逻辑，硬编码改为从config读取) =====
+            # Weights (from paper: grid search over simplex where Σw_i = 1)
+            # 修复: 调整权重，差分收益惩罚略大于年化收益奖励
+            w1 = rc.default_weight_return    # Annualized return: [-10, +10]
+            w2 = rc.default_weight_downside  # Downside risk: 增加风险惩罚权重
+            w3 = rc.default_weight_differential  # Differential return: 略大于w1，强调超越Buy&Hold
+            w4 = rc.default_weight_treynor   # Treynor ratio weight
 
-        # Get market return for this day - 使用相同的收盘价
-        # 修复: 第一步也正确计算市场收益，使用reset时记录的初始收盘价
-        if price_idx > 0:
-            prev_close = self._get_price_value(price_idx - 1, "close")  # Previous day close
-        else:
-            # 第一步：使用reset时记录的初始收盘价
-            prev_close = getattr(self, 'initial_close_price', curr_close)
+            # 1. Normalized Return - 使用收盘价计算，与市场基准保持一致
+            # 修复核心: 策略收益和市场基准都使用收盘价，确保公平比较
+            # curr_close is already defined above
+            asset_change = asset_at_close - self.prev_asset_at_close
+            if self.prev_asset_at_close > 0 and asset_at_close > 0:
+                # Use Log Return: ln(current_asset / prev_asset) * 100
+                # Property: Sum of log returns = Total log return (ln(Final/Initial))
+                # This ensures the accumulated reward perfectly aligns with the final episode result
+                daily_log_return = np.log(asset_at_close / self.prev_asset_at_close) * 100
 
-        if prev_close > 0 and curr_close > 0:
-            market_return = (curr_close - prev_close) / prev_close  # 简单收益(用于beta计算)
-            market_log_return = np.log(curr_close / prev_close) * 100  # 对数收益(用于差分计算)
-        else:
-            market_return = 0.0
-            market_log_return = 0.0
-        self.market_returns_history.append(market_return)
+                # Store simple return for history (more intuitive for charts)
+                self.portfolio_returns_history.append((asset_at_close - self.prev_asset_at_close) / self.prev_asset_at_close)
 
-        # 2. Downside Risk - Formula (3): σ_down = sqrt(1/T * Σ max(0, -R_t)^2)
-        # Uses sliding window for proper statistical calculation
-        downside_penalty = self._calculate_downside_risk()
+                # Use log return as the reward signal
+                # 修复: 统一压缩系数为10.0，与基准收益保持一致
+                # 日常波动 ±2%: ±2 → tanh(0.2) ≈ ±0.2 → ±2.0
+                # 涨停 +10%: +9.5 → tanh(0.95) ≈ 0.74 → 7.4
+                RETURN_SCALE = rc.default_return_scale  # 统一压缩系数
+                normalized_return = RETURN_SCALE * np.tanh(daily_log_return / RETURN_SCALE)
+            else:
+                self.portfolio_returns_history.append(0.0)
+                normalized_return = 0.0
 
-        # 3. Calculate Beta for Treynor and Differential Return
-        # β_p = Cov(R_p, R_m) / Var(R_m)
-        beta = self._calculate_beta()
+            # Get market return for this day - 使用相同的收盘价
+            # 修复: 第一步也正确计算市场收益，使用reset时记录的初始收盘价
+            if price_idx > 0:
+                prev_close = self._get_price_value(price_idx - 1, "close")  # Previous day close
+            else:
+                # 第一步：使用reset时记录的初始收盘价
+                prev_close = getattr(self, 'initial_close_price', curr_close)
 
-        # 4. Differential Return - 虚拟Buy&Hold资产对比版本
-        #
-        # 核心思路：不再基于动作类型判断，而是直接比较策略资产与Buy&Hold资产的变化
-        # - 在reset()时创建虚拟Buy&Hold策略（初始资金全仓买入，一直持有）
-        # - 每一步同步更新Buy&Hold资产
-        # - 差分收益 = 策略资产收益率 - Buy&Hold资产收益率
-        #
-        # 优点：
-        # - 直观正确：直接比较策略和Buy&Hold的资产变化
-        # - 累积一致性：Σ(每步差分收益) ≈ 最终超额收益
-        # - 消除复杂性：不需要区分交易/持仓/空仓
+            if prev_close > 0 and curr_close > 0:
+                market_return = (curr_close - prev_close) / prev_close  # 简单收益(用于beta计算)
+                market_log_return = np.log(curr_close / prev_close) * 100  # 对数收益(用于差分计算)
+            else:
+                market_return = 0.0
+                market_log_return = 0.0
+            self.market_returns_history.append(market_return)
 
-        # 4.1 更新Buy&Hold基准资产（虚拟持仓按今日收盘价估值）
-        self.benchmark_asset = self.benchmark_shares * curr_close
+            # 2. Downside Risk - Formula (3): σ_down = sqrt(1/T * Σ max(0, -R_t)^2)
+            # Uses sliding window for proper statistical calculation
+            downside_penalty = self._calculate_downside_risk()
 
-        # 4.2 计算Buy&Hold基准收益率
-        benchmark_return_pct = 0.0
-        if self.prev_benchmark_asset > 0:
-            benchmark_return_pct = (self.benchmark_asset - self.prev_benchmark_asset) / self.prev_benchmark_asset * 100
+            # 3. Calculate Beta for Treynor and Differential Return
+            # β_p = Cov(R_p, R_m) / Var(R_m)
+            beta = self._calculate_beta()
 
-        # 4.3 计算策略收益率（使用收盘价）
-        # 注意：必须在更新 prev_asset_at_close 之前计算！
-        strategy_return_pct = 0.0
-        if self.prev_asset_at_close > 0:
-            strategy_return_pct = (asset_at_close - self.prev_asset_at_close) / self.prev_asset_at_close * 100
+            # 4. Differential Return - 虚拟Buy&Hold资产对比版本
+            #
+            # 核心思路：不再基于动作类型判断，而是直接比较策略资产与Buy&Hold资产的变化
+            # - 在reset()时创建虚拟Buy&Hold策略（初始资金全仓买入，一直持有）
+            # - 每一步同步更新Buy&Hold资产
+            # - 差分收益 = 策略资产收益率 - Buy&Hold资产收益率
+            #
+            # 优点：
+            # - 直观正确：直接比较策略和Buy&Hold的资产变化
+            # - 累积一致性：Σ(每步差分收益) ≈ 最终超额收益
+            # - 消除复杂性：不需要区分交易/持仓/空仓
 
-        # 4.4 差分收益 = 增量超额收益（策略资产变化 - 基准资产变化）/ 初始资金
-        # 直接反映每步相对于基准的边际表现
-        # 空仓下跌时：策略资产不变，基准资产下降 → 差分为负（正确惩罚）
-        # 范围: [-5, +5]
-        excess_asset = asset_at_close - self.prev_asset_at_close - (self.benchmark_asset - self.prev_benchmark_asset)
-        excess_pct = excess_asset / reward_denominator * 100  # 百分比
+            # 4.1 更新Buy&Hold基准资产（虚拟持仓按今日收盘价估值）
+            self.benchmark_asset = self.benchmark_shares * curr_close
 
-        DIFF_SCALE = 5.0  # 压缩scale，与原始设计保持一致
-        differential_return = DIFF_SCALE * np.tanh(excess_pct / DIFF_SCALE)
+            # 4.2 计算Buy&Hold基准收益率
+            benchmark_return_pct = 0.0
+            if self.prev_benchmark_asset > 0:
+                benchmark_return_pct = (self.benchmark_asset - self.prev_benchmark_asset) / self.prev_benchmark_asset * 100
 
-        # 4.5 更新prev变量用于下一步（必须在计算之后更新！）
-        self.prev_benchmark_asset = self.benchmark_asset
-        self.prev_asset_at_close = asset_at_close  # 移到这里，确保计算完成后再更新
+            # 4.3 计算策略收益率（使用收盘价）
+            # 注意：必须在更新 prev_asset_at_close 之前计算！
+            strategy_return_pct = 0.0
+            if self.prev_asset_at_close > 0:
+                strategy_return_pct = (asset_at_close - self.prev_asset_at_close) / self.prev_asset_at_close * 100
 
-        # 记录每步累计超额收益用于统计
-        self.episode_excess_returns.append(excess_pct)
-        
-        # 5. Treynor Ratio - Formula (5): T_ry = (R_ann - R_f) / β
-        # Risk-free rate: 3% annualized = 0.03/252 daily ≈ 0.012% daily
-        risk_free_rate_pct = self.risk_free_rate_daily * 100  # ~0.012%
-        if beta > 0.1:  # Avoid division by very small beta
-            treynor_component = (normalized_return - risk_free_rate_pct) / beta
-        else:
-            treynor_component = normalized_return - risk_free_rate_pct
-        treynor_component = max(-10.0, min(10.0, treynor_component))
-        
-        # 6. Transaction cost penalty (realistic friction)
-        transaction_penalty = 0.0
-        if trade_cost > 0 and prev_asset > 0:
-            fee_percentage = (trade_cost / prev_asset) * 100
-            transaction_penalty = fee_percentage * 2  # Moderate amplification
-            transaction_penalty = min(1.0, transaction_penalty)
+            # 4.4 差分收益 = 增量超额收益（策略资产变化 - 基准资产变化）/ 初始资金
+            # 直接反映每步相对于基准的边际表现
+            # 空仓下跌时：策略资产不变，基准资产下降 → 差分为负（正确惩罚）
+            # 范围: [-5, +5]
+            excess_asset = asset_at_close - self.prev_asset_at_close - (self.benchmark_asset - self.prev_benchmark_asset)
+            excess_pct = excess_asset / reward_denominator * 100  # 百分比
 
-        # 7. 改进: 资产回撤惩罚 - 当资产跌破初始资金80%时施加额外惩罚
-        drawdown_penalty = 0.0
-        if self.asset < reward_denominator * 0.8:
-            drawdown = (reward_denominator - self.asset) / reward_denominator
-            drawdown_penalty = drawdown * 10  # 额外惩罚系数
+            DIFF_SCALE = rc.default_diff_scale  # 压缩scale，与原始设计保持一致
+            differential_return = DIFF_SCALE * np.tanh(excess_pct / DIFF_SCALE)
 
-        # Normalize components to comparable scales (paper recommendation)
-        # 修复后的范围:
-        # normalized_return: [-10, +10] (统一压缩系数10.0)
-        # downside_penalty: 0 to ~2 (after proper formula)
-        # differential_return: [-100, +100] (累计超额收益，压缩系数100.0)
-        # treynor_component: [-10, +10]
-        # terminal_reward: [-30, +30]
-        # drawdown_penalty: 0 to ~2 (when asset < 80% of initial)
+            # 4.5 更新prev变量用于下一步（必须在计算之后更新！）
+            self.prev_benchmark_asset = self.benchmark_asset
+            self.prev_asset_at_close = asset_at_close  # 移到这里，确保计算完成后再更新
 
-        # Reward = w1*AnnRet - w2*Downside + w3*DiffRet + w4*Treynor - Cost - DrawdownPenalty
-        reward = (w1 * normalized_return) - (w2 * downside_penalty) + \
-                 (w3 * differential_return) + (w4 * treynor_component) - \
-                 transaction_penalty - drawdown_penalty
-        
-        # Track components for logging
-        risk_penalty = downside_penalty
-        invalid_penalty = 0.0      # Penalty removed
-        frequency_penalty = 0.0
-        holding_bonus = 0.0
-        
-        # Advance date
-        self.date += 1
-        
-        # Check termination
-        terminated = self.date >= self.end_date
-        truncated = False
+            # 记录每步累计超额收益用于统计
+            self.episode_excess_returns.append(excess_pct)
 
-        # 改进: Episode终端奖励 - 直接反映最终资产变化
-        # 权重30%，确保亏损时有大惩罚，盈利时有大奖励
-        terminal_reward = 0.0
-        terminal_diff_reward = 0.0
-        if terminated:
-            episode_return = (self.asset - reward_denominator) / reward_denominator * 100
-            # 范围: [-100, +100+] (资产归零→-100，翻倍→+100)
-            # 使用tanh压缩到 [-30, 30] 范围
-            terminal_reward = 30.0 * np.tanh(episode_return / 30.0)
-            reward += terminal_reward
+            # 5. Treynor Ratio - Formula (5): T_ry = (R_ann - R_f) / β
+            # Risk-free rate: 3% annualized = 0.03/252 daily ≈ 0.012% daily
+            risk_free_rate_pct = self.risk_free_rate_daily * 100  # ~0.012%
+            if beta > 0.1:  # Avoid division by very small beta
+                treynor_component = (normalized_return - risk_free_rate_pct) / beta
+            else:
+                treynor_component = normalized_return - risk_free_rate_pct
+            treynor_component = max(-10.0, min(10.0, treynor_component))
 
-            # 改进: 终端差分奖励 - 根据最终累计超额收益给予额外奖惩
-            # 终端使用累计超额收益（策略最终资产 - 基准最终资产）/ 初始资金
-            # 范围: [-15, +15]
-            final_excess_asset = self.asset - self.benchmark_asset
-            final_excess_pct = final_excess_asset / reward_denominator * 100
-            terminal_diff_reward = 15.0 * np.tanh(final_excess_pct / 15.0)
-            reward += terminal_diff_reward
+            # 6. Transaction cost penalty (realistic friction)
+            transaction_penalty = 0.0
+            if trade_cost > 0 and prev_asset > 0:
+                fee_percentage = (trade_cost / prev_asset) * 100
+                transaction_penalty = fee_percentage * rc.default_transaction_multiplier
+                transaction_penalty = min(rc.default_transaction_cap, transaction_penalty)
+
+            # 7. 改进: 资产回撤惩罚 - 当资产跌破初始资金80%时施加额外惩罚
+            drawdown_penalty = 0.0
+            if self.asset < reward_denominator * rc.default_drawdown_threshold:
+                drawdown = (reward_denominator - self.asset) / reward_denominator
+                drawdown_penalty = drawdown * rc.default_drawdown_penalty_scale
+
+            # Normalize components to comparable scales (paper recommendation)
+            # 修复后的范围:
+            # normalized_return: [-10, +10] (统一压缩系数10.0)
+            # downside_penalty: 0 to ~2 (after proper formula)
+            # differential_return: [-100, +100] (累计超额收益，压缩系数100.0)
+            # treynor_component: [-10, +10]
+            # terminal_reward: [-30, +30]
+            # drawdown_penalty: 0 to ~2 (when asset < 80% of initial)
+
+            # Reward = w1*AnnRet - w2*Downside + w3*DiffRet + w4*Treynor - Cost - DrawdownPenalty
+            reward = (w1 * normalized_return) - (w2 * downside_penalty) + \
+                     (w3 * differential_return) + (w4 * treynor_component) - \
+                     transaction_penalty - drawdown_penalty
+
+            # Track components for logging
+            risk_penalty = downside_penalty
+            invalid_penalty = 0.0      # Penalty removed
+            frequency_penalty = 0.0
+            holding_bonus = 0.0
+
+            # Advance date
+            self.date += 1
+
+            # Check termination
+            terminated = self.date >= self.end_date
+            truncated = False
+
+            # 改进: Episode终端奖励 - 直接反映最终资产变化
+            # 权重30%，确保亏损时有大惩罚，盈利时有大奖励
+            terminal_reward = 0.0
+            terminal_diff_reward = 0.0
+            if terminated:
+                episode_return = (self.asset - reward_denominator) / reward_denominator * 100
+                # 范围: [-100, +100+] (资产归零→-100，翻倍→+100)
+                # 使用tanh压缩到 [-30, 30] 范围
+                terminal_reward = rc.default_terminal_return_scale * np.tanh(episode_return / rc.default_terminal_return_scale)
+                reward += terminal_reward
+
+                # 改进: 终端差分奖励 - 根据最终累计超额收益给予额外奖惩
+                # 终端使用累计超额收益（策略最终资产 - 基准最终资产）/ 初始资金
+                # 范围: [-15, +15]
+                final_excess_asset = self.asset - self.benchmark_asset
+                final_excess_pct = final_excess_asset / reward_denominator * 100
+                terminal_diff_reward = rc.default_terminal_diff_scale * np.tanh(final_excess_pct / rc.default_terminal_diff_scale)
+                reward += terminal_diff_reward
         
         # Get next state
         if terminated:
-            next_state = np.zeros((self.seq_length, self.df.shape[1]))
+            next_state = np.zeros((self.seq_length, self.df.shape[1] + 3))
         else:
             next_state = self._get_state(self.date)
         
@@ -865,7 +985,14 @@ class SingleStockDayEnv:
                 "reward_denominator_basis": self.reward_denominator_basis,
                 # 保留基本调试信息
                 "market_log_return": market_log_return,  # 市场对数收益
-                "prev_stock": prev_stock  # 上一步持仓数量
+                "prev_stock": prev_stock,  # 上一步持仓数量
+                # Swing-specific components
+                "holding_bonus": holding_bonus,
+                "swing_pnl": normalized_return if rc.reward_mode == "swing" else 0.0,
+                "swing_alpha": differential_return if rc.reward_mode == "swing" else 0.0,
+                "swing_alpha_weighted": (
+                    w3 * differential_return if rc.reward_mode == "swing" else 0.0
+                ),
             },
             # MHV (Multi-Head Value) reward vector - 5 heads matching config
             # Head 0: Return (annualized_return + terminal_reward)
@@ -1218,11 +1345,15 @@ class SingleStockDayEnv:
         normalizer.set_price_offset(self.current_price_offset)
 
         # Calculate opening gap feature using shared utility function
-        gap = calculate_gap(
-            self.df,
-            n,
-            price_offset=self.current_price_offset
-        )
+        # Skip gap if disabled (e.g. model trained without gap)
+        if getattr(self, '_disable_gap', False):
+            gap = None
+        else:
+            gap = calculate_gap(
+                self.df,
+                n,
+                price_offset=self.current_price_offset
+            )
 
         return normalizer.normalize_with_account(
             state_df,

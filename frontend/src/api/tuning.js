@@ -114,6 +114,12 @@ export const createTuningSSE = (sessionId, callbacks = {}) => {
                             callbacks.onBacktestComplete(payload)
                         }
                         break
+                    case 'backtest_start':
+                    case 'tuning_backtest_start':
+                        if (callbacks.onBacktestStart) {
+                            callbacks.onBacktestStart(payload)
+                        }
+                        break
                     case 'round_complete':
                     case 'tuning_round_complete':
                         if (callbacks.onRoundComplete) {
@@ -126,16 +132,58 @@ export const createTuningSSE = (sessionId, callbacks = {}) => {
                             callbacks.onJudging(payload)
                         }
                         break
+                    case 'judging_case_start':
+                    case 'tuning_judging_case_start':
+                        if (callbacks.onJudgingCaseStart) {
+                            callbacks.onJudgingCaseStart(payload)
+                        }
+                        break
+                    case 'judging_case_result':
+                    case 'tuning_judging_case_result':
+                        if (callbacks.onJudgingCaseResult) {
+                            callbacks.onJudgingCaseResult(payload)
+                        }
+                        break
+                    case 'judging_final':
+                    case 'tuning_judging_final':
+                        if (callbacks.onJudgingFinal) {
+                            callbacks.onJudgingFinal(payload)
+                        }
+                        break
                     case 'judge_result':
                     case 'tuning_judge_result':
                         if (callbacks.onJudgeResult) {
                             callbacks.onJudgeResult(payload)
                         }
                         break
+                    case 'judge_tool_call':
+                    case 'tuning_judge_tool_call':
+                        if (callbacks.onJudgeToolCall) {
+                            callbacks.onJudgeToolCall(payload)
+                        }
+                        break
+                    case 'judge_tool_intent':
+                    case 'tuning_judge_tool_intent':
+                        if (callbacks.onJudgeToolIntent) {
+                            callbacks.onJudgeToolIntent(payload)
+                        }
+                        break
+                    case 'judge_tool_calls_complete':
+                    case 'tuning_judge_tool_calls_complete':
+                        if (callbacks.onJudgeToolCallsComplete) {
+                            callbacks.onJudgeToolCallsComplete(payload)
+                        }
+                        break
                     case 'completed':
                     case 'tuning_completed':
                         if (callbacks.onComplete) {
                             callbacks.onComplete(payload)
+                        }
+                        break
+                    case 'cancelled':
+                    case 'tuning_cancelled':
+                        if (callbacks.onCancelled) {
+                            callbacks.onCancelled(payload)
                         }
                         break
                     case 'error':
@@ -214,6 +262,7 @@ export const createTuningSSE = (sessionId, callbacks = {}) => {
 
     return {
         close,
+        disconnect: close, // backward compatibility for legacy callers
         getLastEventId: () => lastEventId,
         isConnected: () => isConnected
     }

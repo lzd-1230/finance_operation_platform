@@ -82,7 +82,7 @@ class PortfolioActorCritic(nn.Module):
         前向传播
 
         Args:
-            states: 状态张量 [batch, seq_len, state_dim]
+            states: [batch, seq_len, features] 或 [batch, stocks, seq_len, features]
 
         Returns:
             actor_logits: 策略分布 [batch, max_stocks]
@@ -90,14 +90,29 @@ class PortfolioActorCritic(nn.Module):
             cash_logits: 现金权重 [batch, 1]
             action_std: 固定的标准差 [batch, 1] (占位符，保持接口兼容)
         """
-        # 通过 backbone
-        backbone_output = self.backbone(states)  # [batch, hidden_dim]
+        if states.dim() == 4:
+            # Portfolio 模式: [B, N, T, F] → flatten 给 backbone，再跨股票聚合
+            B, N, T, F = states.shape
+            flat = states.reshape(B * N, T, F)       # [B*N, T, F]
+            backbone_out = self.backbone(flat)         # [B*N, hidden_dim]
+            backbone_out = backbone_out.reshape(B, N, -1)  # [B, N, hidden_dim]
 
-        # Cross-stock attention
-        x = backbone_output.unsqueeze(1)  # [batch, 1, hidden_dim]
-        for layer in self.cross_attention:
-            x = layer(x)  # [batch, 1, hidden_dim]
-        x = x.squeeze(1)  # [batch, hidden_dim]
+            # Cross-stock attention 在 N 维度做聚合
+            x = backbone_out  # [B, N, hidden_dim]
+            for layer in self.cross_attention:
+                x = layer(x)  # [B, N, hidden_dim]
+
+            # 对 stocks 维度取均值
+            x = x.mean(dim=1)  # [B, hidden_dim]
+        elif states.dim() == 3:
+            # 单股票模式: [B, T, F]
+            backbone_out = self.backbone(states)  # [B, hidden_dim]
+            x = backbone_out.unsqueeze(1)  # [B, 1, hidden_dim]
+            for layer in self.cross_attention:
+                x = layer(x)
+            x = x.squeeze(1)  # [B, hidden_dim]
+        else:
+            raise ValueError(f"Unexpected states dim: {states.dim()}, shape: {states.shape}")
 
         # Actor head
         actor_logits = self.actor_weight_head(x)  # [batch, max_stocks]

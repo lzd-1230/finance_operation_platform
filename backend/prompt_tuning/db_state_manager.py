@@ -15,8 +15,8 @@ from .models import TuningSession
 
 logger = logging.getLogger(__name__)
 
-# 环境变量控制是否启用 JSON 回退（默认禁用）
-ENABLE_JSON_FALLBACK = os.getenv("ENABLE_JSON_STATE_FALLBACK", "false").lower() in ("true", "1", "yes")
+# 环境变量控制是否启用 JSON 回退（默认启用）
+ENABLE_JSON_FALLBACK = os.getenv("ENABLE_JSON_STATE_FALLBACK", "true").lower() in ("true", "1", "yes")
 
 # 延迟导入数据库模块
 try:
@@ -386,7 +386,7 @@ class DatabaseTuningStateManager:
         """保存会话到 JSON 文件"""
         try:
             file_path = self._json_state_dir / f"{session.session_id}.json"
-            self._atomic_write_json(file_path, session.to_dict())
+            self._atomic_write_json(file_path, session.to_dict(view="compact"))
             return True
         except Exception as e:
             logger.error(f"Error saving session {session.session_id} to JSON: {e}")
@@ -395,9 +395,13 @@ class DatabaseTuningStateManager:
     def _load_from_json(self, session_id: str) -> Optional[TuningSession]:
         """从 JSON 文件加载会话"""
         try:
+            # 首先尝试加载主 session 文件
             file_path = self._json_state_dir / f"{session_id}.json"
             if not file_path.exists():
-                return None
+                # 回退：尝试加载 launch 启动配置文件
+                file_path = self._json_state_dir / f"{session_id}_launch.json"
+                if not file_path.exists():
+                    return None
             with open(file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             return TuningSession.from_dict(data)
@@ -407,19 +411,34 @@ class DatabaseTuningStateManager:
 
     def _delete_from_json(self, session_id: str):
         """从 JSON 文件删除会话"""
+        # 删除主 session 文件
         file_path = self._json_state_dir / f"{session_id}.json"
         if file_path.exists():
             file_path.unlink()
+
+        # 同时删除启动配置文件（如果存在）
+        launch_file_path = self._json_state_dir / f"{session_id}_launch.json"
+        if launch_file_path.exists():
+            launch_file_path.unlink()
 
     def _list_from_json(self) -> List[TuningSession]:
         """从 JSON 文件列出所有会话"""
         sessions = []
         try:
             for f in self._json_state_dir.glob("*.json"):
+                # 跳过 *_launch.json 启动配置文件，这些是临时文件
+                if f.name.endswith("_launch.json"):
+                    continue
+                # 跳过临时/测试文件
+                if f.name.startswith("__") or f.name.startswith("."):
+                    continue
                 try:
                     with open(f, "r", encoding="utf-8") as fh:
                         data = json.load(fh)
-                    sessions.append(TuningSession.from_dict(data))
+                    session = TuningSession.from_dict(data)
+                    if not session.session_id or session.session_id.startswith("__"):
+                        continue
+                    sessions.append(session)
                 except Exception as e:
                     logger.error(f"Error loading {f.name} from JSON: {e}")
         except Exception as e:

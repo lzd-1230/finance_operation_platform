@@ -96,12 +96,12 @@ class TuningStateManager:
         """Save session state to JSON file."""
         try:
             file_path = self._state_dir / f"{session.session_id}.json"
-            _atomic_write_json(file_path, session.to_dict())
+            # Must save full view to keep step_records for Prompt Tuning context reconstruction
+            _atomic_write_json(file_path, session.to_dict(view="full"))
             return True
         except Exception as e:
             print(f"[TuningState] Error saving session {session.session_id}: {e}")
             return False
-
     async def async_save_session(self, session: TuningSession) -> bool:
         """Save session state to JSON file asynchronously (non-blocking)."""
         import asyncio
@@ -138,10 +138,15 @@ class TuningStateManager:
         sessions = []
         try:
             for f in self._state_dir.glob("*.json"):
+                if f.name.startswith("__") or f.name.startswith("."):
+                    continue
                 try:
                     with open(f, "r", encoding="utf-8") as fh:
                         data = json.load(fh)
-                    sessions.append(TuningSession.from_dict(data))
+                    session = TuningSession.from_dict(data)
+                    if not session.session_id or session.session_id.startswith("__"):
+                        continue
+                    sessions.append(session)
                 except Exception as e:
                     print(f"[TuningState] Error loading {f.name}: {e}")
         except Exception as e:

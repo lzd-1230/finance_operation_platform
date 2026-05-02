@@ -5,6 +5,12 @@
       <p>配置参数并监控训练进度</p>
     </header>
 
+    <el-tabs v-model="activeMainTab" class="training-main-tabs">
+      <el-tab-pane label="训练控制" name="training" />
+      <el-tab-pane label="模型诊断" name="diagnostics" />
+    </el-tabs>
+
+    <template v-if="activeMainTab === 'training'">
     <div class="grid grid-3">
       <!-- Training Config -->
       <div class="card">
@@ -162,6 +168,16 @@
             <el-switch v-model="config.random_init" />
             <span style="margin-left: 10px; color: #94a3b8; font-size: 12px;">
               随机化每个Episode的起始状态
+            </span>
+          </el-form-item>
+
+          <el-form-item label="奖励模式">
+            <el-select v-model="config.reward_mode" style="width: 200px">
+              <el-option label="默认 (多组件)" value="default" />
+              <el-option label="波段交易 (Swing)" value="swing" />
+            </el-select>
+            <span style="margin-left: 10px; color: #94a3b8; font-size: 12px;">
+              {{ config.reward_mode === 'default' ? '归一化收益+差分收益+Treynor+...' : 'PnL变化+持有奖励+终端奖励' }}
             </span>
           </el-form-item>
           
@@ -393,9 +409,9 @@
             <h3>训练损失曲线 (每次更新)</h3>
             <div class="chart-controls">
               <el-radio-group v-model="stageHistoryView" size="small">
-                <el-radio-button label="current">当前阶段</el-radio-button>
-                <el-radio-button label="stage1">分类阶段</el-radio-button>
-                <el-radio-button label="stage2">RL阶段</el-radio-button>
+                <el-radio-button value="current">当前阶段</el-radio-button>
+                <el-radio-button value="stage1">分类阶段</el-radio-button>
+                <el-radio-button value="stage2">RL阶段</el-radio-button>
               </el-radio-group>
             </div>
           </div>
@@ -444,7 +460,7 @@
                 style="width: 80px"
               />
               <el-checkbox-group v-model="stage1ValShownHorizons" size="small">
-                <el-checkbox v-for="h in stage1ValAvailableHorizons" :key="`val-h-${h}`" :label="h">
+                <el-checkbox v-for="h in stage1ValAvailableHorizons" :key="`val-h-${h}`" :value="h">
                   {{ `H${h}` }}
                 </el-checkbox>
               </el-checkbox-group>
@@ -455,6 +471,73 @@
           </div>
           <div v-else class="chart-container" style="height: 300px;">
             <v-chart :option="stage1ValChartOption" autoresize />
+          </div>
+        </div>
+
+        <!-- PPO Rollout 统计指标 -->
+        <div class="card" style="margin-top: 20px;" v-if="ppoRolloutHasData">
+          <div class="card-header">
+            <h3>📊 PPO Rollout 统计指标</h3>
+            <div class="chart-controls">
+              <el-radio-group v-model="ppoMetricsStageView" size="small">
+                <el-radio-button value="current">当前阶段</el-radio-button>
+                <el-radio-button value="stage2">RL阶段</el-radio-button>
+              </el-radio-group>
+              <el-switch
+                v-model="ppoMetricsSmooth"
+                active-text="平滑"
+                inactive-text=""
+                size="small"
+                title="滑动平均"
+              />
+              <el-input-number
+                v-if="ppoMetricsSmooth"
+                v-model="ppoMetricsSmoothWindow"
+                :min="3"
+                :max="50"
+                size="small"
+                controls-position="right"
+                style="width: 80px"
+              />
+            </div>
+          </div>
+          <div class="ppo-metrics-grid">
+            <div class="ppo-metric-cell">
+              <div class="ppo-metric-title">Policy Loss</div>
+              <div class="chart-container" style="height: 180px;">
+                <v-chart :option="ppoPolicyLossChartOption" autoresize />
+              </div>
+            </div>
+            <div class="ppo-metric-cell">
+              <div class="ppo-metric-title">Value Loss</div>
+              <div class="chart-container" style="height: 180px;">
+                <v-chart :option="ppoValueLossChartOption" autoresize />
+              </div>
+            </div>
+            <div class="ppo-metric-cell">
+              <div class="ppo-metric-title">Entropy (策略熵)</div>
+              <div class="chart-container" style="height: 180px;">
+                <v-chart :option="ppoEntropyChartOption" autoresize />
+              </div>
+            </div>
+            <div class="ppo-metric-cell">
+              <div class="ppo-metric-title">KL Divergence</div>
+              <div class="chart-container" style="height: 180px;">
+                <v-chart :option="ppoKlDivChartOption" autoresize />
+              </div>
+            </div>
+            <div class="ppo-metric-cell">
+              <div class="ppo-metric-title">Clip Fraction</div>
+              <div class="chart-container" style="height: 180px;">
+                <v-chart :option="ppoClipFracChartOption" autoresize />
+              </div>
+            </div>
+            <div class="ppo-metric-cell">
+              <div class="ppo-metric-title">Explained Variance</div>
+              <div class="chart-container" style="height: 180px;">
+                <v-chart :option="ppoExplainedVarChartOption" autoresize />
+              </div>
+            </div>
           </div>
         </div>
 
@@ -672,11 +755,21 @@
                 size="small" 
                 type="success" 
                 text 
-                @click="resumeTraining(session)"
+                @click="quickResumeTraining(session)"
                 :disabled="session.status === 'running'"
-                title="从此模型继续训练"
+                title="按原配置直接继续训练"
               >
-                <el-icon><VideoPlay /></el-icon> 继续
+                <el-icon><VideoPlay /></el-icon> 一键继续
+              </el-button>
+              <el-button 
+                size="small" 
+                type="info" 
+                text 
+                @click="openResumeEditor(session)"
+                :disabled="session.status === 'running'"
+                title="加载历史配置后编辑再继续"
+              >
+                编辑续训
               </el-button>
               <el-button size="small" type="danger" text @click="deleteSession(session.id)"
                 :disabled="session.status === 'running'">
@@ -700,8 +793,8 @@
                 <span class="chart-title">收益分类头可视化</span>
                 <div class="chart-controls return-pred-controls">
                   <el-radio-group v-model="returnPredAlignMode" size="small">
-                    <el-radio-button label="future">未来日对齐</el-radio-button>
-                    <el-radio-button label="decision">决策日对齐</el-radio-button>
+                    <el-radio-button value="future">未来日对齐</el-radio-button>
+                    <el-radio-button value="decision">决策日对齐</el-radio-button>
                   </el-radio-group>
                   <el-select
                     v-model="returnPredSelectedHorizons"
@@ -788,6 +881,141 @@
           </div>
        </div>
     </el-dialog>
+    </template>
+
+    <template v-else>
+      <div class="card diagnostics-card">
+        <div class="card-header">
+          <h3>模型诊断</h3>
+          <span class="data-info">基于当前模型架构与参数进行诊断，不会启动训练</span>
+        </div>
+
+        <div class="diagnostics-controls">
+          <el-input-number
+            v-model="modelProfileParams.seq_len"
+            :min="1"
+            :max="2048"
+            size="small"
+            controls-position="right"
+            style="width: 120px"
+          />
+          <span class="control-label">SeqLen</span>
+          <el-input-number
+            v-model="modelProfileParams.feature_dim"
+            :min="1"
+            :max="4096"
+            size="small"
+            controls-position="right"
+            style="width: 120px"
+          />
+          <span class="control-label">Feature</span>
+          <el-input-number
+            v-model="modelProfileParams.batch_size"
+            :min="1"
+            :max="1024"
+            size="small"
+            controls-position="right"
+            style="width: 120px"
+          />
+          <span class="control-label">Batch</span>
+          <el-input-number
+            v-model="modelProfileParams.warmup_iters"
+            :min="0"
+            :max="5000"
+            size="small"
+            controls-position="right"
+            style="width: 120px"
+          />
+          <span class="control-label">Warmup</span>
+          <el-input-number
+            v-model="modelProfileParams.measure_iters"
+            :min="1"
+            :max="20000"
+            size="small"
+            controls-position="right"
+            style="width: 120px"
+          />
+          <span class="control-label">Measure</span>
+          <el-tag size="small" type="info">设备: 自动 (GPU优先)</el-tag>
+          <el-button type="primary" :loading="profileLoading" @click="runModelProfile">
+            {{ profileLoading ? '诊断中...' : '开始诊断' }}
+          </el-button>
+        </div>
+
+        <div v-if="profileError" class="diagnostics-error">{{ profileError }}</div>
+
+        <div v-if="!modelProfileResult && !profileLoading" class="diagnostics-empty">
+          暂无诊断结果，点击「开始诊断」获取参数量与推理延迟。
+        </div>
+
+        <template v-if="modelProfileResult">
+          <div class="diagnostics-meta">
+            <el-tag size="small">{{ `架构: ${modelProfileResult.architecture}` }}</el-tag>
+            <el-tag size="small" type="success">{{ `实际设备: ${modelProfileResult.device_used}` }}</el-tag>
+            <el-tag size="small" type="warning">
+              {{ `输入形状: (${modelProfileResult.state_shape.batch_size}, ${modelProfileResult.state_shape.seq_len}, ${modelProfileResult.state_shape.feature_dim ?? modelProfileResult.state_shape.state_dim})` }}
+            </el-tag>
+          </div>
+
+          <div class="grid grid-4 diagnostics-cards">
+            <div class="stat-card">
+              <div class="stat-value">{{ formatCount(modelProfileResult.parameter_count.total) }}</div>
+              <div class="stat-label">总参数量</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">{{ formatCount(modelProfileResult.parameter_count.trainable) }}</div>
+              <div class="stat-label">可训练参数</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">{{ formatCount(modelProfileResult.parameter_count.actor_total) }}</div>
+              <div class="stat-label">Actor参数</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">{{ formatCount(modelProfileResult.parameter_count.critic_total) }}</div>
+              <div class="stat-label">Critic参数</div>
+            </div>
+          </div>
+
+          <div class="grid grid-3 diagnostics-cards">
+            <div class="stat-card">
+              <div class="stat-value">{{ formatLatencyMean(modelProfileResult.latency_ms?.actor) }}</div>
+              <div class="stat-label">Actor 平均延迟</div>
+              <div class="stat-sub">P95: {{ formatLatencyP95(modelProfileResult.latency_ms?.actor) }}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">{{ formatLatencyMean(modelProfileResult.latency_ms?.critic) }}</div>
+              <div class="stat-label">Critic 平均延迟</div>
+              <div class="stat-sub">P95: {{ formatLatencyP95(modelProfileResult.latency_ms?.critic) }}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">{{ formatLatencyMean(modelProfileResult.latency_ms?.actor_critic) }}</div>
+              <div class="stat-label">Actor+Critic 平均延迟</div>
+              <div class="stat-sub">P95: {{ formatLatencyP95(modelProfileResult.latency_ms?.actor_critic) }}</div>
+            </div>
+          </div>
+
+          <div class="diagnostics-breakdown">
+            <h4>参数量明细</h4>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>模块</th>
+                  <th>参数量</th>
+                  <th>占比</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in profileBreakdownRows" :key="row.name">
+                  <td>{{ row.name }}</td>
+                  <td>{{ formatCount(row.count) }}</td>
+                  <td>{{ row.ratio }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+      </div>
+    </template>
 
   </div>
 </template>
@@ -800,6 +1028,7 @@ import { View, Delete, VideoPlay, TrendCharts } from '@element-plus/icons-vue'
 import { trainingApi, createTrainingSSE, dataApi, modelsApi } from '../api/index'
 
 const router = useRouter()
+const activeMainTab = ref('training')
 
 // Local stocks
 const localStocks = ref([])
@@ -808,6 +1037,16 @@ const loadingStocks = ref(false)
 // Available pretrained models
 const availableModels = ref([])
 const loadingModels = ref(false)
+const profileLoading = ref(false)
+const profileError = ref('')
+const modelProfileResult = ref(null)
+const modelProfileParams = ref({
+  seq_len: 60,
+  feature_dim: 9,
+  batch_size: 1,
+  warmup_iters: 20,
+  measure_iters: 100
+})
 
 const config = ref({
   stock_code: '',           // Backward compatibility
@@ -836,6 +1075,7 @@ const config = ref({
   e_layers: 6,
   // Advanced training options
   random_init: true,
+  reward_mode: 'default',  // 'default' or 'swing'
   use_per: false,
   per_batch_size: 256,
   resume_from: null,  // Path to pretrained model weights
@@ -870,7 +1110,7 @@ const config = ref({
     apply_to: 'actor',
     threshold_return: 0.05,
     training_stage: 'two_stage',
-    stage1_steps: 1000,
+    stage1_steps: 10000,
     stage1_policy_coef: 0.0,
     stage1_freeze_critic: true,
     stage1_batch_size: 512,
@@ -1344,6 +1584,14 @@ const wsReconnectAttempts = ref(0)
 const wsConnected = ref(false)
 const wsUsingFallback = ref(false)  // Whether we're using polling fallback
 
+const closeTrainingStream = () => {
+  if (trainingWs.value) {
+    trainingWs.value.close()
+    trainingWs.value = null
+  }
+  wsConnected.value = false
+}
+
 // Track metrics length for incremental updates
 const lastMetricsLength = {
   metrics: 0,
@@ -1354,6 +1602,7 @@ const lastMetricsLength = {
 
 const statusMap = {
   running: '运行中',
+  running_backtests: '运行中',
   completed: '已完成',
   failed: '失败',
   pending: '等待中',
@@ -1362,6 +1611,16 @@ const statusMap = {
 
 const isTraining = computed(() => currentSession.value?.status === 'running')
 const updateCount = computed(() => metricsHistory.value.length)
+const profileBreakdownRows = computed(() => {
+  const breakdown = modelProfileResult.value?.parameter_count?.breakdown
+  const total = Number(modelProfileResult.value?.parameter_count?.total || 0)
+  if (!breakdown || typeof breakdown !== 'object') return []
+  return Object.entries(breakdown).map(([name, count]) => {
+    const countNum = Number(count) || 0
+    const ratio = total > 0 ? `${((countNum / total) * 100).toFixed(2)}%` : '--'
+    return { name, count: countNum, ratio }
+  })
+})
 
 const progressPercent = computed(() => {
   if (!currentSession.value) return 0
@@ -2610,6 +2869,9 @@ const rewardBreakdownChartOption = computed(() => {
   const episodes = episodeHistory.value
   const labels = episodes.map(e => `#${e.episode}`)
 
+  // Detect reward mode from the running session config
+  const isSwingMode = currentSession.value?.config?.reward_mode === 'swing'
+
   // Debug log for troubleshooting
   if (episodes.length > 0 && episodes[0].reward_breakdown) {
     console.log('[RewardChart] Using episode 90 reward_breakdown:', JSON.stringify(
@@ -2620,8 +2882,8 @@ const rewardBreakdownChartOption = computed(() => {
   // Extract reward components with defaults
   const getComponent = (e, key) => e.reward_breakdown?.[key] ?? 0
 
-  // Extract raw data for each component
-  const rawData = {
+  // Default mode components (6 components)
+  const defaultRawData = {
     '年化收益': episodes.map(e => getComponent(e, 'annualized_return') ?? getComponent(e, 'return')),
     '差分收益': episodes.map(e => getComponent(e, 'differential_return')),
     'Treynor比率': episodes.map(e => getComponent(e, 'treynor_ratio')),
@@ -2629,6 +2891,17 @@ const rewardBreakdownChartOption = computed(() => {
     '交易成本': episodes.map(e => getComponent(e, 'transaction_penalty')),
     '无效操作惩罚': episodes.map(e => getComponent(e, 'invalid_penalty'))
   }
+
+  // Swing mode components (5 components)
+  const swingRawData = {
+    'PnL变化': episodes.map(e => getComponent(e, 'differential_return')),
+    '持有奖励': episodes.map(e => getComponent(e, 'holding_bonus')),
+    '交易成本': episodes.map(e => getComponent(e, 'transaction_penalty')),
+    '回撤惩罚': episodes.map(e => getComponent(e, 'drawdown_penalty')),
+    '终端奖励': episodes.map(e => getComponent(e, 'terminal_reward'))
+  }
+
+  const rawData = isSwingMode ? swingRawData : defaultRawData
 
   // Apply MA if enabled
   const displayData = {}
@@ -2647,9 +2920,101 @@ const rewardBreakdownChartOption = computed(() => {
   const startValue = Math.max(0, len - 20)
   const endValue = len > 0 ? len - 1 : 0
 
+  // Default mode series definition
+  const defaultSeries = [
+    {
+      name: '年化收益',
+      type: 'bar',
+      stack: 'positive',
+      data: displayData['年化收益'],
+      itemStyle: { color: '#22c55e' }
+    },
+    {
+      name: '差分收益',
+      type: 'bar',
+      stack: null,
+      data: displayData['差分收益'],
+      itemStyle: { color: '#3b82f6' }
+    },
+    {
+      name: 'Treynor比率',
+      type: 'bar',
+      stack: 'positive',
+      data: displayData['Treynor比率'],
+      itemStyle: { color: '#8b5cf6' }
+    },
+    {
+      name: '下行风险',
+      type: 'bar',
+      stack: 'negative',
+      data: displayData['下行风险'],
+      itemStyle: { color: '#ef4444' }
+    },
+    {
+      name: '交易成本',
+      type: 'bar',
+      stack: 'negative',
+      data: displayData['交易成本'],
+      itemStyle: { color: '#f59e0b' }
+    },
+    {
+      name: '无效操作惩罚',
+      type: 'bar',
+      stack: 'negative',
+      data: displayData['无效操作惩罚'],
+      itemStyle: { color: '#64748b' }
+    }
+  ]
+
+  // Swing mode series definition (warm color scheme)
+  const swingSeries = [
+    {
+      name: 'PnL变化',
+      type: 'bar',
+      stack: null,
+      data: displayData['PnL变化'],
+      itemStyle: { color: '#22c55e' }  // 绿色
+    },
+    {
+      name: '持有奖励',
+      type: 'bar',
+      stack: 'positive',
+      data: displayData['持有奖励'],
+      itemStyle: { color: '#3b82f6' }  // 蓝色
+    },
+    {
+      name: '交易成本',
+      type: 'bar',
+      stack: 'negative',
+      data: displayData['交易成本'],
+      itemStyle: { color: '#ef4444' }  // 红色
+    },
+    {
+      name: '回撤惩罚',
+      type: 'bar',
+      stack: 'negative',
+      data: displayData['回撤惩罚'],
+      itemStyle: { color: '#f59e0b' }  // 橙色
+    },
+    {
+      name: '终端奖励',
+      type: 'bar',
+      stack: 'positive',
+      data: displayData['终端奖励'],
+      itemStyle: { color: '#8b5cf6' }  // 紫色
+    }
+  ]
+
+  const legendData = isSwingMode
+    ? ['PnL变化', '持有奖励', '交易成本', '回撤惩罚', '终端奖励']
+    : ['年化收益', '差分收益', 'Treynor比率', '下行风险', '交易成本', '无效操作惩罚']
+
   return {
     backgroundColor: 'transparent',
-    title: { text: 'Reward 组件分解', textStyle: { color: '#94a3b8', fontSize: 14 } },
+    title: {
+      text: isSwingMode ? 'Reward 组件分解 (Swing模式)' : 'Reward 组件分解',
+      textStyle: { color: '#94a3b8', fontSize: 14 }
+    },
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
@@ -2665,7 +3030,7 @@ const rewardBreakdownChartOption = computed(() => {
       }
     },
     legend: {
-      data: ['年化收益', '差分收益', 'Treynor比率', '下行风险', '交易成本', '无效操作惩罚'],
+      data: legendData,
       textStyle: { color: '#94a3b8' },
       bottom: 0
     },
@@ -2695,56 +3060,198 @@ const rewardBreakdownChartOption = computed(() => {
       axisLabel: { color: '#94a3b8' },
       splitLine: { lineStyle: { color: '#334155' } }
     },
-    series: [
-      {
-        name: '年化收益',
-        type: 'bar',
-        stack: 'positive',
-        data: displayData['年化收益'],
-        itemStyle: { color: '#22c55e' }
-      },
-      {
-        name: '差分收益',
-        type: 'bar',
-        stack: null,
-        data: displayData['差分收益'],
-        itemStyle: { color: '#3b82f6' }
-      },
-      {
-        name: 'Treynor比率',
-        type: 'bar',
-        stack: 'positive',
-        data: displayData['Treynor比率'],
-        itemStyle: { color: '#8b5cf6' }
-      },
-      {
-        name: '下行风险',
-        type: 'bar',
-        stack: 'negative',
-        data: displayData['下行风险'],
-        itemStyle: { color: '#ef4444' }
-      },
-      {
-        name: '交易成本',
-        type: 'bar',
-        stack: 'negative',
-        data: displayData['交易成本'],
-        itemStyle: { color: '#f59e0b' }
-      },
-      {
-        name: '无效操作惩罚',
-        type: 'bar',
-        stack: 'negative',
-        data: displayData['无效操作惩罚'],
-        itemStyle: { color: '#64748b' } // Slate-500 for greyish penalty
-      }
-    ]
+    series: isSwingMode ? swingSeries : defaultSeries
   }
 })
+
+// ============ PPO Rollout 统计指标 ============
+const ppoMetricsStageView = ref('current')
+const ppoMetricsSmooth = ref(false)
+const ppoMetricsSmoothWindow = ref(7)
+
+// 获取 PPO metrics 数据（根据阶段视图切换）
+const ppoRolloutDataSource = computed(() => {
+  if (ppoMetricsStageView.value === 'stage2') {
+    return metricsHistoryStage2.value.length > 0
+      ? metricsHistoryStage2.value
+      : metricsHistory.value
+  }
+  return selectedMetricsHistory.value
+})
+
+// 检查是否有 PPO rollout 数据（approx_kl / clip_fraction / explained_variance）
+const ppoRolloutHasData = computed(() => {
+  const data = ppoRolloutDataSource.value
+  return data.length > 0 && data.some(m =>
+    m.approx_kl !== undefined && m.approx_kl !== null &&
+    m.clip_fraction !== undefined && m.clip_fraction !== null
+  )
+})
+
+// 构建 PPO 单指标图表的基础配置
+const buildPpoMetricChartOption = (data, field, color, yAxisName, markLine) => {
+  const raw = data.map(m => m[field] ?? null)
+  const values = ppoMetricsSmooth.value
+    ? calculateMA(raw, ppoMetricsSmoothWindow.value)
+    : raw
+  const labels = data.map((_, i) => `#${i + 1}`)
+
+  const series = {
+    type: 'line',
+    data: values,
+    smooth: true,
+    lineStyle: { width: 1.5, color },
+    itemStyle: { color },
+    symbol: 'none',
+    areaStyle: { opacity: 0.1 }
+  }
+
+  if (markLine) {
+    series.markLine = {
+      silent: true,
+      lineStyle: { color: '#f59e0b', type: 'dashed', width: 1 },
+      data: markLine,
+      label: { color: '#f59e0b', fontSize: 10 },
+      symbol: 'none'
+    }
+  }
+
+  return {
+    backgroundColor: 'transparent',
+    tooltip: {
+      trigger: 'axis',
+      formatter: params => {
+        const p = params[0]
+        const val = p.value !== null && p.value !== undefined ? p.value.toFixed(6) : '-'
+        return `${p.axisValue}<br/>${p.marker} ${yAxisName}: ${val}`
+      }
+    },
+    grid: { left: '12%', right: '5%', top: '8%', bottom: '18%', containLabel: false },
+    dataZoom: [
+      { type: 'inside', startValue: Math.max(0, data.length - 50), endValue: data.length > 0 ? data.length - 1 : 0 }
+    ],
+    xAxis: {
+      type: 'category',
+      data: labels,
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#64748b', fontSize: 10, interval: 'auto' },
+      axisTick: { show: false }
+    },
+    yAxis: {
+      type: 'value',
+      name: yAxisName,
+      nameTextStyle: { color: '#64748b', fontSize: 10 },
+      axisLine: { show: false },
+      axisLabel: { color: '#64748b', fontSize: 10 },
+      splitLine: { lineStyle: { color: '#1e293b' } }
+    },
+    series: [series]
+  }
+}
+
+const ppoPolicyLossChartOption = computed(() =>
+  buildPpoMetricChartOption(ppoRolloutDataSource.value, 'policy_loss', '#6366f1', 'Policy Loss')
+)
+
+const ppoValueLossChartOption = computed(() =>
+  buildPpoMetricChartOption(ppoRolloutDataSource.value, 'value_loss', '#3b82f6', 'Value Loss')
+)
+
+const ppoEntropyChartOption = computed(() =>
+  buildPpoMetricChartOption(ppoRolloutDataSource.value, 'entropy_loss', '#f59e0b', 'Entropy')
+)
+
+const ppoKlDivChartOption = computed(() =>
+  buildPpoMetricChartOption(
+    ppoRolloutDataSource.value,
+    'approx_kl',
+    '#ef4444',
+    'KL Div',
+    [{ yAxis: 0.02, name: '阈值 0.02' }]
+  )
+)
+
+const ppoClipFracChartOption = computed(() =>
+  buildPpoMetricChartOption(
+    ppoRolloutDataSource.value,
+    'clip_fraction',
+    '#8b5cf6',
+    'Clip Frac',
+    [{ yAxis: 0.2, name: '阈值 0.2' }]
+  )
+)
+
+const ppoExplainedVarChartOption = computed(() =>
+  buildPpoMetricChartOption(
+    ppoRolloutDataSource.value,
+    'explained_variance',
+    '#10b981',
+    'Expl.Var',
+    [{ yAxis: 1.0, name: '理想值 1.0' }]
+  )
+)
 
 const formatTime = (isoString) => {
   if (!isoString) return '-'
   return new Date(isoString).toLocaleString('zh-CN')
+}
+
+const formatCount = (count) => {
+  const value = Number(count || 0)
+  if (!Number.isFinite(value)) return '--'
+  return value.toLocaleString('zh-CN')
+}
+
+const formatLatencyMean = (latency) => {
+  const value = Number(latency?.mean)
+  if (!Number.isFinite(value)) return '--'
+  return `${value.toFixed(3)} ms`
+}
+
+const formatLatencyP95 = (latency) => {
+  const value = Number(latency?.p95)
+  if (!Number.isFinite(value)) return '--'
+  return `${value.toFixed(3)} ms`
+}
+
+const buildTrainingRequestConfig = () => ({
+  ...config.value,
+  lr_actor: parseFloat(config.value.lr_actor),
+  lr_critic: parseFloat(config.value.lr_critic)
+})
+
+const runModelProfile = async () => {
+  profileLoading.value = true
+  profileError.value = ''
+
+  try {
+    const result = await trainingApi.profileModel({
+      architecture: config.value.architecture,
+      hidden_dim: config.value.hidden_dim,
+      dropout: config.value.dropout,
+      residual_num_lstm: config.value.residual_num_lstm,
+      residual_num_fc: config.value.residual_num_fc,
+      n_heads: config.value.n_heads,
+      d_ff: config.value.d_ff,
+      e_layers: config.value.e_layers,
+      seq_len: modelProfileParams.value.seq_len,
+      feature_dim: modelProfileParams.value.feature_dim,
+      batch_size: modelProfileParams.value.batch_size,
+      warmup_iters: modelProfileParams.value.warmup_iters,
+      measure_iters: modelProfileParams.value.measure_iters,
+      device: 'auto',
+      include_actor: true,
+      include_critic: true
+    })
+    modelProfileResult.value = result
+    ElMessage.success('模型诊断完成')
+  } catch (e) {
+    const detail = e?.response?.data?.detail || e.message || '模型诊断失败'
+    profileError.value = detail
+    ElMessage.error(`模型诊断失败: ${detail}`)
+  } finally {
+    profileLoading.value = false
+  }
 }
 
 const loadSessions = async () => {
@@ -2753,6 +3260,55 @@ const loadSessions = async () => {
   } catch (e) {
     console.error('Failed to load sessions:', e)
   }
+}
+
+const connectTrainingStream = (sessionId) => {
+  closeTrainingStream()
+  currentSessionId.value = sessionId
+
+  // Reset SSE state
+  wsReconnectAttempts.value = 0
+  wsConnected.value = false
+  wsUsingFallback.value = false
+
+  // Connect SSE for real-time updates
+  trainingWs.value = createTrainingSSE(sessionId, {
+    onOpen: () => {
+      console.log('[Training] SSE connected')
+      wsConnected.value = true
+      wsReconnectAttempts.value = 0
+      wsUsingFallback.value = false
+    },
+    onProgress: (data) => {
+      handleTrainingMessage(data)
+    },
+    onComplete: (data) => {
+      console.log('[Training] SSE complete:', data)
+      wsConnected.value = false
+      handleTrainingComplete(data)
+    },
+    onError: (error) => {
+      console.error('[Training] SSE error:', error)
+      wsConnected.value = false
+    },
+    onClose: (event) => {
+      console.log('[Training] SSE closed:', event.code, event.reason)
+      wsConnected.value = false
+    },
+    onReconnecting: (attempt, maxAttempts) => {
+      wsReconnectAttempts.value = attempt
+      console.log(`[Training] SSE reconnecting: ${attempt}/${maxAttempts}`)
+      if (attempt >= 3 && !wsUsingFallback.value) {
+        startPolling()
+      }
+    },
+    onReconnectFailed: () => {
+      console.warn('[Training] SSE reconnect failed, using polling fallback')
+      if (!wsUsingFallback.value) {
+        startPolling()
+      }
+    }
+  })
 }
 
 const startTraining = async () => {
@@ -2777,11 +3333,7 @@ const startTraining = async () => {
   }
 
   try {
-    const requestConfig = {
-      ...config.value,
-      lr_actor: parseFloat(config.value.lr_actor),
-      lr_critic: parseFloat(config.value.lr_critic)
-    }
+    const requestConfig = buildTrainingRequestConfig()
 
     let result
     if (isResuming.value && resumingSessionId.value) {
@@ -2794,42 +3346,7 @@ const startTraining = async () => {
       ElMessage.success('训练已启动')
     }
 
-    currentSessionId.value = result.session_id
-
-    // Reset SSE state
-    wsReconnectAttempts.value = 0
-    wsConnected.value = false
-    wsUsingFallback.value = false
-
-    // Connect SSE for real-time updates
-    createTrainingSSE(result.session_id, {
-      onOpen: () => {
-        console.log('[Training] SSE connected')
-        wsConnected.value = true
-        wsReconnectAttempts.value = 0
-        wsUsingFallback.value = false
-      },
-      onProgress: (data) => {
-        handleTrainingMessage(data)
-      },
-      onComplete: (data) => {
-        console.log('[Training] SSE complete:', data)
-        wsConnected.value = false
-        handleTrainingComplete(data)
-      },
-      onError: (error) => {
-        console.error('[Training] SSE error:', error)
-        wsConnected.value = false
-      },
-      onClose: (event) => {
-        console.log('[Training] SSE closed:', event.code, event.reason)
-        wsConnected.value = false
-      },
-      onReconnecting: (attempt, maxAttempts) => {
-        wsReconnectAttempts.value = attempt
-        console.log(`[Training] SSE reconnecting: ${attempt}/${maxAttempts}`)
-      }
-    })
+    connectTrainingStream(result.session_id)
 
     // Reset resume state after successful start
     isResuming.value = false
@@ -2845,12 +3362,8 @@ const startTraining = async () => {
 const stopTraining = async () => {
   if (!currentSessionId.value) return
 
-  // Close WebSocket connection
-  if (trainingWs.value) {
-    trainingWs.value.close()
-    trainingWs.value = null
-  }
-  wsConnected.value = false
+  // Close SSE connection
+  closeTrainingStream()
   wsUsingFallback.value = false
 
   // Stop polling if active
@@ -2937,12 +3450,8 @@ const handleTrainingComplete = (data) => {
     pollInterval = null
   }
 
-  // Close WebSocket
-  if (trainingWs.value) {
-    trainingWs.value.close()
-    trainingWs.value = null
-  }
-  wsConnected.value = false
+  // Close SSE connection
+  closeTrainingStream()
   wsUsingFallback.value = false
 
   // Refresh sessions list
@@ -3258,7 +3767,20 @@ const deleteSession = async (sessionId) => {
   }
 }
 
-const resumeTraining = async (session) => {
+const quickResumeTraining = async (session) => {
+  try {
+    const result = await trainingApi.resume(session.id, {})
+    isResuming.value = false
+    resumingSessionId.value = null
+    ElMessage.success('已按历史配置继续训练')
+    connectTrainingStream(result.session_id)
+    await loadSessions()
+  } catch (e) {
+    ElMessage.error('续训失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+const openResumeEditor = async (session) => {
   // Get the model path for this session
   const modelPath = session.model_path
   if (!modelPath) {
@@ -3288,13 +3810,24 @@ const resumeTraining = async (session) => {
          // But keep original for reference via placeholder if desired
          // Here we just keep what was there, user should change it
         step_num: c.step_num ?? 512,
+        architecture: c.architecture ?? 'itransformer',
         hidden_dim: c.hidden_dim ?? 256,
+        dropout: c.dropout ?? c.dropout_lstm ?? 0.2,
         residual_num_lstm: c.residual_num_lstm ?? 5,
         residual_num_fc: c.residual_num_fc ?? 5,
-        dropout_lstm: c.dropout_lstm ?? 0.2,
+        n_heads: c.n_heads ?? 8,
+        d_ff: c.d_ff ?? 512,
+        e_layers: c.e_layers ?? 6,
+        dropout_lstm: c.dropout_lstm ?? c.dropout ?? 0.2,
         random_init: c.random_init ?? true,
         use_per: c.use_per ?? false,
         per_batch_size: c.per_batch_size ?? 256,
+        large_buffer_mode: c.large_buffer_mode ?? true,
+        buffer_size: c.buffer_size ?? 2048,
+        mini_batch_size: c.mini_batch_size ?? 512,
+        use_gae: c.use_gae ?? true,
+        gae_lambda: c.gae_lambda ?? 0.95,
+        normalize_advantage: c.normalize_advantage ?? true,
         resume_from: c.resume_from ?? modelPath ?? null,
         // Dual-Layer parameters
         use_dual_layer: c.use_dual_layer ?? false,
@@ -3392,16 +3925,74 @@ onMounted(() => {
 onUnmounted(() => {
   if (pollInterval) clearInterval(pollInterval)
   if (ws) ws.close()
-  if (trainingWs.value) {
-    trainingWs.value.close()
-    trainingWs.value = null
-  }
-  wsConnected.value = false
+  closeTrainingStream()
   wsUsingFallback.value = false
 })
 </script>
 
 <style scoped lang="scss">
+.training-main-tabs {
+  margin-bottom: 16px;
+}
+
+.diagnostics-card {
+  margin-bottom: 24px;
+}
+
+.diagnostics-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.control-label {
+  color: #94a3b8;
+  font-size: 12px;
+  margin-right: 8px;
+}
+
+.diagnostics-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.diagnostics-cards {
+  margin-top: 10px;
+}
+
+.diagnostics-empty {
+  padding: 18px;
+  color: #94a3b8;
+  border: 1px dashed #334155;
+  border-radius: 8px;
+  margin-top: 12px;
+}
+
+.diagnostics-error {
+  margin-top: 12px;
+  color: #ef4444;
+  font-size: 13px;
+}
+
+.diagnostics-breakdown {
+  margin-top: 16px;
+}
+
+.diagnostics-breakdown h4 {
+  margin-bottom: 10px;
+  color: #cbd5e1;
+}
+
+.stat-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
 .progress-container {
   margin-top: 16px;
 
@@ -3543,6 +4134,39 @@ onUnmounted(() => {
 .metrics-table th {
   background: #111b2e;
   color: #e2e8f0;
+}
+
+// PPO Rollout Metrics 2x3 grid
+.ppo-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+
+.ppo-metric-cell {
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+  padding: 8px 10px 4px;
+}
+
+.ppo-metric-title {
+  font-size: 12px;
+  color: #94a3b8;
+  font-weight: 500;
+  margin-bottom: 4px;
+}
+
+@media (max-width: 1200px) {
+  .ppo-metrics-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (max-width: 768px) {
+  .ppo-metrics-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 // WebSocket connection status indicator

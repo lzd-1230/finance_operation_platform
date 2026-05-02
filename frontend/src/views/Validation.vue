@@ -15,8 +15,8 @@
         <el-form :model="config" label-width="100px">
           <el-form-item label="Agent类型">
             <el-radio-group v-model="config.agent_type">
-              <el-radio-button label="ppo">PPO Agent</el-radio-button>
-              <el-radio-button label="llm">LLM Agent</el-radio-button>
+              <el-radio-button value="ppo">PPO Agent</el-radio-button>
+              <el-radio-button value="llm">LLM Agent</el-radio-button>
             </el-radio-group>
           </el-form-item>
 
@@ -194,8 +194,8 @@
 
             <el-form-item label="故障策略">
               <el-radio-group v-model="config.llm_failure_policy">
-                <el-radio-button label="fail_fast">快速失败</el-radio-button>
-                <el-radio-button label="continue">继续运行</el-radio-button>
+                <el-radio-button value="fail_fast">快速失败</el-radio-button>
+                <el-radio-button value="continue">继续运行</el-radio-button>
               </el-radio-group>
             </el-form-item>
 
@@ -605,7 +605,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   DataAnalysis, TrendCharts, Loading, Warning,
@@ -1085,6 +1085,13 @@ const updateValidationStreamingChunks = (chunks) => {
 
     step.streaming += chunk.content || ''
   }
+
+  // Auto-scroll to bottom
+  nextTick(() => {
+    if (validationLogContainerRef.value) {
+      validationLogContainerRef.value.scrollTop = validationLogContainerRef.value.scrollHeight
+    }
+  })
 }
 
 const cancelValidation = async () => {

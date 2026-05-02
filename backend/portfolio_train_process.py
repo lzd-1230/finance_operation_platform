@@ -26,7 +26,13 @@ from portfolio.state_io import (
     is_stop_requested,
     get_state_dir,
     load_state,
-    save_state
+    save_state,
+    METRICS_KEYS,
+    append_metrics_jsonl,
+    read_metrics_jsonl,
+    write_metrics_jsonl,
+    count_metrics_jsonl,
+    load_state_with_metrics,
 )
 from portfolio.env_portfolio import PortfolioEnv
 from portfolio.networks import PortfolioActorCritic
@@ -38,19 +44,41 @@ import torch.optim as optim
 
 STATE_DIR = get_state_dir()
 
+# Track how many metrics entries have been written to sidecar files,
+# so we only append new entries on each update_state() call.
+_metrics_written_count: dict = {}
+
 
 def update_state(session_id: str, state: dict):
-    """Update training state file, preserving stop_requested flag."""
+    """Update training state file, preserving stop_requested flag.
+
+    Metrics lists are appended to JSONL sidecar files; only metadata
+    (status, step, config, etc.) goes into the main JSON file.
+    """
+    global _metrics_written_count
     STATE_DIR.mkdir(exist_ok=True)
     state_file = STATE_DIR / f"{session_id}.json"
 
-    # Preserve stop_requested flag from existing state
+    # Preserve stop_requested flag from existing state (metadata-only read)
     existing_state = read_json_with_retry(state_file, retries=2, delay_ms=20, context=session_id)
     if existing_state and existing_state.get('stop_requested'):
         state['stop_requested'] = True
 
     state['last_updated'] = datetime.now().isoformat()
-    atomic_write_json(state_file, state, indent=2)
+
+    # Split: append new metrics to JSONL sidecars, write metadata to main file
+    metadata = {}
+    for key, value in state.items():
+        if key in METRICS_KEYS and isinstance(value, list):
+            prev = _metrics_written_count.get(key, 0)
+            new_entries = value[prev:]
+            if new_entries:
+                append_metrics_jsonl(STATE_DIR, session_id, key, new_entries)
+            _metrics_written_count[key] = len(value)
+        else:
+            metadata[key] = value
+
+    atomic_write_json(state_file, metadata, indent=2)
 
 
 def stop_requested(session_id: str, current_state: dict = None) -> bool:
@@ -75,14 +103,25 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
 
     # For resume mode, load existing state first
     if resume:
-        existing_state = load_state(session_id)
+        existing_state = load_state_with_metrics(STATE_DIR, session_id, include_metrics=True)
         if existing_state:
             print(f"[{session_id}] Resuming existing session, appending data...")
             state = existing_state
             state['status'] = 'running'
             state['pid'] = os.getpid()
-            state['config'] = config_dict  # Update with new config
+            # 修复：恢复训练时保留状态文件中保存的关键配置
+            if "config" in existing_state and existing_state["config"]:
+                preserved_keys = ["num_episodes", "num_steps_per_episode"]  # 需要从旧状态保留的配置键
+                for key in preserved_keys:
+                    if key in existing_state["config"]:
+                        config_dict[key] = existing_state["config"][key]
+            state['config'] = config_dict
+            # Clear stop_requested flag when resuming (CRITICAL: must clear both .stop file and state flag)
+            state['stop_requested'] = False
             # Keep existing metrics_history, episode_history, etc.
+            # Initialize written count to avoid re-appending existing metrics
+            for key in METRICS_KEYS:
+                _metrics_written_count[key] = len(state.get(key, []))
         else:
             print(f"[{session_id}] No existing state found, starting fresh...")
             resume = False  # Fall back to new session
@@ -117,10 +156,16 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         config = SystemConfig()
         config.portfolio.stock_pool = stock_pool
         config.portfolio.min_stocks = config_dict.get('min_stocks', 0)
-        config.portfolio.max_stocks = config_dict.get('max_stocks', len(stock_pool))
+        config.portfolio.max_stocks = len(stock_pool)
+        config.portfolio.max_stocks_upper_bound = max(
+            int(config_dict.get('max_stocks_upper_bound', 64) or 64),
+            len(stock_pool)
+        )
         config.portfolio.initial_cash = config_dict.get('initial_cash', 1000000.0)
         config.portfolio.use_curriculum = config_dict.get('use_curriculum', True)
         config.portfolio.variable_context = config_dict.get('variable_context', False)
+        config.portfolio.weight_uncertainty = float(config_dict.get('weight_uncertainty', 0.1))
+        config.portfolio.uncertainty_threshold = float(config_dict.get('uncertainty_threshold', 0.5))
         config.model.hidden_dim = config_dict.get('hidden_dim', 256)
         config.model.dropout = config_dict.get('dropout', 0.2)
 
@@ -140,7 +185,7 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         state_dim = env._get_num_features() + 5
         policy = PortfolioActorCritic(
             state_dim=state_dim,
-            max_stocks=config.portfolio.max_stocks,
+            max_stocks=config.portfolio.max_stocks_upper_bound,
             hidden_dim=config.model.hidden_dim,
             n_attention_heads=config.portfolio.n_attention_heads,
             n_attention_layers=config.portfolio.n_attention_layers,
@@ -158,9 +203,12 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
 
         # Training parameters
         num_episodes = config_dict.get('num_episodes', 1000)
+        num_steps_per_episode = config_dict.get('num_steps_per_episode', 1000)
         gamma = 0.99
         gae_lambda = 0.95
         update_epochs = 10
+
+        print(f"[{session_id}] Training config: episodes={num_episodes}, steps_per_episode={num_steps_per_episode}")
 
         # Training state
         best_reward = state.get('best_reward', -1e10)
@@ -254,6 +302,9 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 for param_group in optimizer.param_groups:
                     param_group['lr'] *= config.portfolio.curriculum_phase_b_lr_factor
 
+            # ========== Episode Start ==========
+            print(f"[{session_id}] Episode {episode + 1}/{num_episodes} started | Phase {state.get('curriculum_phase', 'A')} | Initial cash: {config.portfolio.initial_cash:.2f}")
+
             # Collect episode
             states = []
             actions = []
@@ -266,11 +317,33 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             state_env, info = env.reset()
             episode_reward = 0
             episode_length = 0
-            portfolio_value = 0
+            portfolio_value = config.portfolio.initial_cash
             portfolio_return = 0
-            cash_ratio = 0
+            cash_ratio = 1.0
 
-            for step in range(1000):  # max steps per episode
+            # Collect reward components across steps
+            episode_reward_components = {
+                'annualized_return': 0.0,
+                'downside_penalty': 0.0,
+                'differential_return': 0.0,
+                'drawdown_penalty': 0.0,
+                'uncertainty_penalty': 0.0,
+                'terminal_reward': 0.0,
+                'terminal_diff_reward': 0.0,
+            }
+            # Track drawdown directly from equity curve to avoid reward-window artifacts.
+            episode_peak_value = float(config.portfolio.initial_cash)
+            episode_max_drawdown = 0.0
+            episode_trade_count = 0  # Count of significant rebalance steps
+
+            # Collect step-by-step holdings for episode details
+            episode_steps = []  # List of step-level portfolio details
+
+            # Get initial holdings after reset
+            initial_holdings = info.get('positions', {}) if info else {}
+            print(f"[{session_id}] Initial holdings: {initial_holdings}")
+
+            for step in range(num_steps_per_episode):  # max steps per episode
                 # Check stop flag during episode
                 if step % 10 == 0:
                     current_state = load_state(session_id)
@@ -302,17 +375,102 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 next_state_env, reward, terminated, truncated, step_info = env.step(action.detach().cpu().numpy()[0])
 
                 rewards.append(reward)
-                reward_vec = step_info.get('reward_vector', torch.zeros(5))
+                reward_vec = step_info.get('reward_vector', np.zeros(5))
                 if hasattr(reward_vec, 'cpu'):
                     reward_vec = reward_vec.cpu().numpy()
                 reward_vectors.append(reward_vec)
+
+                # Collect reward components
+                reward_components = step_info.get('reward_components', {})
+                if reward_components:
+                    episode_reward_components['annualized_return'] += reward_components.get('annualized_return', 0)
+                    episode_reward_components['downside_penalty'] += reward_components.get('downside_penalty', 0)
+                    episode_reward_components['differential_return'] += reward_components.get('differential_return', 0)
+                    episode_reward_components['drawdown_penalty'] += reward_components.get('drawdown_penalty', 0)
+                    episode_reward_components['uncertainty_penalty'] += reward_components.get('uncertainty_penalty', 0)
+                    episode_reward_components['terminal_reward'] += reward_components.get('terminal_reward', 0)
+                    episode_reward_components['terminal_diff_reward'] += reward_components.get('terminal_diff_reward', 0)
+
+                # ========== Get step-level information early for action parsing ==========
+                current_holdings = step_info.get('positions', {})  # Current stock holdings
+                current_weights = step_info.get('weights', {})  # Current stock weights
+                target_weights = step_info.get('target_weights', {})  # Target stock weights
+                weight_delta = step_info.get('weight_delta', {})  # target - prev
+                current_cash = step_info.get('cash', 0)
+                uncertainty_exposure = float(step_info.get('uncertainty_exposure', 0.0))
+
+                # Parse action to human-readable format
+                # action_weights is the target portfolio weights for this step
+                action_weights = target_weights
+                action_strs = []
+                for code in env.active_stocks:
+                    w = action_weights.get(code, 0)
+                    if w > 0.05:  # Only show significant target weights (>5%)
+                        action_strs.append(f"{code}:{w*100:.1f}%")
+                action_summary = ", ".join(action_strs) if action_strs else "Hold all"
+
+                # Track trade frequency (L1 target weight change beyond threshold)
+                l1_weight_change = float(sum(abs(v) for v in weight_delta.values()))
+                is_trade_step = l1_weight_change > config.portfolio.rebalance_threshold
+                if is_trade_step:
+                    episode_trade_count += 1
+
                 dones.append(terminated or truncated)
 
                 episode_reward += reward
                 episode_length += 1
-                portfolio_value = step_info.get('total_value', 0)
+                portfolio_value = step_info.get('total_value', config.portfolio.initial_cash)
                 portfolio_return = step_info.get('portfolio_return', 0)
-                cash_ratio = step_info.get('cash_ratio', 0)
+                cash_ratio = step_info.get('cash_ratio', 1.0)
+                episode_peak_value = max(episode_peak_value, float(portfolio_value))
+                step_drawdown = 0.0
+                if episode_peak_value > 0:
+                    step_drawdown = max(
+                        0.0,
+                        (episode_peak_value - float(portfolio_value)) / episode_peak_value
+                    )
+                episode_max_drawdown = max(episode_max_drawdown, step_drawdown)
+
+                # ========== Step-level real-time information ==========
+                current_step = step_info.get('step', episode_length)
+                step_reward = reward
+
+                # Print step info for real-time display
+                print(f"[{session_id}] Step {current_step}: | Value: {portfolio_value:.2f} | Cash: {current_cash:.2f} ({cash_ratio*100:.1f}%) | Reward: {step_reward:.4f} | Actions: {action_summary}")
+
+                # Collect step details for episode_details
+                step_detail = {
+                    'step': current_step,
+                    'portfolio_value': float(portfolio_value),
+                    'cash': float(current_cash),
+                    'cash_ratio': float(cash_ratio),
+                    'holdings': {k: int(v) for k, v in current_holdings.items()},
+                    'weights': {k: float(v) for k, v in current_weights.items()},
+                    'target_weights': {k: float(v) for k, v in target_weights.items()},
+                    'weight_delta': {k: float(v) for k, v in weight_delta.items()},
+                    'uncertainty_exposure': uncertainty_exposure,
+                    'step_drawdown': float(step_drawdown),
+                    'is_trade_step': bool(is_trade_step),
+                    'action': action_summary,
+                    'reward': float(step_reward),
+                }
+                episode_steps.append(step_detail)
+
+                # Update state for real-time display (every step)
+                state['current_step'] = current_step
+                state['portfolio_value'] = float(portfolio_value)
+                state['cash'] = float(current_cash)
+                state['cash_ratio'] = float(cash_ratio)
+                state['current_reward'] = float(episode_reward)
+                state['step_reward'] = float(step_reward)
+                state['current_holdings'] = {k: int(v) for k, v in current_holdings.items()}
+                state['current_weights'] = {k: float(v) for k, v in current_weights.items()}
+                state['current_target_weights'] = {k: float(v) for k, v in target_weights.items()}
+                state['current_weight_delta'] = {k: float(v) for k, v in weight_delta.items()}
+                state['current_uncertainty_exposure'] = float(uncertainty_exposure)
+                state['action_summary'] = action_summary
+                # Save state every step for real-time weight chart updates
+                update_state(session_id, state)
 
                 state_env = next_state_env
 
@@ -404,9 +562,23 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             state['portfolio_value'] = float(portfolio_value)
             state['portfolio_return'] = float(portfolio_return)
             state['cash_ratio'] = float(cash_ratio)
+            # Clear step info after episode ends
+            state.pop('current_step', None)
+            state.pop('step_reward', None)
+            state.pop('current_holdings', None)
+            state.pop('current_weights', None)
+            state.pop('current_target_weights', None)
+            state.pop('current_weight_delta', None)
+            state.pop('current_uncertainty_exposure', None)
+            state.pop('action_summary', None)
+
+            # ========== Episode End Summary ==========
+            episode_return_pct = portfolio_return * 100
+            print(f"[{session_id}] Episode {episode + 1} completed | Steps: {episode_length} | Reward: {episode_reward:.4f} | Value: {portfolio_value:.2f} | Return: {episode_return_pct:.2f}%")
 
             # Update best reward
-            if episode_reward > best_reward:
+            is_new_best = episode_reward > best_reward
+            if is_new_best:
                 best_reward = episode_reward
                 state['best_reward'] = float(best_reward)
                 # Save best model
@@ -429,6 +601,69 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             state.setdefault('metrics_history', []).append(metrics_entry)
 
             # Save episode history (episode-level statistics)
+            # 与单股票训练页对齐：使用 episode 总贡献，不做 step 均值混合口径
+            reward_breakdown = {
+                'annualized_return': float(episode_reward_components['annualized_return']),
+                'downside_penalty': float(episode_reward_components['downside_penalty']),
+                'differential_return': float(episode_reward_components['differential_return']),
+                'drawdown_penalty': float(episode_reward_components['drawdown_penalty']),
+                'uncertainty_penalty': float(episode_reward_components['uncertainty_penalty']),
+                'terminal_reward': float(episode_reward_components['terminal_reward']),
+                'terminal_diff_reward': float(episode_reward_components['terminal_diff_reward']),
+            }
+
+            # Determine if this episode should have details saved (before any processing)
+            # Save every 10 episodes OR when episode reward beats current best
+            should_save_details = (episode % 10 == 0) or is_new_best
+            has_details = False
+
+            # Save episode details to separate file
+            if should_save_details:
+                try:
+                    details_dir = Path("portfolio_state/details") / session_id
+                    details_dir.mkdir(parents=True, exist_ok=True)
+                    details_file = details_dir / f"ep_{episode}.json"
+
+                    # Collect detailed trajectory if available
+                    # Convert numpy arrays to lists for JSON serialization
+                    def convert_to_json_serializable(obj):
+                        """Convert numpy arrays to Python lists for JSON serialization."""
+                        if hasattr(obj, 'tolist'):
+                            return obj.tolist()
+                        elif isinstance(obj, dict):
+                            return {k: convert_to_json_serializable(v) for k, v in obj.items()}
+                        elif isinstance(obj, (list, tuple)):
+                            return [convert_to_json_serializable(item) for item in obj]
+                        else:
+                            return obj
+
+                    # Get serializable steps data
+                    serializable_steps = convert_to_json_serializable(episode_steps) if 'episode_steps' in locals() else []
+
+                    episode_details = {
+                        'episode': episode,
+                        'curriculum_phase': state.get('curriculum_phase', 'A'),
+                        'total_reward': float(episode_reward),
+                        'portfolio_value': float(portfolio_value),
+                        'portfolio_return': float(portfolio_return),
+                        'cash_ratio': float(cash_ratio),
+                        'episode_length': episode_length,
+                        'reward_vectors': convert_to_json_serializable(reward_vectors) if 'reward_vectors' in locals() else [],
+                        'actions': convert_to_json_serializable(actions) if 'actions' in locals() else [],
+                        'states': convert_to_json_serializable(states) if 'states' in locals() else [],
+                        'steps': serializable_steps,  # Step-by-step portfolio holdings
+                    }
+
+                    with open(details_file, 'w', encoding='utf-8') as f:
+                        json.dump(episode_details, f, ensure_ascii=False, indent=2)
+
+                    has_details = True
+                    print(f"[{session_id}] Saved episode details: episode={episode}, reward={episode_reward:.4f}")
+                except Exception as e:
+                    print(f"[{session_id}] Failed to save episode details: {e}")
+                    has_details = False
+
+            # Build episode_stats with has_details flag
             episode_stats = {
                 'episode': episode,
                 'curriculum_phase': state.get('curriculum_phase', 'A'),
@@ -440,38 +675,13 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 'avg_policy_loss': float(np.mean(policy_losses)),
                 'avg_value_loss': float(np.mean(value_losses)),
                 'avg_entropy': float(np.mean(entropy_losses)),
+                'reward_breakdown': reward_breakdown,
+                'reward_breakdown_mode': 'episode_sum',
+                'max_drawdown': float(episode_max_drawdown),
+                'trade_frequency': float(np.clip(episode_trade_count / max(episode_length, 1), 0.0, 1.0)),
+                'has_details': has_details,
             }
             state.setdefault('episode_history', []).append(episode_stats)
-
-            # Save episode details to separate file (every 10 episodes or best/worst)
-            is_best = episode_reward > best_reward
-            if is_best or episode % 10 == 0:
-                try:
-                    details_dir = Path("portfolio_state/details") / session_id
-                    details_dir.mkdir(parents=True, exist_ok=True)
-
-                    details_file = details_dir / f"ep_{episode}.json"
-
-                    # Collect detailed trajectory if available
-                    episode_details = {
-                        'episode': episode,
-                        'curriculum_phase': state.get('curriculum_phase', 'A'),
-                        'total_reward': float(episode_reward),
-                        'portfolio_value': float(portfolio_value),
-                        'portfolio_return': float(portfolio_return),
-                        'cash_ratio': float(cash_ratio),
-                        'episode_length': episode_length,
-                        'reward_vectors': reward_vectors if 'reward_vectors' in locals() else [],
-                        'actions': actions if 'actions' in locals() else [],
-                        'states': states.tolist() if 'states' in locals() and hasattr(states, 'tolist') else [],
-                    }
-
-                    with open(details_file, 'w', encoding='utf-8') as f:
-                        json.dump(episode_details, f, ensure_ascii=False, indent=2)
-
-                    print(f"[{session_id}] Saved episode details: episode={episode}, reward={episode_reward:.4f}")
-                except Exception as e:
-                    print(f"[{session_id}] Failed to save episode details: {e}")
 
             # Save checkpoint periodically
             if episode % 10 == 0:

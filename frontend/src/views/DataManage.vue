@@ -106,6 +106,14 @@
               <el-option label="不复权" value="" />
             </el-select>
           </el-form-item>
+          <el-form-item label="ETF数据选项">
+            <el-checkbox v-model="downloadForm.allow_nav_fallback">
+              允许净值数据（当市场数据不可用时）
+            </el-checkbox>
+            <div class="input-hint" style="margin-top: 4px;">
+              <span>⚠️ 勾选后，当ETF市场数据不可用时将使用净值数据（volume=0，可能影响回测准确性）</span>
+            </div>
+          </el-form-item>
           <el-form-item>
             <el-button type="primary" @click="downloadData" :loading="downloading">
               下载数据
@@ -252,7 +260,8 @@ const downloadForm = ref({
   symbol: '600019',
   start_date: '20000101',
   end_date: '',
-  adjust: 'qfq'
+  adjust: 'qfq',
+  allow_nav_fallback: false
 })
 
 const downloading = ref(false)
@@ -426,12 +435,23 @@ const downloadData = async () => {
   
   downloading.value = true
   try {
-    await dataApi.downloadStock(downloadForm.value)
-    ElMessage.success('数据下载成功')
-    
+    const result = await dataApi.downloadStock(downloadForm.value)
+
+    // Show warning if NAV fallback data was accepted
+    if (result.warning) {
+      ElMessage({
+        type: 'warning',
+        message: result.warning,
+        duration: 5000,
+        showClose: true
+      })
+    } else {
+      ElMessage.success('数据下载成功')
+    }
+
     // Reload file list
     await loadFiles()
-    
+
     // Load preview
     const data = await dataApi.getStockData(downloadForm.value.symbol, { dataset: 'raw', limit: 10000 })
     previewData.value = data

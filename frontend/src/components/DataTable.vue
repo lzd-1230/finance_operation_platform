@@ -17,11 +17,11 @@
       <template #default="{ row }">
         <span
           v-if="col.isValueColumn"
-          :class="getValueClass(row[col.prop], row)"
+          :class="getValueClass(getNestedValue(row, col.prop), row)"
         >
-          {{ formatValue(row[col.prop], col.formatter) }}
+          {{ formatValue(getNestedValue(row, col.prop), col.formatter, row) }}
         </span>
-        <span v-else>{{ formatValue(row[col.prop], col.formatter) }}</span>
+        <span v-else>{{ formatValue(getNestedValue(row, col.prop), col.formatter, row) }}</span>
       </template>
     </el-table-column>
     <template #empty>
@@ -44,6 +44,17 @@ const tableClass = computed(() => ({
   'data-table-highlight': props.highlightRow
 }))
 
+function getNestedValue(obj, path) {
+  if (!path || !obj) return undefined
+  const keys = path.split('.')
+  let value = obj
+  for (const key of keys) {
+    if (value === null || value === undefined) return undefined
+    value = value[key]
+  }
+  return value
+}
+
 function getValueClass(value, row) {
   if (value === null || value === undefined) return ''
   if (props.highlightRow && row[props.highlightRow]) return 'is-best-row'
@@ -54,10 +65,10 @@ function getValueClass(value, row) {
   return ''
 }
 
-function formatValue(value, formatter) {
+function formatValue(value, formatter, row) {
   if (value === null || value === undefined) return '-'
   if (formatter && typeof formatter === 'function') {
-    return formatter(value)
+    return formatter(value, row)
   }
   return value
 }

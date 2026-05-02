@@ -1,370 +1,411 @@
 """
-PortfolioStockScorer - 批量打分（推理用）
+Portfolio stock scoring module.
 
-用于对多只股票进行评分和排序
+Uses PortfolioActorCritic model with real market data to score stocks
+based on predicted return probability, uncertainty estimation, and
+composite scoring.
 """
 
 import os
 import sys
-from typing import List, Dict, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import logging
+from typing import List, Dict, Optional, Tuple
+from pathlib import Path
+from datetime import datetime, timedelta
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from core.config import SystemConfig
-from core.data_manager import DataManager
-from core.state_builder import StateBuilder
-from .networks import PortfolioActorCritic
+from portfolio.networks import PortfolioActorCritic
+from core.state_space import StateNormalizer, ScalingConfig
+from data_sources.akshare_source import AKShareDataSource
+from data_sources.preprocessor import DataPreprocessor, TRAINING_INDICATORS, NON_NUMERIC_COLUMNS
+
+logger = logging.getLogger(__name__)
+
+# Interpretation thresholds
+_RETURN_PROB_HIGH = 0.6
+_RETURN_PROB_MED = 0.4
+_UNCERTAINTY_LOW = 0.3
+_UNCERTAINTY_MED = 0.5
+
+
+def _generate_interpretation(return_prob: float, uncertainty: float, composite_score: float) -> Tuple[str, str, str, str]:
+    """Generate investment interpretation based on return_prob and uncertainty.
+
+    Returns:
+        (interpretation, action_suggestion, risk_level, risk_note)
+    """
+    # Determine risk level
+    if uncertainty > _UNCERTAINTY_MED:
+        risk_level = "high"
+        risk_note = "模型信心不足，不确定性较高，当前市场波动较大，建议谨慎操作"
+    elif uncertainty > _UNCERTAINTY_LOW:
+        risk_level = "medium"
+        risk_note = "模型置信度中等，市场存在一定波动"
+    else:
+        risk_level = "low"
+        risk_note = "模型置信度较高，预测结果较为可靠"
+
+    # Determine action suggestion and interpretation
+    if return_prob > _RETURN_PROB_HIGH and uncertainty < _UNCERTAINTY_LOW:
+        action_suggestion = "建议关注/买入"
+        interpretation = (
+            f"该股票模型预测未来正收益概率较高（{return_prob:.1%}），"
+            f"且模型置信度高（不确定性{uncertainty:.1%}），建议适度配置"
+        )
+    elif return_prob > _RETURN_PROB_HIGH and uncertainty < _UNCERTAINTY_MED:
+        action_suggestion = "可适度配置"
+        interpretation = (
+            f"该股票模型预测正收益概率较高（{return_prob:.1%}），"
+            f"但存在一定不确定性（{uncertainty:.1%}），建议适度配置并注意风控"
+        )
+    elif return_prob > _RETURN_PROB_MED and uncertainty < _UNCERTAINTY_LOW:
+        action_suggestion = "可轻仓配置"
+        interpretation = (
+            f"该股票模型预测正收益概率中等（{return_prob:.1%}），"
+            f"模型置信度较高（不确定性{uncertainty:.1%}），可考虑轻仓参与"
+        )
+    elif return_prob > _RETURN_PROB_MED and uncertainty < _UNCERTAINTY_MED:
+        action_suggestion = "建议观望"
+        interpretation = (
+            f"该股票模型预测正收益概率一般（{return_prob:.1%}），"
+            f"不确定性中等（{uncertainty:.1%}），建议观望为主"
+        )
+    elif uncertainty > _UNCERTAINTY_MED:
+        action_suggestion = "建议谨慎"
+        interpretation = (
+            f"模型信心不足（不确定性{uncertainty:.1%}），"
+            f"正收益预测概率{return_prob:.1%}，建议谨慎操作或暂时规避"
+        )
+    else:
+        action_suggestion = "建议观望"
+        interpretation = (
+            f"该股票模型预测正收益概率较低（{return_prob:.1%}），"
+            f"建议暂时观望，等待更好的入场时机"
+        )
+
+    return interpretation, action_suggestion, risk_level, risk_note
 
 
 class PortfolioStockScorer:
-    """
-    组合股票评分器
-
-    对多只股票进行批量打分，返回每只股票的评分和不确定性估计
-    """
-
-    def __init__(
-        self,
-        model_path: str,
-        seq_length: int = 10,
-        device: str = None
-    ):
+    def __init__(self, model_path: str, seq_length: int = 10):
         """
-        初始化评分器
-
         Args:
-            model_path: 模型检查点路径
+            model_path: 模型路径
             seq_length: 序列长度
-            device: 计算设备
         """
         self.model_path = model_path
         self.seq_length = seq_length
-        self.device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.model = None
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self._normalizer = StateNormalizer()
+        self._preprocessor = DataPreprocessor()
+        self._data_source = AKShareDataSource()
+        self._load_model()
 
-        # Load config from checkpoint
-        self.config = self._load_config()
+    def _load_model(self):
+        try:
+            # Read hyperparams and weights from checkpoint
+            checkpoint = torch.load(self.model_path, map_location='cpu', weights_only=False)
+            state_dim = checkpoint.get('state_dim', 37)
+            max_stocks = checkpoint.get('max_stocks', 10)
+            hidden_dim = checkpoint.get('hidden_dim', 256)
 
-        # Create data manager
-        self.data_manager = DataManager(self.config.paths.stock_data_path)
+            # Infer actor intermediate dim from checkpoint
+            actor_0_w = checkpoint.get('actor_weight_head', {}).get('0.weight')
+            actor_mid = actor_0_w.shape[0] if actor_0_w is not None else hidden_dim // 2
 
-        # Create state builder
-        self.state_builder = StateBuilder(self.data_manager)
-
-        # Load model
-        self.policy = self._load_model()
-        self.policy.eval()
-
-        print(f"[PortfolioStockScorer] Loaded model from {model_path}")
-        print(f"[PortfolioStockScorer] Using device: {self.device}")
-
-    def _load_config(self) -> SystemConfig:
-        """从检查点加载配置"""
-        if not os.path.exists(self.model_path):
-            raise FileNotFoundError(f"Model not found: {self.model_path}")
-
-        checkpoint = torch.load(self.model_path, map_location='cpu')
-        config_dict = checkpoint.get('config', {})
-
-        if config_dict:
-            return SystemConfig.from_dict(config_dict)
-        else:
-            return SystemConfig()
-
-    def _load_model(self) -> PortfolioActorCritic:
-        """加载模型，自动识别 Portfolio checkpoint 或单股票 RL checkpoint 格式"""
-        checkpoint = torch.load(self.model_path, map_location='cpu', weights_only=False)
-
-        is_single_stock_format = (
-            'actor_state_dict' in checkpoint or 'actor_backbone' in checkpoint
-        )
-
-        if is_single_stock_format:
-            return self._load_from_single_stock_checkpoint(checkpoint)
-        else:
-            return self._load_from_portfolio_checkpoint(checkpoint)
-
-    def _load_from_single_stock_checkpoint(self, checkpoint) -> PortfolioActorCritic:
-        """从单股票RL训练的checkpoint加载（只加载backbone，heads随机初始化）"""
-        model_config = checkpoint.get('model_config', {})
-        state_dim = model_config.get('state_dim', None)
-        if state_dim is None:
-            actor_sd = checkpoint.get('actor_state_dict', {})
-            backbone_sd = actor_sd.get('actor_backbone', {})
-            emb_w = backbone_sd.get('enc_embedding.value_embedding.weight')
-            state_dim = emb_w.shape[1] if emb_w is not None else 37
-
-        hidden_dim = model_config.get('hidden_dim', 256)
-
-        policy = PortfolioActorCritic(
-            state_dim=state_dim,
-            max_stocks=10,
-            hidden_dim=hidden_dim,
-        ).to(self.device)
-
-        # 只加载 backbone（特征提取器），actor/critic heads 维度不匹配，用随机初始化
-        actor_sd = checkpoint.get('actor_state_dict', {})
-        backbone_sd = actor_sd.get('actor_backbone', {})
-        if backbone_sd:
-            missing, unexpected = policy.backbone.load_state_dict(backbone_sd, strict=False)
-            print(f"[PortfolioStockScorer] Loaded backbone from single-stock checkpoint "
-                  f"({len(backbone_sd)} keys, missing={len(missing)}, unexpected={len(unexpected)})")
-        print("[PortfolioStockScorer] Actor/critic heads use random init (single-stock format)")
-
-        policy.eval()
-        return policy
-
-    def _load_from_portfolio_checkpoint(self, checkpoint) -> PortfolioActorCritic:
-        """从 Portfolio 自有 checkpoint 格式加载"""
-        state_dim = 30 + 3
-        max_stocks = self.config.portfolio.max_stocks
-
-        policy = PortfolioActorCritic(
-            state_dim=state_dim,
-            max_stocks=max_stocks,
-            hidden_dim=self.config.model.hidden_dim,
-            n_attention_heads=self.config.portfolio.n_attention_heads,
-            n_attention_layers=self.config.portfolio.n_attention_layers,
-            dropout=self.config.model.dropout
-        ).to(self.device)
-
-        policy.load_state_dict(checkpoint['policy_state_dict'])
-        policy.eval()
-        return policy
-
-    def _get_single_stock_state(
-        self,
-        stock_code: str,
-        dataset_type: str = "raw"
-    ) -> np.ndarray:
-        """
-        获取单只股票的状态
-
-        Args:
-            stock_code: 股票代码
-            dataset_type: 数据集类型
-
-        Returns:
-            状态数组
-        """
-        # Preload if not already loaded
-        if not self.data_manager.get_cache_keys():
-            self.data_manager.preload(
-                [(stock_code, dataset_type)],
-                self.seq_length
+            self.model = PortfolioActorCritic(
+                state_dim=state_dim,
+                max_stocks=max_stocks,
+                hidden_dim=hidden_dim,
             )
 
-        # Get latest date index
-        cache = self.data_manager.get_stock_data(stock_code, dataset_type)
-        date_idx = len(cache.df)
+            # Rebuild actor_weight_head to match checkpoint architecture
+            if actor_mid != hidden_dim:
+                self.model.actor_weight_head = torch.nn.Sequential(
+                    torch.nn.Linear(hidden_dim, actor_mid),
+                    torch.nn.ReLU(),
+                    torch.nn.Linear(actor_mid, max_stocks)
+                )
+                logger.info(f"Rebuilt actor_weight_head: {hidden_dim} -> {actor_mid} -> {max_stocks}")
 
-        # Build state (no position, full cash)
-        state = self.state_builder.build_single_stock_state(
-            stock_code=stock_code,
-            date_idx=date_idx,
-            seq_length=self.seq_length,
-            stock_owned=0,
-            balance=100000.0,  # Dummy balance
-            dataset_type=dataset_type
-        )
+            # Load backbone and cross_attention (these should match)
+            if 'backbone' in checkpoint:
+                self.model.backbone.load_state_dict(checkpoint['backbone'], strict=False)
+            if 'cross_attention' in checkpoint:
+                self.model.cross_attention.load_state_dict(checkpoint['cross_attention'], strict=False)
+            if 'actor_weight_head' in checkpoint:
+                self.model.actor_weight_head.load_state_dict(checkpoint['actor_weight_head'], strict=False)
 
-        return state
+            # Try to load critic; if structure mismatches, skip (we use actor for scoring)
+            if 'critic_value_head' in checkpoint:
+                try:
+                    # Rebuild critic head from checkpoint structure
+                    critic_keys = [k for k in checkpoint['critic_value_head'].keys() if k.endswith('.0.weight')]
+                    n_heads = len(critic_keys)
+                    if n_heads > 0:
+                        critic_mid_dim = checkpoint['critic_value_head']['heads.0.0.weight'].shape[0]
+                        # Build matching MultiHeadCritic
+                        class MultiHeadCritic(torch.nn.Module):
+                            def __init__(self, hidden_d, mid_d, n_h):
+                                super().__init__()
+                                self.head_weights = torch.nn.Parameter(torch.ones(n_h) / n_h)
+                                self.heads = torch.nn.ModuleList([
+                                    torch.nn.Sequential(
+                                        torch.nn.Linear(hidden_d, mid_d),
+                                        torch.nn.ReLU(),
+                                        torch.nn.Linear(mid_d, 1)
+                                    ) for _ in range(n_h)
+                                ])
+                            def forward(self, x):
+                                outputs = torch.cat([h(x) for h in self.heads], dim=-1)
+                                weights = torch.softmax(self.head_weights, dim=0)
+                                return outputs * weights.unsqueeze(0)
+                        self.model.critic_value_head = MultiHeadCritic(hidden_dim, critic_mid_dim, n_heads)
+                    self.model.critic_value_head.load_state_dict(checkpoint['critic_value_head'], strict=False)
+                except Exception as e:
+                    logger.warning(f"Critic head load skipped: {e}")
 
-    def score_stocks(
-        self,
-        stock_codes: List[str],
-        dataset_type: str = "raw"
-    ) -> List[Dict]:
-        """
-        对多只股票进行评分
+            # Load cash_logit
+            if 'cash_logit' in checkpoint:
+                cash = checkpoint['cash_logit']
+                if isinstance(cash, torch.Tensor) and cash.dim() >= 1:
+                    # It's the state_dict of nn.Linear -> rebuild
+                    try:
+                        self.model.cash_logit.load_state_dict(cash, strict=False)
+                    except Exception:
+                        pass
 
-        Args:
-            stock_codes: 股票代码列表
-            dataset_type: 数据集类型
+            self.model.to(self.device)
+            self.model.eval()
+            logger.info(f"成功加载模型: {self.model_path} (state_dim={state_dim}, max_stocks={max_stocks})")
+        except Exception as e:
+            logger.error(f"加载模型失败: {e}")
+            raise
+
+    def _fetch_and_prepare_state(self, stock_code: str) -> Optional[np.ndarray]:
+        """Fetch recent market data, add indicators, normalize, and return state array.
 
         Returns:
-            评分结果列表，每项包含:
-                - stock_code: 股票代码
-                - return_prob: 收益概率
-                - uncertainty: 不确定性
-                - composite_score: 综合评分
+            Normalized state array with shape (seq_length, num_features) or None on failure
         """
-        results = []
+        # Fetch recent data — need enough for indicator warmup (e.g. 120 SMA) + seq_length
+        end_date = datetime.now().strftime("%Y%m%d")
+        start_date = (datetime.now() - timedelta(days=400)).strftime("%Y%m%d")
 
-        # Preload all stocks
-        stock_list = [(code, dataset_type) for code in stock_codes]
-        self.data_manager.preload(stock_list, self.seq_length)
+        try:
+            df = self._data_source.fetch_stock_data(
+                symbol=stock_code,
+                start_date=start_date,
+                end_date=end_date,
+                adjust="hfq"
+            )
+        except Exception as e:
+            logger.warning(f"获取 {stock_code} 数据失败: {e}")
+            return None
 
-        with torch.no_grad():
-            for code in stock_codes:
-                try:
-                    # Get state
-                    state = self._get_single_stock_state(code, dataset_type)
+        if df is None or df.empty or len(df) < 30:
+            logger.warning(f"{stock_code} 数据不足（需要至少 {self.seq_length + 30} 行）")
+            return None
 
-                    # Convert to tensor
-                    state_tensor = torch.FloatTensor(state).unsqueeze(0).unsqueeze(0).to(self.device)
-                    # Shape: (1, 1, seq_len, features)
+        # Add technical indicators
+        try:
+            df = self._preprocessor.add_technical_indicators(df, TRAINING_INDICATORS)
+        except Exception as e:
+            logger.warning(f"{stock_code} 添加技术指标失败: {e}")
+            return None
 
-                    # Forward pass (4 returns: weight_logits, value, return_preds, head_values)
-                    weight_logits, value, return_preds, _ = self.policy(state_tensor)
-
-                    # Calculate scores
-                    weights = torch.softmax(weight_logits, dim=-1)
-                    stock_weight = weights[0, 0].item()  # First stock weight
-                    cash_weight = weights[0, -1].item()  # Cash weight
-
-                    # Uncertainty estimation (entropy-based)
-                    entropy = -torch.sum(weights * torch.log(weights + 1e-8), dim=-1)
-                    uncertainty = entropy.item() / np.log(weights.shape[-1])  # Normalized entropy
-
-                    # Return probability (if available)
-                    if return_preds is not None:
-                        # Use first horizon prediction
-                        return_prob = torch.sigmoid(return_preds[0, 0, 0]).item()
+        # For indicators that couldn't be computed (insufficient history),
+        # forward-fill or fill with available data
+        for col in TRAINING_INDICATORS:
+            col_names = [c for c in df.columns if col in c]
+            for c in col_names:
+                if df[c].isna().all():
+                    # Fill with neutral/default values
+                    if 'sma' in c or 'ma' in c:
+                        df[c] = df['收盘'] if '收盘' in df.columns else df.iloc[:, 3]
                     else:
-                        return_prob = stock_weight
+                        df[c] = 0.0
+                elif df[c].isna().any():
+                    df[c] = df[c].ffill().bfill()
 
-                    # Composite score
-                    # Higher weight, lower uncertainty, higher return prob = better
-                    composite_score = (
-                        0.4 * stock_weight +
-                        0.3 * (1 - uncertainty) +  # Inverse uncertainty
-                        0.3 * return_prob
-                    )
+        # Drop rows that still have NaN after fill (should be rare)
+        df = df.dropna()
 
-                    results.append({
-                        'stock_code': code,
-                        'return_prob': float(return_prob),
-                        'uncertainty': float(uncertainty),
-                        'composite_score': float(composite_score),
-                        'stock_weight': float(stock_weight),
-                        'cash_weight': float(cash_weight),
-                        'value_estimate': float(value.item())
-                    })
+        if len(df) < self.seq_length:
+            logger.warning(f"{stock_code} 清洗后数据不足 {self.seq_length} 行")
+            return None
 
-                except Exception as e:
-                    print(f"[PortfolioStockScorer] Error scoring {code}: {e}")
-                    results.append({
-                        'stock_code': code,
-                        'return_prob': 0.0,
-                        'uncertainty': 1.0,
-                        'composite_score': 0.0,
-                        'error': str(e)
-                    })
+        # Drop non-numeric columns
+        feature_cols = [c for c in df.columns if c not in NON_NUMERIC_COLUMNS]
+        df_features = df[feature_cols].select_dtypes(include=[np.number])
 
-        # Sort by composite score descending
-        results.sort(key=lambda x: x['composite_score'], reverse=True)
+        # Take last seq_length rows
+        df_window = df_features.iloc[-self.seq_length:]
 
-        return results
+        # Normalize
+        state = self._normalizer.normalize_array(df_window)
+        return state.astype(np.float32)
 
-    def score_with_perturbation(
-        self,
-        stock_codes: List[str],
-        dataset_type: str = "raw",
-        n_perturbations: int = 10,
-        perturbation_ratio: float = 0.01
-    ) -> List[Dict]:
-        """
-        使用扰动估计不确定性
+    def _estimate_uncertainty(self, state: np.ndarray, num_perturbations: int = 10,
+                              perturbation_ratio: float = 0.02) -> float:
+        """Estimate uncertainty via input perturbation method.
 
-        Args:
-            stock_codes: 股票代码列表
-            dataset_type: 数据集类型
-            n_perturbations: 扰动次数
-            perturbation_ratio: 扰动比例
+        Generates perturbed versions of the input state and measures the
+        variance of the model's actor output across perturbations.
 
         Returns:
-            评分结果列表
+            Uncertainty value in [0, 1]
         """
-        results = []
+        perturbed_states = []
+        for _ in range(num_perturbations):
+            noise = np.random.uniform(-perturbation_ratio, perturbation_ratio, size=state.shape).astype(np.float32)
+            perturbed = state * (1 + noise)
+            perturbed_states.append(perturbed)
 
-        # Preload all stocks
-        stock_list = [(code, dataset_type) for code in stock_codes]
-        self.data_manager.preload(stock_list, self.seq_length)
+        perturbed_tensor = torch.FloatTensor(np.array(perturbed_states)).to(self.device)
+        # Shape: (num_perturbations, seq_length, num_features)
 
+        self.model.eval()
         with torch.no_grad():
-            for code in stock_codes:
-                try:
-                    # Get base state
-                    base_state = self._get_single_stock_state(code, dataset_type)
+            try:
+                all_logits = []
+                for i in range(num_perturbations):
+                    single = perturbed_tensor[i:i+1]
+                    actor_logits, critic_values, cash_logits = self.model(single, torch.tensor([[0]]))
+                    # Use the first logit as a proxy for the stock's predicted return direction
+                    all_logits.append(actor_logits[0, 0].item())
 
-                    # Collect predictions with perturbations
-                    predictions = []
+                actions = np.array(all_logits)
+                action_std = np.std(actions)
+                action_mean = np.abs(np.mean(actions))
 
-                    for _ in range(n_perturbations + 1):
-                        if _ == 0:
-                            # Original state
-                            state = base_state
-                        else:
-                            # Perturbed state
-                            noise = np.random.normal(0, perturbation_ratio, base_state.shape)
-                            state = base_state * (1 + noise)
+                if action_mean > 1e-6:
+                    raw_uncertainty = action_std / action_mean
+                else:
+                    raw_uncertainty = action_std
 
-                        # Convert to tensor
-                        state_tensor = torch.FloatTensor(state).unsqueeze(0).unsqueeze(0).to(self.device)
+                return min(1.0, raw_uncertainty)
+            except Exception as e:
+                logger.warning(f"不确定性估算失败: {e}")
+                return 0.5
 
-                        # Forward pass (4 returns)
-                        weight_logits, _, _, _ = self.policy(state_tensor)
-                        weights = torch.softmax(weight_logits, dim=-1)
-                        stock_weight = weights[0, 0].item()
+    def _predict_return_prob(self, state: np.ndarray) -> float:
+        """Predict the probability of positive future return using the model.
 
-                        predictions.append(stock_weight)
+        Uses the model's critic value head output as a proxy for return prediction.
+        Higher critic values indicate more optimistic outlook.
 
-                    # Calculate statistics
-                    mean_pred = np.mean(predictions)
-                    std_pred = np.std(predictions)
-                    uncertainty = std_pred / (mean_pred + 1e-8) if mean_pred > 0 else std_pred
-
-                    # Composite score
-                    composite_score = mean_pred * (1 - min(uncertainty, 1.0))
-
-                    results.append({
-                        'stock_code': code,
-                        'return_prob': float(mean_pred),
-                        'uncertainty': float(uncertainty),
-                        'composite_score': float(composite_score),
-                        'std': float(std_pred)
-                    })
-
-                except Exception as e:
-                    print(f"[PortfolioStockScorer] Error scoring {code}: {e}")
-                    results.append({
-                        'stock_code': code,
-                        'return_prob': 0.0,
-                        'uncertainty': 1.0,
-                        'composite_score': 0.0,
-                        'error': str(e)
-                    })
-
-        # Sort by composite score
-        results.sort(key=lambda x: x['composite_score'], reverse=True)
-
-        return results
-
-    def get_top_k_stocks(
-        self,
-        stock_codes: List[str],
-        k: int = 5,
-        min_score: float = 0.0
-    ) -> List[Dict]:
+        Returns:
+            return_prob in [0, 1]
         """
-        获取 Top K 股票
+        state_tensor = torch.FloatTensor(state).unsqueeze(0).to(self.device)
+
+        self.model.eval()
+        with torch.no_grad():
+            try:
+                actor_logits, critic_values, cash_logits = self.model(state_tensor, torch.tensor([[0]]))
+
+                # Use the first horizon's critic prediction as return proxy
+                # critic_values shape: (batch, n_horizons)
+                pred_value = float(critic_values[0, 0].cpu().numpy())
+
+                # Map to probability using sigmoid-like normalization
+                # Critic values are typically in range [-2, 2] for normalized returns
+                return_prob = 1.0 / (1.0 + np.exp(-pred_value))
+                return float(np.clip(return_prob, 0.0, 1.0))
+            except Exception as e:
+                logger.warning(f"收益预测失败: {e}")
+                return 0.5
+
+    def score_stocks(self, stock_codes: List[str], seq_length: int = 10) -> List[Dict]:
+        """Score stocks using real market data and model inference.
 
         Args:
             stock_codes: 股票代码列表
-            k: 返回数量
-            min_score: 最小分数阈值
+            seq_length: 序列长度
 
         Returns:
-            Top K 股票列表
+            List of scoring result dicts with scores and interpretation
         """
-        scores = self.score_stocks(stock_codes)
+        if not self.model:
+            raise RuntimeError("模型未加载")
 
-        # Filter by min score
-        filtered = [s for s in scores if s['composite_score'] >= min_score]
+        results = []
+        for idx, code in enumerate(stock_codes):
+            # Fetch data and prepare state
+            state = self._fetch_and_prepare_state(code)
 
-        # Return top k
-        return filtered[:k]
+            if state is None:
+                # Data fetch failed — return explicit error result
+                results.append({
+                    "stock_code": code,
+                    "return_prob": 0.0,
+                    "uncertainty": 1.0,
+                    "composite_score": 0.0,
+                    "rank": 0,
+                    "interpretation": f"无法获取 {code} 的行情数据，请检查股票代码是否正确或稍后重试",
+                    "action_suggestion": "数据获取失败",
+                    "risk_level": "high",
+                    "risk_note": "无法获取数据，无法进行评估",
+                })
+                continue
+
+            # Model inference
+            return_prob = self._predict_return_prob(state)
+
+            # Uncertainty estimation
+            uncertainty = self._estimate_uncertainty(state)
+
+            # Composite score: weighted combination
+            # Higher return_prob and lower uncertainty -> higher score
+            composite_score = 0.6 * return_prob + 0.4 * (1.0 - uncertainty)
+            composite_score = float(np.clip(composite_score, 0.0, 1.0))
+
+            # Generate interpretation
+            interpretation, action_suggestion, risk_level, risk_note = _generate_interpretation(
+                return_prob, uncertainty, composite_score
+            )
+
+            results.append({
+                "stock_code": code,
+                "return_prob": round(return_prob, 4),
+                "uncertainty": round(uncertainty, 4),
+                "composite_score": round(composite_score, 4),
+                "rank": 0,  # Will be set by caller after sorting
+                "interpretation": interpretation,
+                "action_suggestion": action_suggestion,
+                "risk_level": risk_level,
+                "risk_note": risk_note,
+            })
+
+        return results
+
+    def get_model_info(self) -> Dict:
+        return {
+            "model_path": self.model_path,
+            "is_loaded": self.model is not None,
+            "device": str(self.device),
+        }
+
+
+def load_model(model_path: str) -> PortfolioActorCritic:
+    """Load model (compatibility wrapper)."""
+    try:
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
+        state_dim = checkpoint.get('state_dim', 37)
+        max_stocks = checkpoint.get('max_stocks', 10)
+        hidden_dim = checkpoint.get('hidden_dim', 256)
+        model = PortfolioActorCritic(
+            state_dim=state_dim, max_stocks=max_stocks, hidden_dim=hidden_dim,
+        )
+        model.load_checkpoint(model_path)
+        return model
+    except Exception as e:
+        logger.error(f"加载模型失败: {e}")
+        raise

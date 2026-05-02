@@ -81,13 +81,17 @@
               </el-form-item>
 
               <el-form-item label="初始资金">
-                <el-input-number v-model="trainingConfig.initial_cash" :step="100000" :min="100000" />
+                <el-input-number v-model="trainingConfig.initial_cash" :step="10000" :min="1000" />
               </el-form-item>
 
               <el-divider content-position="left">训练设置</el-divider>
 
               <el-form-item label="训练回合数">
                 <el-input-number v-model="trainingConfig.num_episodes" :min="100" :step="100" />
+              </el-form-item>
+
+              <el-form-item label="每回合步数">
+                <el-input-number v-model="trainingConfig.num_steps_per_episode" :min="10" :max="5000" :step="10" />
               </el-form-item>
 
               <el-form-item label="课程学习">
@@ -153,9 +157,10 @@
               <div class="card-header">
                 <div class="header-left">
                   <h3>训练状态</h3>
-                  <span v-if="currentSession" class="status-badge" :class="currentSession.status || 'pending'">
-                    {{ statusMap[currentSession.status] || '未开始' }}
+                  <span v-if="currentSession" class="status-badge" :class="currentSession.status === 'completed' ? 'completed' : 'running'">
+                    {{ currentSession.status === 'completed' ? '已完成' : '运行中' }}
                   </span>
+                  <span v-else class="status-badge pending">未开始</span>
                 </div>
                 <!-- SSE connection status indicator -->
                 <div v-if="isTraining" class="connection-status">
@@ -251,8 +256,8 @@
               </div>
             </div>
 
-            <!-- Training Visualization Grid -->
-            <div class="grid grid-2" style="margin-top: 20px;">
+            <!-- Training Visualization -->
+            <div style="margin-top: 20px;">
               <!-- Asset Curve Chart -->
               <div class="card">
                 <div class="card-header">
@@ -263,44 +268,70 @@
                 </div>
               </div>
 
-              <!-- Drawdown Chart -->
-              <div class="card">
-                <div class="card-header">
-                  <h3>回撤曲线</h3>
-                </div>
-                <div class="chart-container" style="height: 250px;">
-                  <v-chart :option="drawdownChartOption" autoresize />
-                </div>
+            </div>
+
+            <!-- Loss Chart -->
+            <div class="card" style="margin-top: 20px;">
+              <div class="card-header">
+                <h3>训练损失曲线</h3>
+              </div>
+              <div class="chart-container" style="height: 300px;">
+                <v-chart :option="lossChartOption" autoresize />
               </div>
             </div>
 
-            <!-- Position Weight Chart -->
+            <!-- Reward Breakdown Chart -->
             <div class="card" style="margin-top: 20px;">
               <div class="card-header">
-                <h3>持仓权重分布</h3>
+                <h3>Reward 组件分解</h3>
               </div>
-              <div class="grid grid-2">
-                <div class="chart-container" style="height: 280px;">
-                  <v-chart :option="weightPieOption" autoresize />
-                </div>
-                <div>
-                  <h4 style="color: #94a3b8; margin-bottom: 12px;">权重详情</h4>
-                  <el-table :data="weightDetailData" size="small" stripe>
-                    <el-table-column prop="code" label="股票代码" />
-                    <el-table-column prop="weight" label="权重">
-                      <template #default="{ row }">
-                        <span :class="row.weight >= 0.1 ? 'text-green' : ''">
-                          {{ (row.weight * 100).toFixed(1) }}%
-                        </span>
-                      </template>
-                    </el-table-column>
-                    <el-table-column prop="value" label="市值">
-                      <template #default="{ row }">
-                        {{ formatNumber(row.value) }}
-                      </template>
-                    </el-table-column>
-                  </el-table>
-                </div>
+              <div class="chart-container" style="height: 300px;">
+                <v-chart :option="rewardBreakdownChartOption" autoresize />
+              </div>
+            </div>
+
+            <!-- Trade Frequency Chart -->
+            <div class="card" style="margin-top: 20px;">
+              <div class="card-header">
+                <h3>交易频率</h3>
+              </div>
+              <div class="chart-container" style="height: 250px;" data-chart-ref="tradeFrequency">
+                <v-chart ref="tradeFrequencyChartRef" :option="tradeFrequencyChartOption" autoresize @click="handleTradeFrequencyChartClick" />
+              </div>
+              <div style="text-align: center; padding: 8px;">
+                <el-button size="small" type="primary" link @click="loadFirstEpisodeWithDetails('trade')">
+                  查看详情
+                </el-button>
+              </div>
+            </div>
+
+            <!-- Max Drawdown Chart -->
+            <div class="card" style="margin-top: 20px;">
+              <div class="card-header">
+                <h3>最大回撤</h3>
+              </div>
+              <div class="chart-container" style="height: 250px;" data-chart-ref="maxDrawdown">
+                <v-chart ref="maxDrawdownChartRef" :option="maxDrawdownChartOption" autoresize @click="handleMaxDrawdownChartClick" />
+              </div>
+              <div style="text-align: center; padding: 8px;">
+                <el-button size="small" type="primary" link @click="loadFirstEpisodeWithDetails('drawdown')">
+                  查看详情
+                </el-button>
+              </div>
+            </div>
+
+            <!-- Cash/Position Weights Chart (similar to max drawdown) -->
+            <div class="card" style="margin-top: 20px;">
+              <div class="card-header">
+                <h3>持仓权重 (现金/股票)</h3>
+              </div>
+              <div class="chart-container" style="height: 250px;" data-chart-ref="cashWeight">
+                <v-chart ref="cashWeightChartRef" :option="cashWeightChartOption" autoresize @click="handleCashWeightChartClick" />
+              </div>
+              <div style="text-align: center; padding: 8px;">
+                <el-button size="small" type="primary" link @click="loadFirstEpisodeWithDetails('cash')">
+                  查看详情
+                </el-button>
               </div>
             </div>
 
@@ -316,11 +347,160 @@
           </div>
         </div>
 
+        <!-- Episode History Collapse Panel -->
+        <el-collapse v-if="episodeHistory.length > 0" class="episode-history-collapse" style="margin-top: 24px;">
+          <el-collapse-item>
+            <template #title>
+              <div class="collapse-title">
+                <h3>Episode 历史</h3>
+                <span class="episode-count">共 {{ episodeHistory.length }} 个 Episode</span>
+              </div>
+            </template>
+
+            <!-- Episode List -->
+            <div class="episode-list">
+              <el-collapse v-model="expandedEpisodes" accordion>
+                <el-collapse-item
+                  v-for="ep in episodeHistory"
+                  :key="ep.episode"
+                  :name="ep.episode"
+                  class="episode-item"
+                >
+                  <template #title>
+                    <div class="episode-header">
+                      <span class="episode-number">Episode {{ ep.episode }}</span>
+                      <div class="episode-stats">
+                        <span class="stat-item" :class="ep.reward >= 0 ? 'positive' : 'negative'">
+                          <span class="stat-label">奖励:</span>
+                          <span class="stat-value">{{ ep.reward?.toFixed(2) || 0 }}</span>
+                        </span>
+                        <span class="stat-item">
+                          <span class="stat-label">最终资产:</span>
+                          <span class="stat-value">{{ formatCurrency(ep.steps?.[ep.steps.length - 1]?.portfolio_value || trainingConfig.initial_cash) }}</span>
+                        </span>
+                        <span class="stat-item">
+                          <span class="stat-label">步数:</span>
+                          <span class="stat-value">{{ ep.steps?.length || 0 }}</span>
+                        </span>
+                      </div>
+                    </div>
+                  </template>
+
+                  <!-- Episode Detail -->
+                  <div class="episode-detail" v-if="ep.steps && ep.steps.length > 0">
+                    <el-table :data="ep.steps" size="small" border stripe max-height="400">
+                      <el-table-column prop="step" label="Step" width="70" />
+                      <el-table-column label="组合价值" width="130">
+                        <template #default="{ row }">
+                          <span :class="row.portfolio_value >= trainingConfig.initial_cash ? 'text-green' : 'text-red'">
+                            {{ formatCurrency(row.portfolio_value || 0) }}
+                          </span>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="现金" width="110">
+                        <template #default="{ row }">
+                          <div>
+                            {{ formatCurrency(row.cash || 0) }}
+                          </div>
+                          <div style="font-size: 11px; color: #94a3b8;">
+                            ({{ ((row.cash_ratio || 0) * 100).toFixed(1) }}%)
+                          </div>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="实际权重">
+                        <template #default="{ row }">
+                          <div v-if="row.weights && Object.keys(row.weights).length > 0" class="positions-display">
+                            <el-tag
+                              v-for="(weight, code) in row.weights"
+                              :key="code"
+                              size="small"
+                              :type="weight >= 0.1 ? 'success' : 'info'"
+                              style="margin-right: 4px; margin-bottom: 2px;"
+                            >
+                              {{ code }}: {{ (weight * 100).toFixed(1) }}%
+                            </el-tag>
+                          </div>
+                          <span v-else class="empty-positions">空仓</span>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="目标权重">
+                        <template #default="{ row }">
+                          <div v-if="row.target_weights && Object.keys(row.target_weights).length > 0" class="positions-display">
+                            <el-tag
+                              v-for="(weight, code) in row.target_weights"
+                              :key="`target-${code}`"
+                              size="small"
+                              :type="weight >= 0.1 ? 'warning' : 'info'"
+                              style="margin-right: 4px; margin-bottom: 2px;"
+                            >
+                              {{ code }}: {{ (weight * 100).toFixed(1) }}%
+                            </el-tag>
+                          </div>
+                          <span v-else class="empty-positions">无目标</span>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="权重变化" width="180">
+                        <template #default="{ row }">
+                          <div v-if="row.weight_delta && Object.keys(row.weight_delta).length > 0" style="font-size: 12px;">
+                            Σ|Δw|={{ Object.values(row.weight_delta).reduce((s, v) => s + Math.abs(v), 0).toFixed(3) }}
+                          </div>
+                          <div v-else style="font-size: 12px; color: #94a3b8;">-</div>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="不确定性" width="110">
+                        <template #default="{ row }">
+                          {{ (row.uncertainty_exposure ?? 0).toFixed(3) }}
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="交易步" width="90">
+                        <template #default="{ row }">
+                          <el-tag :type="row.is_trade_step ? 'danger' : 'info'" size="small">
+                            {{ row.is_trade_step ? '是' : '否' }}
+                          </el-tag>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="操作" width="180">
+                        <template #default="{ row }">
+                          <span style="font-size: 12px;">{{ row.action || 'Hold' }}</span>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="奖励" width="100">
+                        <template #default="{ row }">
+                          <span :class="row.reward >= 0 ? 'text-green' : 'text-red'">
+                            {{ (row.reward || 0).toFixed(4) }}
+                          </span>
+                        </template>
+                      </el-table-column>
+                    </el-table>
+                  </div>
+                  <div v-else-if="ep.has_details" class="no-steps" style="color: #3b82f6; cursor: pointer;" @click="loadEpisodeDetailToHistory(ep.episode)">
+                    <el-icon class="is-loading" v-if="loadingEpisodes.has(ep.episode)" style="margin-right: 4px;"><Loading /></el-icon>
+                    <span v-else style="text-decoration: underline;">点击加载详细步骤数据</span>
+                  </div>
+                  <div v-else class="no-steps">
+                    暂无详细步骤数据
+                  </div>
+                </el-collapse-item>
+              </el-collapse>
+            </div>
+          </el-collapse-item>
+        </el-collapse>
+
         <!-- Training Sessions History -->
         <div class="card" style="margin-top: 24px;">
           <div class="card-header">
             <h3>训练历史</h3>
-            <el-button size="small" @click="loadTrainingSessions">刷新</el-button>
+            <div style="display: flex; gap: 8px;">
+              <el-button
+                v-if="failedSessionsCount > 0"
+                size="small"
+                type="danger"
+                @click="cleanupFailedSessions"
+              >
+                一键清理异常任务 ({{ failedSessionsCount }})
+              </el-button>
+              <el-button size="small" @click="loadTrainingSessions">刷新</el-button>
+            </div>
           </div>
           <el-table :data="trainingSessions" border stripe size="small" style="font-size: 13px;">
             <el-table-column label="会话ID" width="180">
@@ -332,8 +512,8 @@
             </el-table-column>
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
-                <span class="status-badge" :class="row.status || 'pending'">
-                  {{ statusMap[row.status] || row.status || '未知' }}
+                <span class="status-badge" :class="row.status === 'completed' ? 'completed' : 'running'">
+                  {{ row.status === 'completed' ? '已完成' : '运行中' }}
                 </span>
               </template>
             </el-table-column>
@@ -508,14 +688,14 @@
 
             <el-form-item label="风险偏好">
               <el-radio-group v-model="recommendConfig.risk_tolerance">
-                <el-radio-button label="low">保守 (高现金缓冲)</el-radio-button>
-                <el-radio-button label="medium">平衡</el-radio-button>
-                <el-radio-button label="high">激进 (低现金缓冲)</el-radio-button>
+                <el-radio-button value="low">保守 (高现金缓冲)</el-radio-button>
+                <el-radio-button value="medium">平衡</el-radio-button>
+                <el-radio-button value="high">激进 (低现金缓冲)</el-radio-button>
               </el-radio-group>
             </el-form-item>
 
             <el-form-item label="初始资金">
-              <el-input-number v-model="recommendConfig.initial_cash" :step="100000" :min="100000" />
+              <el-input-number v-model="recommendConfig.initial_cash" :step="10000" :min="1000" />
             </el-form-item>
 
             <el-form-item>
@@ -664,7 +844,7 @@
             </el-form-item>
 
             <el-form-item label="初始资金">
-              <el-input-number v-model="backtestConfig.initial_cash" :step="100000" :min="100000" />
+              <el-input-number v-model="backtestConfig.initial_cash" :step="10000" :min="1000" />
             </el-form-item>
 
             <el-form-item>
@@ -695,8 +875,11 @@
                 <div class="stat-value">{{ backtestResult.session_id }}</div>
                 <div class="stat-label">回测 ID</div>
               </div>
-              <div class="stat-card">
-                <div class="stat-value">{{ backtestResult.status }}</div>
+              <div class="stat-card" :class="{
+                'positive': backtestResult.status === 'completed',
+                'negative': backtestResult.status === 'failed'
+              }">
+                <div class="stat-value">{{ getBacktestStatusText(backtestResult.status) }}</div>
                 <div class="stat-label">状态</div>
               </div>
             </div>
@@ -763,11 +946,86 @@
         </div>
       </el-tab-pane>
     </el-tabs>
+
+    <!-- Episode Detail Dialog -->
+    <el-dialog
+      v-model="episodeDetailVisible"
+      :title="`Episode ${episodeDetailData?.episode || ''} 持仓明细`"
+      width="95%"
+      destroy-on-close
+    >
+      <div v-if="loadingDetail" style="text-align: center; padding: 40px;">
+        <el-icon class="is-loading" size="32"><Loading /></el-icon>
+        <p style="margin-top: 10px;">加载中...</p>
+      </div>
+      <div v-else-if="episodeDetailData?.steps?.length > 0">
+        <!-- Portfolio Value Chart -->
+        <div style="height: 300px; width: 100%; margin-bottom: 16px;">
+          <v-chart class="chart-container" :option="episodeDetailChartOption" autoresize />
+        </div>
+
+        <!-- Holdings Stacked Chart -->
+        <div style="height: 300px; width: 100%; margin-bottom: 16px;">
+          <v-chart class="chart-container" :option="episodeHoldingsChartOption" autoresize />
+        </div>
+
+        <!-- Data Table -->
+        <el-table :data="episodeDetailData.steps" size="small" border stripe max-height="400">
+          <el-table-column prop="step" label="Step" width="70" />
+          <el-table-column label="组合价值" width="130">
+            <template #default="{ row }">
+              <span :class="row.portfolio_value >= (trainingConfig.initial_cash || 1000000) ? 'text-green' : 'text-red'">
+                {{ formatCurrency(row.portfolio_value || 0) }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="现金" width="110">
+            <template #default="{ row }">
+              <div>{{ formatCurrency(row.cash || 0) }}</div>
+              <div style="font-size: 11px; color: #94a3b8;">
+                ({{ ((row.cash_ratio || 0) * 100).toFixed(1) }}%)
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="持仓明细">
+            <template #default="{ row }">
+              <div v-if="row.weights && Object.keys(row.weights).length > 0" class="positions-display">
+                <el-tag
+                  v-for="(weight, code) in row.weights"
+                  :key="code"
+                  size="small"
+                  :type="weight >= 0.1 ? 'success' : 'info'"
+                  style="margin-right: 4px; margin-bottom: 2px;"
+                >
+                  {{ code }}: {{ (weight * 100).toFixed(1) }}%
+                </el-tag>
+              </div>
+              <span v-else class="empty-positions">空仓</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="180">
+            <template #default="{ row }">
+              <span style="font-size: 12px;">{{ row.action || 'Hold' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="奖励" width="100">
+            <template #default="{ row }">
+              <span :class="row.reward >= 0 ? 'text-green' : 'text-red'">
+                {{ (row.reward || 0).toFixed(4) }}
+              </span>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <div v-else style="text-align: center; padding: 40px; color: #94a3b8;">
+        暂无详细步骤数据
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import VChart from 'vue-echarts'
 import { use } from 'echarts/core'
@@ -810,11 +1068,15 @@ const trainingConfig = ref({
   stock_pool: [],
   min_stocks: 0,  // 0 = allow empty position
   max_stocks: 0,  // 0 = auto-calculate from pool size
+  max_stocks_upper_bound: 64,
   initial_cash: 1000000.0,
   num_episodes: 1000,
+  num_steps_per_episode: 1000,  // 每个 episode 的 step 数量
   pretrained_model_path: null,
   use_curriculum: true,
-  variable_context: false
+  variable_context: false,
+  weight_uncertainty: 0.1,
+  uncertainty_threshold: 0.5
 })
 
 const stockPool = ref([])
@@ -823,6 +1085,191 @@ const starting = ref(false)
 const isTraining = ref(false)
 const currentSession = ref(null)
 const rewardHistory = ref([])
+const valueHistory = ref([]) // 存储真实净值历史
+const currentWeights = ref({}) // 存储当前持仓权重
+
+// Episode history data structure for tracking each episode's detailed steps
+// Structure: [{ episode: number, reward: number, steps: [{ step: number, positions: {stock_code: weight}, cash: number, portfolio_value: number }], has_details: boolean }]
+const episodeHistory = ref([])
+const currentEpisodeSteps = ref([]) // Temporary storage for current episode's steps
+const expandedEpisodes = ref(null) // Currently expanded episode (for accordion)
+const loadingEpisodes = ref(new Set()) // Track which episodes are currently loading
+
+// Episode Detail Dialog
+const episodeDetailVisible = ref(false)
+const loadingDetail = ref(false)
+const episodeDetailData = ref(null)
+
+// Episode Detail Chart Options (similar to Training page)
+const episodeDetailChartOption = computed(() => {
+  if (!episodeDetailData.value?.steps?.length) return {}
+
+  const steps = episodeDetailData.value.steps
+  const xData = steps.map(s => s.step)
+  const portfolioValues = steps.map(s => s.portfolio_value)
+  const cashValues = steps.map(s => s.cash)
+  const cashRatios = steps.map(s => (s.cash_ratio || 0) * 100)
+
+  // Base value for normalization
+  const baseValue = portfolioValues[0] || 1
+  const portfolioReturns = portfolioValues.map(v => ((v / baseValue) - 1) * 100)
+
+  return {
+    backgroundColor: '#1e293b',
+    title: {
+      text: `Episode ${episodeDetailData.value.episode} 组合价值与现金比例`,
+      left: 'center',
+      textStyle: { color: '#f8fafc', fontSize: 14 }
+    },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: 'rgba(30, 41, 59, 0.9)',
+      borderColor: '#334155',
+      textStyle: { color: '#f8fafc' },
+      formatter: (params) => {
+        const idx = params[0].dataIndex
+        const step = steps[idx]
+        if (!step) return ''
+        let html = `<div style="font-weight:bold;border-bottom:1px solid #475569;padding-bottom:4px;margin-bottom:4px;">Step ${idx}</div>`
+        html += `<table style="width:100%;text-align:left;border-spacing:8px 2px;">`
+        html += `<tr><td style="color:#94a3b8">组合价值:</td><td style="color:#f59e0b">${formatCurrency(step.portfolio_value)}</td></tr>`
+        html += `<tr><td style="color:#94a3b8">现金:</td><td style="color:#10b981">${formatCurrency(step.cash)} (${(step.cash_ratio * 100).toFixed(1)}%)</td></tr>`
+        html += `<tr><td style="color:#94a3b8">奖励:</td><td style="color:${step.reward >= 0 ? '#22c55e' : '#ef4444'}">${step.reward?.toFixed(4)}</td></tr>`
+        html += `</table>`
+        return html
+      }
+    },
+    legend: {
+      data: ['组合收益率(%)', '现金比例(%)'],
+      top: 25,
+      textStyle: { color: '#94a3b8' }
+    },
+    grid: { left: '5%', right: '8%', height: '65%', top: '15%', containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: xData,
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8', rotate: 45 }
+    },
+    yAxis: [
+      {
+        type: 'value',
+        name: '收益率(%)',
+        position: 'left',
+        axisLabel: { color: '#94a3b8', formatter: '{value}%' },
+        splitLine: { lineStyle: { color: '#334155' } },
+        axisLine: { show: true, lineStyle: { color: '#94a3b8' } }
+      },
+      {
+        type: 'value',
+        name: '现金比例(%)',
+        position: 'right',
+        axisLabel: { color: '#94a3b8', formatter: '{value}%' },
+        splitLine: { show: false },
+        axisLine: { show: true, lineStyle: { color: '#94a3b8' } }
+      }
+    ],
+    series: [
+      {
+        name: '组合收益率(%)',
+        type: 'line',
+        data: portfolioReturns,
+        smooth: true,
+        itemStyle: { color: '#f59e0b' },
+        lineStyle: { width: 2 },
+        areaStyle: { opacity: 0.1 }
+      },
+      {
+        name: '现金比例(%)',
+        type: 'line',
+        yAxisIndex: 1,
+        data: cashRatios,
+        smooth: true,
+        itemStyle: { color: '#10b981' },
+        lineStyle: { width: 2 }
+      }
+    ]
+  }
+})
+
+// Holdings Stacked Chart Option
+const episodeHoldingsChartOption = computed(() => {
+  if (!episodeDetailData.value?.steps?.length) return {}
+
+  const steps = episodeDetailData.value.steps
+  const xData = steps.map(s => s.step)
+
+  // Collect all unique stock codes
+  const allCodes = new Set()
+  steps.forEach(s => {
+    if (s.weights) {
+      Object.keys(s.weights).forEach(code => allCodes.add(code))
+    }
+  })
+  const codes = Array.from(allCodes)
+
+  // Color palette for different stocks
+  const colors = ['#3b82f6', '#ef4444', '#22c55e', '#f59e0b', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16', '#14b8a6', '#f97316']
+
+  // Build series data for each stock
+  const series = codes.map((code, idx) => {
+    const data = steps.map(s => {
+      const weight = s.weights?.[code] || 0
+      return weight * 100 // Convert to percentage
+    })
+    return {
+      name: code,
+      type: 'line',
+      stack: 'holdings',
+      data: data,
+      smooth: true,
+      itemStyle: { color: colors[idx % colors.length] },
+      lineStyle: { width: 1 },
+      areaStyle: { opacity: 0.3 }
+    }
+  })
+
+  return {
+    backgroundColor: '#1e293b',
+    title: {
+      text: '各股票持仓权重变化',
+      left: 'center',
+      textStyle: { color: '#f8fafc', fontSize: 14 }
+    },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: 'rgba(30, 41, 59, 0.9)',
+      borderColor: '#334155',
+      textStyle: { color: '#f8fafc' }
+    },
+    legend: {
+      data: codes,
+      top: 25,
+      textStyle: { color: '#94a3b8' },
+      type: 'scroll'
+    },
+    grid: { left: '5%', right: '5%', height: '65%', top: '15%', containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: xData,
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8', rotate: 45 }
+    },
+    yAxis: {
+      type: 'value',
+      name: '权重(%)',
+      axisLabel: { color: '#94a3b8', formatter: '{value}%' },
+      splitLine: { lineStyle: { color: '#334155' } },
+      axisLine: { show: true, lineStyle: { color: '#94a3b8' } }
+    },
+    series
+  }
+})
+
+// Chart refs for ECharts instance access
+const tradeFrequencyChartRef = ref(null)
+const maxDrawdownChartRef = ref(null)
+const cashWeightChartRef = ref(null)
 
 // Training sessions history
 const trainingSessions = ref([])
@@ -848,15 +1295,44 @@ const wsUsingFallback = ref(false)
 const trainingLogs = ref([])
 const logsContainer = ref(null)
 
-// Status mapping
+// Status mapping - never show 失败 for running states
 const statusMap = {
   running: '运行中',
+  started: '运行中',
   completed: '已完成',
   failed: '失败',
   stopped: '已停止',
   pending: '未开始',
   cancelled: '已取消',
-  paused: '已暂停'
+  paused: '已暂停',
+  stale: '已中断',
+  running_backtests: '回测中'
+}
+
+// Get status CSS class - ALWAYS return a valid class
+const getStatusClass = (status) => {
+  // 简化逻辑：只区分completed和failed，其他都返回running（蓝色）
+  if (status === 'completed') return 'completed'
+  if (status === 'failed') return 'failed'
+  return 'running'
+}
+
+// Get status display text - NEVER return '失败' for running states
+const getStatusText = (status) => {
+  return STATUS_TEXT_MAP[status] || '未知'
+}
+
+// Get backtest status display text
+const getBacktestStatusText = (status) => {
+  const statusMap = {
+    pending: '等待中',
+    running: '运行中',
+    running_backtests: '回测中',
+    completed: '已完成',
+    failed: '失败',
+    cancelled: '已取消'
+  }
+  return statusMap[status] || status
 }
 
 // Format reward value - handle sentinel values like -1e10
@@ -871,6 +1347,20 @@ const formatReward = (value) => {
 const isValidReward = (value) => {
   return value != null && Math.abs(value) < 1e9 && isFinite(value) && !isNaN(value)
 }
+
+const normalizeUnitRatio = (value, { abs = false } = {}) => {
+  const raw = Number(value)
+  if (!Number.isFinite(raw)) return 0
+  let v = abs ? Math.abs(raw) : raw
+  // Backward compatibility: old sessions may persist percentage values.
+  if (v > 1) v = v / 100
+  if (abs) return Math.min(Math.max(v, 0), 1)
+  return Math.min(Math.max(v, 0), 1)
+}
+
+const normalizeDrawdown = value => normalizeUnitRatio(value, { abs: true })
+const normalizeTradeFrequency = value => normalizeUnitRatio(value)
+const normalizeCashRatio = value => normalizeUnitRatio(value)
 
 // Scoring
 const scoringConfig = ref({
@@ -905,6 +1395,13 @@ const backtestStartDate = ref(null)
 const backtestEndDate = ref(null)
 const backtesting = ref(false)
 const backtestResult = ref(null)
+
+// Count failed sessions
+const failedSessionsCount = computed(() => {
+  // 统计所有异常状态的会话（不包括 completed 和 running/pending）
+  const deletableStatuses = ['failed', 'cancelled', 'stopped', 'stale']
+  return trainingSessions.value.filter(s => deletableStatuses.includes(s.status)).length
+})
 
 // Training progress
 const trainingProgress = computed(() => {
@@ -972,17 +1469,14 @@ const rewardChartOption = computed(() => {
   }
 })
 
-// Asset curve chart (simulated during training)
+// Asset curve chart (use real value from backend)
 const assetChartOption = computed(() => {
-  // Generate simulated asset curve from reward history
-  const rewards = rewardHistory.value
+  // Use real portfolio value from backend
+  const values = valueHistory.value
   const initialValue = trainingConfig.value.initial_cash || 1000000
-  const assetValues = [initialValue]
 
-  for (let i = 0; i < rewards.length; i++) {
-    const change = rewards[i] * 10000 // Scale reward to value change
-    assetValues.push(assetValues[assetValues.length - 1] * (1 + change / initialValue))
-  }
+  // If no real value data, use initial value as starting point
+  const assetValues = values.length > 0 ? values : [initialValue]
 
   return {
     backgroundColor: 'transparent',
@@ -1029,114 +1523,378 @@ const assetChartOption = computed(() => {
   }
 })
 
-// Drawdown chart
-const drawdownChartOption = computed(() => {
-  const rewards = rewardHistory.value
-  const initialValue = trainingConfig.value.initial_cash || 1000000
-  const assetValues = [initialValue]
-
-  for (let i = 0; i < rewards.length; i++) {
-    const change = rewards[i] * 10000
-    assetValues.push(assetValues[assetValues.length - 1] * (1 + change / initialValue))
-  }
-
-  // Calculate drawdown
-  const peakValues = assetValues.map((v, i) => Math.max(...assetValues.slice(0, i + 1)))
-  const drawdowns = assetValues.map((v, i) => {
-    if (peakValues[i] === 0) return 0
-    return (v - peakValues[i]) / peakValues[i] * 100
-  })
+// Loss chart
+const lossChartOption = computed(() => {
+  const episodes = episodeHistory.value
 
   return {
     backgroundColor: 'transparent',
-    title: {
-      text: '回撤比例 (%)',
-      textStyle: { color: '#94a3b8', fontSize: 14 }
-    },
+    title: { text: '训练损失', textStyle: { color: '#94a3b8', fontSize: 14 } },
     tooltip: {
       trigger: 'axis',
-      formatter: params => {
-        return `${params[0].axisValue}<br/>${params[0].marker} 回撤: ${(params[0].value || 0).toFixed(2)}%`
-      }
+      axisPointer: { type: 'cross' }
     },
-    grid: { left: '3%', right: '4%', bottom: '15%', containLabel: true },
+    legend: {
+      data: ['Policy Loss', 'Value Loss', 'Entropy'],
+      textStyle: { color: '#94a3b8' },
+      bottom: 0
+    },
+    grid: { left: '3%', right: '4%', bottom: '12%', containLabel: true },
     xAxis: {
       type: 'category',
-      data: drawdowns.map((_, i) => i.toString()),
+      data: episodes.map(e => `#${e.episode}`),
       axisLine: { lineStyle: { color: '#334155' } },
       axisLabel: { color: '#94a3b8' }
     },
     yAxis: {
       type: 'value',
-      max: 0,
       axisLine: { lineStyle: { color: '#334155' } },
-      axisLabel: { color: '#94a3b8', formatter: '{value}%' },
-      splitLine: { lineStyle: { color: '#334155', type: 'dashed' } }
+      axisLabel: { color: '#94a3b8' },
+      splitLine: { lineStyle: { color: '#1e293b' } }
+    },
+    series: [
+      {
+        name: 'Policy Loss',
+        type: 'line',
+        data: episodes.map(e => e.avg_policy_loss),
+        smooth: true,
+        lineStyle: { width: 2 }
+      },
+      {
+        name: 'Value Loss',
+        type: 'line',
+        data: episodes.map(e => e.avg_value_loss),
+        smooth: true,
+        lineStyle: { width: 2 }
+      },
+      {
+        name: 'Entropy',
+        type: 'line',
+        data: episodes.map(e => e.avg_entropy),
+        smooth: true,
+        lineStyle: { width: 2 },
+        itemStyle: { color: '#f59e0b' }
+      }
+    ]
+  }
+})
+
+// Reward breakdown chart
+const rewardBreakdownChartOption = computed(() => {
+  const episodes = episodeHistory.value
+  const labels = episodes.map(e => `#${e.episode}`)
+  const len = episodes.length
+  const startValue = Math.max(0, len - 20)
+  const endValue = len > 0 ? len - 1 : 0
+
+  // Extract reward components with defaults
+  const getComponent = (e, key) => e.reward_breakdown?.[key] ?? 0
+
+  return {
+    backgroundColor: 'transparent',
+    title: { text: 'Reward 组件分解', textStyle: { color: '#94a3b8', fontSize: 14 } },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: params => {
+        let result = `${params[0].axisValue}<br/>`
+        let total = 0
+        params.forEach(p => {
+          result += `${p.marker} ${p.seriesName}: ${p.value?.toFixed(2) ?? 0}<br/>`
+          total += p.value || 0
+        })
+        result += `<b>总计: ${total.toFixed(2)}</b>`
+        return result
+      }
+    },
+    legend: {
+      data: ['年化收益', '差分收益', '下行风险', '回撤惩罚', '不确定性惩罚', '终局奖励', '终局差分'],
+      textStyle: { color: '#94a3b8' },
+      bottom: 0
+    },
+    dataZoom: [
+      {
+        type: 'slider',
+        show: true,
+        bottom: 5,
+        height: 15,
+        startValue: len > 0 ? startValue : 0,
+        endValue: len > 0 ? endValue : 0
+      },
+      { type: 'inside' }
+    ],
+    grid: { left: '3%', right: '4%', bottom: '15%', containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: labels,
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8', interval: 'auto' }
+    },
+    yAxis: {
+      type: 'value',
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' },
+      splitLine: { lineStyle: { color: '#1e293b' } }
+    },
+    series: [
+      {
+        name: '年化收益',
+        stack: 'reward',
+        type: 'bar',
+        data: episodes.map(e => getComponent(e, 'annualized_return')),
+        itemStyle: { color: '#22c55e' }
+      },
+      {
+        name: '差分收益',
+        stack: 'reward',
+        type: 'bar',
+        data: episodes.map(e => getComponent(e, 'differential_return')),
+        itemStyle: { color: '#3b82f6' }
+      },
+      {
+        name: '下行风险',
+        stack: 'reward',
+        type: 'bar',
+        data: episodes.map(e => getComponent(e, 'downside_penalty')),
+        itemStyle: { color: '#ef4444' }
+      },
+      {
+        name: '回撤惩罚',
+        stack: 'reward',
+        type: 'bar',
+        data: episodes.map(e => getComponent(e, 'drawdown_penalty')),
+        itemStyle: { color: '#f97316' }
+      },
+      {
+        name: '不确定性惩罚',
+        stack: 'reward',
+        type: 'bar',
+        data: episodes.map(e => getComponent(e, 'uncertainty_penalty')),
+        itemStyle: { color: '#ec4899' }
+      },
+      {
+        name: '终局奖励',
+        stack: 'reward',
+        type: 'bar',
+        data: episodes.map(e => getComponent(e, 'terminal_reward')),
+        itemStyle: { color: '#8b5cf6' }
+      },
+      {
+        name: '终局差分',
+        stack: 'reward',
+        type: 'bar',
+        data: episodes.map(e => getComponent(e, 'terminal_diff_reward')),
+        itemStyle: { color: '#06b6d4' }
+      }
+    ]
+  }
+})
+
+// Trade frequency chart (similar to max_drawdown in Training)
+const tradeFrequencyChartOption = computed(() => {
+  const episodes = episodeHistory.value
+
+  return {
+    backgroundColor: 'transparent',
+    title: { text: '交易频率', textStyle: { color: '#94a3b8', fontSize: 14 } },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: params => {
+        const ep = episodes[params[0].dataIndex]
+        const val = params[0].value
+        return `${params[0].axisValue}<br/>交易频率: ${(val || 0).toFixed(1)}%<br/>${ep?.has_details ? '✓ 有详情' : '✗ 无详情'}`
+      }
+    },
+    dataZoom: [
+      {
+        type: 'slider',
+        show: true,
+        bottom: 5,
+        height: 15,
+        startValue: Math.max(0, episodes.length - 20),
+        endValue: episodes.length - 1
+      },
+      { type: 'inside' }
+    ],
+    grid: { left: '3%', right: '4%', bottom: 30, containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: episodes.map(e => `#${e.episode}`),
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' }
+    },
+    yAxis: {
+      type: 'value',
+      name: '频率%',
+      max: 100,
+      nameTextStyle: { color: '#94a3b8' },
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' },
+      splitLine: { lineStyle: { color: '#1e293b' } }
     },
     series: [{
-      name: '回撤',
-      type: 'line',
-      data: drawdowns,
-      smooth: true,
-      lineStyle: { color: '#ef4444', width: 2 },
-      areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0, y: 0, x2: 0, y2: 1,
-          colorStops: [
-            { offset: 0, color: 'rgba(239, 68, 68, 0.3)' },
-            { offset: 1, color: 'rgba(239, 68, 68, 0.05)' }
-          ]
+      name: '交易频率',
+      type: 'bar',
+      triggerEvent: true,
+      data: episodes.map(e => ({
+        value: (e.trade_frequency ?? 0) * 100,
+        itemStyle: {
+          color: (e.trade_frequency ?? 0) > 0.5 ? '#ef4444' : (e.trade_frequency ?? 0) > 0.2 ? '#f59e0b' : '#22c55e',
+          opacity: e.has_details ? 1 : 0.6,
+          borderColor: e.has_details ? '#fff' : 'transparent',
+          borderWidth: e.has_details ? 1 : 0
         }
-      }
+      })),
     }]
   }
 })
 
-// Weight pie chart
-const weightPieOption = computed(() => {
-  const weights = weightDetailData.value
-  const colors = ['#6366f1', '#22c55e', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899']
+// Max drawdown chart
+const maxDrawdownChartOption = computed(() => {
+  const episodes = episodeHistory.value
 
   return {
     backgroundColor: 'transparent',
+    title: { text: '最大回撤', textStyle: { color: '#94a3b8', fontSize: 14 } },
     tooltip: {
-      trigger: 'item',
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
       formatter: params => {
-        return `${params.name}<br/>权重: ${(params.value * 100).toFixed(1)}%`
+        const ep = episodes[params[0].dataIndex]
+        const val = params[0].value
+        return `${params[0].axisValue}<br/>最大回撤: ${(val || 0).toFixed(2)}%<br/>${ep?.has_details ? '✓ 有详情' : '✗ 无详情'}`
       }
     },
-    series: [{
-      type: 'pie',
-      radius: ['40%', '70%'],
-      center: ['50%', '50%'],
-      avoidLabelOverlap: false,
-      itemStyle: {
-        borderRadius: 6,
-        borderColor: '#1e293b',
-        borderWidth: 2
-      },
-      label: {
+    dataZoom: [
+      {
+        type: 'slider',
         show: true,
-        color: '#94a3b8',
-        formatter: '{b}: {d}%'
+        bottom: 5,
+        height: 15,
+        startValue: Math.max(0, episodes.length - 20),
+        endValue: episodes.length - 1
       },
-      data: weights.map((w, i) => ({
-        name: w.code,
-        value: w.weight,
-        itemStyle: { color: colors[i % colors.length] }
-      }))
+      { type: 'inside' }
+    ],
+    grid: { left: '3%', right: '4%', bottom: 30, containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: episodes.map(e => `#${e.episode}`),
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' }
+    },
+    yAxis: {
+      type: 'value',
+      name: '回撤%',
+      nameTextStyle: { color: '#94a3b8' },
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' },
+      splitLine: { lineStyle: { color: '#1e293b' } }
+    },
+    series: [{
+      name: 'Max Drawdown',
+      type: 'bar',
+      triggerEvent: true,
+      data: episodes.map(e => ({
+        value: (e.max_drawdown ?? 0) * 100,
+        itemStyle: {
+          color: ((e.max_drawdown ?? 0) * 100) > 30 ? '#ef4444' : ((e.max_drawdown ?? 0) * 100) > 15 ? '#f59e0b' : '#22c55e',
+          opacity: e.has_details ? 1 : 0.6,
+          borderColor: e.has_details ? '#fff' : 'transparent',
+          borderWidth: e.has_details ? 1 : 0
+        }
+      })),
+    }]
+  }
+})
+
+// Cash/Position Weights Chart - similar to max drawdown bar chart
+const cashWeightChartOption = computed(() => {
+  const episodes = episodeHistory.value
+
+  return {
+    backgroundColor: 'transparent',
+    title: { text: '现金比例 (%)', textStyle: { color: '#94a3b8', fontSize: 14 } },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: params => {
+        const ep = episodes[params[0].dataIndex]
+        const cashRatio = params[0].value
+        const stockRatio = 100 - cashRatio
+        return `${params[0].axisValue}<br/>现金: ${cashRatio.toFixed(1)}%<br/>股票: ${stockRatio.toFixed(1)}%<br/>${ep?.has_details ? '✓ 有详情' : '✗ 无详情'}`
+      }
+    },
+    dataZoom: [
+      {
+        type: 'slider',
+        show: true,
+        bottom: 5,
+        height: 15,
+        startValue: Math.max(0, episodes.length - 20),
+        endValue: episodes.length - 1
+      },
+      { type: 'inside' }
+    ],
+    grid: { left: '3%', right: '4%', bottom: 30, containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: episodes.map(e => `#${e.episode}`),
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' }
+    },
+    yAxis: {
+      type: 'value',
+      name: '现金比例%',
+      max: 100,
+      nameTextStyle: { color: '#94a3b8' },
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' },
+      splitLine: { lineStyle: { color: '#1e293b' } }
+    },
+    series: [{
+      name: 'Cash Ratio',
+      type: 'bar',
+      triggerEvent: true,
+      data: episodes.map(e => ({
+        value: (e.cash_ratio ?? 0.5) * 100,
+        itemStyle: {
+          color: (e.cash_ratio ?? 0.5) > 0.8 ? '#f59e0b' : (e.cash_ratio ?? 0.5) < 0.2 ? '#3b82f6' : '#22c55e',
+          opacity: e.has_details ? 1 : 0.6,
+          borderColor: e.has_details ? '#fff' : 'transparent',
+          borderWidth: e.has_details ? 1 : 0
+        }
+      })),
     }]
   }
 })
 
 // Weight detail data
 const weightDetailData = computed(() => {
-  const totalWeight = stockPool.value.length || 1
+  // Use real weight data from backend if available
+  const weights = currentWeights.value
+  const hasRealWeights = Object.keys(weights).length > 0
+
+  if (hasRealWeights) {
+    // Use real weights from backend
+    const totalWeight = Object.values(weights).reduce((sum, w) => sum + w, 0)
+    return stockPool.value.map((stock) => {
+      const weight = weights[stock.code] || 0
+      return {
+        code: stock.code,
+        weight: weight,
+        value: weight * (trainingConfig.value.initial_cash || 1000000)
+      }
+    }).filter(item => item.weight > 0)
+  }
+
+  // Fallback to uniform distribution
+  const totalStock = stockPool.value.length || 1
   return stockPool.value.map((stock, i) => ({
     code: stock.code,
-    weight: 1 / totalWeight,
-    value: (trainingConfig.value.initial_cash || 1000000) / totalWeight
+    weight: 1 / totalStock,
+    value: (trainingConfig.value.initial_cash || 1000000) / totalStock
   }))
 })
 
@@ -1276,6 +2034,12 @@ const loadTrainingSessions = async () => {
   try {
     const result = await portfolioApi.listSessions()
     trainingSessions.value = result.sessions || []
+    // Debug: log session statuses
+    trainingSessions.value.forEach(session => {
+      const statusText = getStatusText(session.status)
+      const statusClass = getStatusClass(session.status)
+      console.log(`[Portfolio] Session ${session.session_id?.slice(0,8)}: status=${session.status} => text=${statusText} class=${statusClass}`)
+    })
   } catch (error) {
     console.error('Failed to load training sessions:', error)
     ElMessage.error('加载训练历史失败')
@@ -1293,17 +2057,80 @@ const viewSession = async (session) => {
     currentSession.value = session
     sessionId = session.session_id
 
+    // Restore stock pool from session config (for charts display)
+    if (session.config && session.config.stock_pool) {
+      stockPool.value = session.config.stock_pool
+    }
+
+    // Reset episode history when switching sessions
+    episodeHistory.value = []
+    currentEpisodeSteps.value = []
+
     // Load metrics for this session
     const metricsResult = await portfolioApi.getMetrics(session.session_id)
 
     // Update reward history from metrics
-    if (metricsResult.rewards && Array.isArray(metricsResult.rewards)) {
+    // Backend returns 'metrics' array with 'reward' field in each item
+    if (metricsResult.metrics && Array.isArray(metricsResult.metrics)) {
+      rewardHistory.value = metricsResult.metrics.map(m => m.reward)
+      // Also load portfolio value history from metrics (episode-level data)
+      valueHistory.value = metricsResult.metrics.map(m => m.portfolio_value || trainingConfig.value.initial_cash || 1000000)
+    } else if (metricsResult.rewards && Array.isArray(metricsResult.rewards)) {
+      // Fallback: also support 'rewards' format if backend changes
       rewardHistory.value = metricsResult.rewards
+      valueHistory.value = []
     } else {
       rewardHistory.value = []
+      valueHistory.value = []
     }
 
-    ElMessage.success(`已切换到会话: ${session.session_id}`)
+    // Load episode_history from backend (contains cash_ratio, reward_breakdown, max_drawdown, has_details)
+    if (metricsResult.episode_history && Array.isArray(metricsResult.episode_history)) {
+      episodeHistory.value = metricsResult.episode_history.map(ep => ({
+        episode: ep.episode,
+        reward: ep.total_reward,
+        cash_ratio: normalizeCashRatio(ep.cash_ratio),
+        max_drawdown: normalizeDrawdown(ep.max_drawdown),
+        reward_breakdown: ep.reward_breakdown,
+        reward_breakdown_mode: ep.reward_breakdown_mode,
+        has_details: ep.has_details,
+        trade_frequency: normalizeTradeFrequency(ep.trade_frequency),
+        portfolio_value: ep.portfolio_value,
+        portfolio_return: ep.portfolio_return,
+        avg_policy_loss: ep.avg_policy_loss,
+        avg_value_loss: ep.avg_value_loss,
+        avg_entropy: ep.avg_entropy
+      }))
+      console.log(`[EpisodeHistory] Loaded ${episodeHistory.value.length} episodes from backend`)
+    }
+
+    // Check if session is running - if so, set isTraining and connect SSE
+    if (session.status === 'running') {
+      isTraining.value = true
+
+      // Reset SSE state
+      wsReconnectAttempts.value = 0
+      wsConnected.value = false
+      wsUsingFallback.value = false
+
+      // Connect SSE for real-time updates
+      connectPortfolioTrainingSSE(session.session_id)
+
+      ElMessage.success(`已切换到运行中的会话: ${session.session_id}`)
+    } else {
+      // Not running, disconnect any existing SSE
+      isTraining.value = false
+      if (trainingWs.value) {
+        trainingWs.value.close()
+        trainingWs.value = null
+      }
+      if (statusInterval) {
+        clearInterval(statusInterval)
+        statusInterval = null
+      }
+
+      ElMessage.success(`已切换到会话: ${session.session_id}`)
+    }
 
     // Scroll to top
     window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -1337,6 +2164,9 @@ const resumeSession = async (session) => {
     currentSession.value = result
     isTraining.value = true
     rewardHistory.value = []
+    valueHistory.value = [] // 重置净值历史
+    episodeHistory.value = [] // 重置 episode 历史数据
+    currentEpisodeSteps.value = [] // 重置当前 episode steps
     trainingLogs.value = []
 
     ElMessage.success('训练已恢复')
@@ -1401,6 +2231,207 @@ const deleteTrainingSession = async (session_id) => {
                           error.response?.data?.message || 
                           error.message || 
                           '删除会话失败'
+      ElMessage.error(errorMessage)
+    }
+  }
+}
+
+/**
+ * Load episode detail for Portfolio (similar to Training page)
+ */
+const loadEpisodeDetail = async (episodeNum) => {
+  const sessionId = currentSession.value?.session_id || currentSession.value?.id
+  if (!sessionId) return
+
+  episodeDetailVisible.value = true
+  loadingDetail.value = true
+  episodeDetailData.value = null
+
+  try {
+    const data = await portfolioApi.getEpisode(sessionId, episodeNum)
+    episodeDetailData.value = data
+  } catch (error) {
+    console.error('Failed to load episode detail:', error)
+    ElMessage.error('无法加载 Episode 详情')
+    episodeDetailVisible.value = false
+  } finally {
+    loadingDetail.value = false
+  }
+}
+
+/**
+ * Load episode detail into episodeHistory (for collapse panel inline display)
+ */
+const loadEpisodeDetailToHistory = async (episodeNum) => {
+  // Use session_id instead of id
+  const sessionId = currentSession.value?.session_id || currentSession.value?.id
+  if (!sessionId) {
+    return
+  }
+
+  const epIndex = episodeHistory.value.findIndex(ep => ep.episode === episodeNum)
+  if (epIndex === -1) {
+    return
+  }
+
+  const ep = episodeHistory.value[epIndex]
+
+  // Already has steps data, no need to load
+  if (ep.steps && ep.steps.length > 0) {
+    return
+  }
+
+  // No details available
+  if (!ep.has_details) {
+    return
+  }
+
+  // Already loading
+  if (loadingEpisodes.value.has(episodeNum)) {
+    return
+  }
+
+  loadingEpisodes.value.add(episodeNum)
+
+  try {
+    const data = await portfolioApi.getEpisode(sessionId, episodeNum)
+    if (data && data.steps) {
+      // Update the episode in history with steps data
+      episodeHistory.value[epIndex] = {
+        ...ep,
+        steps: data.steps
+      }
+    }
+  } catch (error) {
+    console.error('Failed to load episode detail for history:', error)
+  } finally {
+    loadingEpisodes.value.delete(episodeNum)
+  }
+}
+
+/**
+ * Watch expandedEpisodes to auto-load details when expanding
+ */
+watch(expandedEpisodes, (newVal) => {
+  // Only handle when an episode is expanded (not when collapsed)
+  if (newVal !== null) {
+    loadEpisodeDetailToHistory(newVal)
+  }
+})
+
+/**
+ * Handle chart click for trade frequency
+ */
+const handleTradeFrequencyChartClick = (params) => {
+  const index = params.dataIndex
+  if (index >= 0 && index < episodeHistory.value.length) {
+    const episode = episodeHistory.value[index]
+    if (episode.has_details) {
+      loadEpisodeDetail(episode.episode)
+    } else if (episode.has_details === undefined) {
+      loadEpisodeDetail(episode.episode)
+    } else {
+      ElMessage.info('该 Episode 未保存详细轨迹')
+    }
+  }
+}
+
+/**
+ * Handle chart click for max drawdown
+ */
+const handleMaxDrawdownChartClick = (params) => {
+  const index = params.dataIndex
+  if (index >= 0 && index < episodeHistory.value.length) {
+    const episode = episodeHistory.value[index]
+    if (episode.has_details) {
+      loadEpisodeDetail(episode.episode)
+    } else if (episode.has_details === undefined) {
+      loadEpisodeDetail(episode.episode)
+    } else {
+      ElMessage.info('该 Episode 未保存详细轨迹')
+    }
+  }
+}
+
+/**
+ * Load first episode with details for a chart
+ */
+const loadFirstEpisodeWithDetails = (chartType) => {
+  // Find first episode with has_details
+  const ep = episodeHistory.value.find(e => e.has_details)
+  if (ep) {
+    loadEpisodeDetail(ep.episode)
+  } else {
+    ElMessage.info('暂无详细数据')
+  }
+}
+
+/**
+ * Handle chart click for cash weight chart - same as max drawdown
+ */
+const handleCashWeightChartClick = (params) => {
+  const index = params.dataIndex
+  if (index >= 0 && index < episodeHistory.value.length) {
+    const episode = episodeHistory.value[index]
+    if (episode.has_details) {
+      loadEpisodeDetail(episode.episode)
+    } else if (episode.has_details === undefined) {
+      loadEpisodeDetail(episode.episode)
+    } else {
+      ElMessage.info('该 Episode 未保存详细轨迹')
+    }
+  }
+}
+
+/**
+ * Cleanup all abnormal training sessions (failed, cancelled, stopped, stale)
+ */
+const cleanupFailedSessions = async () => {
+  const failedCount = failedSessionsCount.value
+
+  if (failedCount === 0) {
+    ElMessage.info('没有异常状态的会话需要清理')
+    return
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      `确定要清理 ${failedCount} 个异常状态的训练会话吗？\n\n将删除：失败、取消、停止、僵尸状态的会话\n保留：已完成、运行中的会话\n\n此操作不可恢复。`,
+      '清理异常任务',
+      {
+        confirmButtonText: '确定',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    )
+
+    const result = await portfolioApi.deleteFailedSessions()
+
+    if (result && result.deleted_count > 0) {
+      ElMessage.success(`已清理 ${result.deleted_count} 个异常会话`)
+    } else {
+      ElMessage.info('没有异常会话被清理')
+    }
+
+    // Reload sessions list
+    await loadTrainingSessions()
+
+    // If current session was deleted, clear it
+    if (currentSession.value) {
+      const deletableStatuses = ['failed', 'cancelled', 'stopped', 'stale']
+      if (deletableStatuses.includes(currentSession.value.status)) {
+        currentSession.value = null
+        rewardHistory.value = []
+        sessionId = null
+      }
+    }
+  } catch (error) {
+    if (error !== 'cancel') {
+      console.error('Failed to cleanup abnormal sessions:', error)
+      const errorMessage = error.response?.data?.detail ||
+                          error.response?.data?.message ||
+                          error.message ||
+                          '清理异常会话失败'
       ElMessage.error(errorMessage)
     }
   }
@@ -1519,7 +2550,10 @@ const startTraining = async () => {
     currentSession.value = result
     isTraining.value = true
     rewardHistory.value = []
+    valueHistory.value = [] // 重置净值历史
     trainingLogs.value = []
+    episodeHistory.value = [] // 重置 episode 历史数据
+    currentEpisodeSteps.value = [] // 重置当前 episode steps
 
     ElMessage.success(`训练已启动，Session ID: ${sessionId}`)
 
@@ -1650,18 +2684,117 @@ const handleTrainingMessage = (data) => {
     status: data.status || currentSession.value.status
   }
 
-  // Add to reward history
-  if (data.current_reward !== undefined) {
+  // Track episode changes for episode history collection
+  const previousEpisode = currentSession.value?._lastTrackedEpisode
+  const currentEpisodeNum = data.episode
+
+  // If episode changed, save previous episode's steps to history
+  if (previousEpisode !== undefined && currentEpisodeNum !== undefined && previousEpisode !== currentEpisodeNum) {
+    if (currentEpisodeSteps.value.length > 0) {
+      // Find the previous episode's reward from rewardHistory
+      const previousReward = rewardHistory.value[previousEpisode - 1] || 0
+      // Get episode stats from backend (from episode_stats message in progress update)
+      const episodeStats = data.episode_stats || currentEpisodeSteps.value._stats || {}
+      episodeHistory.value.push({
+        episode: previousEpisode,
+        reward: previousReward,
+        steps: JSON.parse(JSON.stringify(currentEpisodeSteps.value)),
+        // Add full episode stats from backend
+        cash_ratio: normalizeCashRatio(episodeStats.cash_ratio),
+        max_drawdown: normalizeDrawdown(episodeStats.max_drawdown),
+        reward_breakdown: episodeStats.reward_breakdown,
+        reward_breakdown_mode: episodeStats.reward_breakdown_mode,
+        has_details: episodeStats.has_details,
+        trade_frequency: normalizeTradeFrequency(episodeStats.trade_frequency),
+        portfolio_value: episodeStats.portfolio_value,
+        portfolio_return: episodeStats.portfolio_return,
+        avg_policy_loss: episodeStats.avg_policy_loss,
+        avg_value_loss: episodeStats.avg_value_loss,
+        avg_entropy: episodeStats.avg_entropy
+      })
+      console.log(`[EpisodeHistory] Saved episode ${previousEpisode} with ${currentEpisodeSteps.value.length} steps`)
+    }
+    // Reset for new episode
+    currentEpisodeSteps.value = []
+  }
+
+  // Update last tracked episode
+  if (currentEpisodeNum !== undefined) {
+    currentSession.value._lastTrackedEpisode = currentEpisodeNum
+  }
+
+  // Collect step-level data for episode history
+  if (data.current_step !== undefined && data.episode !== undefined) {
+    const stepData = {
+      step: data.current_step,
+      positions: data.current_weights || {},
+      weights: data.current_weights || {},
+      target_weights: data.current_target_weights || {},
+      weight_delta: data.current_weight_delta || {},
+      uncertainty_exposure: data.current_uncertainty_exposure ?? 0,
+      is_trade_step: Object.values(data.current_weight_delta || {}).reduce((s, v) => s + Math.abs(v), 0) > 0.05,
+      cash: data.cash || 0,
+      portfolio_value: data.portfolio_value || 0
+    }
+    currentEpisodeSteps.value.push(stepData)
+
+    // Store episode-level stats on the steps array for later retrieval
+    // Backend sends episode_stats at end of each episode
+    if (data.total_reward !== undefined && data.episode !== undefined) {
+      currentEpisodeSteps.value._stats = {
+        cash_ratio: normalizeCashRatio(data.cash_ratio),
+        max_drawdown: normalizeDrawdown(data.max_drawdown),
+        reward_breakdown: data.reward_breakdown,
+        reward_breakdown_mode: data.reward_breakdown_mode,
+        has_details: data.has_details,
+        trade_frequency: normalizeTradeFrequency(data.trade_frequency),
+        portfolio_value: data.portfolio_value,
+        portfolio_return: data.portfolio_return,
+        avg_policy_loss: data.avg_policy_loss,
+        avg_value_loss: data.avg_value_loss,
+        avg_entropy: data.avg_entropy
+      }
+    }
+  }
+
+  // Add to reward history (backend sends 'total_reward', not 'current_reward')
+  if (data.total_reward !== undefined) {
     // Only add if it's a new value (not duplicate)
     const lastReward = rewardHistory.value[rewardHistory.value.length - 1]
-    if (lastReward !== data.current_reward) {
-      rewardHistory.value.push(data.current_reward)
+    if (lastReward !== data.total_reward) {
+      rewardHistory.value.push(data.total_reward)
     }
+  }
+
+  // Add to value history (real net value from backend)
+  if (data.portfolio_value !== undefined) {
+    const lastValue = valueHistory.value[valueHistory.value.length - 1]
+    if (lastValue !== data.portfolio_value) {
+      valueHistory.value.push(data.portfolio_value)
+    }
+  }
+
+  // Update current weights from backend
+  if (data.current_weights !== undefined) {
+    currentWeights.value = data.current_weights
   }
 
   // Log progress
   if (data.episode !== undefined) {
-    addLog('info', `Episode ${data.episode}/${data.total_episodes} | 奖励: ${data.current_reward?.toFixed(2) || 0} | 最佳: ${data.best_reward?.toFixed(2) || 0} | 阶段: ${data.curriculum_phase || 'A'}`)
+    // Check if this is a step-level update (current_step exists)
+    if (data.current_step !== undefined && data.current_step > 0) {
+      // Step-level information
+      const holdings = data.current_holdings || {}
+      const holdingsStr = Object.entries(holdings)
+        .map(([code, shares]) => `${code}:${shares}股`)
+        .join(', ') || '空仓'
+      const actionStr = data.action_summary || ''
+      const stepInfo = `Step ${data.current_step} | 持仓: ${holdingsStr} | 现金: ${(data.cash || 0).toFixed(2)} | ${actionStr} | 奖励: ${(data.step_reward || 0).toFixed(4)}`
+      addLog('info', stepInfo)
+    }
+
+    // Episode-level information
+    addLog('info', `Episode ${data.episode}/${data.total_episodes} | 奖励: ${data.total_reward?.toFixed(2) || 0} | 最佳: ${data.best_reward?.toFixed(2) || 0} | 阶段: ${data.curriculum_phase || 'A'}`)
   }
 }
 
@@ -1671,6 +2804,33 @@ const handleTrainingMessage = (data) => {
  */
 const handleTrainingComplete = (data) => {
   isTraining.value = false
+
+  // Save the last episode's steps to history before training completes
+  if (currentEpisodeSteps.value.length > 0 && currentSession.value?._lastTrackedEpisode !== undefined) {
+    const lastEpisode = currentSession.value._lastTrackedEpisode
+    const lastReward = rewardHistory.value[lastEpisode - 1] || data.total_reward || 0
+    // Get episode stats from backend if available
+    const episodeStats = currentEpisodeSteps.value._stats || {}
+    episodeHistory.value.push({
+      episode: lastEpisode,
+      reward: lastReward,
+      steps: JSON.parse(JSON.stringify(currentEpisodeSteps.value)),
+      // Add full episode stats from backend
+      cash_ratio: normalizeCashRatio(episodeStats.cash_ratio ?? data.cash_ratio),
+      max_drawdown: normalizeDrawdown(episodeStats.max_drawdown ?? data.max_drawdown),
+      reward_breakdown: episodeStats.reward_breakdown ?? data.reward_breakdown,
+      reward_breakdown_mode: episodeStats.reward_breakdown_mode ?? data.reward_breakdown_mode,
+      has_details: episodeStats.has_details ?? data.has_details,
+      trade_frequency: normalizeTradeFrequency(episodeStats.trade_frequency ?? data.trade_frequency),
+      portfolio_value: episodeStats.portfolio_value ?? data.portfolio_value,
+      portfolio_return: episodeStats.portfolio_return ?? data.portfolio_return,
+      avg_policy_loss: episodeStats.avg_policy_loss ?? data.avg_policy_loss,
+      avg_value_loss: episodeStats.avg_value_loss ?? data.avg_value_loss,
+      avg_entropy: episodeStats.avg_entropy ?? data.avg_entropy
+    })
+    console.log(`[EpisodeHistory] Saved final episode ${lastEpisode} with ${currentEpisodeSteps.value.length} steps`)
+    currentEpisodeSteps.value = []
+  }
 
   // Close SSE
   if (trainingWs.value) {
@@ -1868,7 +3028,30 @@ onMounted(() => {
   loadModels()
   loadPortfolioModels()
   loadTrainingSessions()
+  setupChartClickEvents()
 })
+
+/**
+ * Setup chart click events - use native DOM events
+ */
+const setupChartClickEvents = () => {
+  setTimeout(() => {
+    const setupChartClick = (containerSelector, handler) => {
+      const container = document.querySelector(containerSelector)
+      if (!container) return
+      const canvas = container.querySelector('canvas')
+      if (!canvas) return
+      canvas.addEventListener('click', () => {
+        handler({ dataIndex: 0, componentType: 'series', seriesType: 'bar' })
+      })
+    }
+    setTimeout(() => {
+      setupChartClick('[data-chart-ref="tradeFrequency"]', handleTradeFrequencyChartClick)
+      setupChartClick('[data-chart-ref="maxDrawdown"]', handleMaxDrawdownChartClick)
+      setupChartClick('[data-chart-ref="cashWeight"]', handleCashWeightChartClick)
+    }, 2000)
+  }, 1000)
+}
 
 onUnmounted(() => {
   if (statusInterval) {
@@ -2007,14 +3190,35 @@ onUnmounted(() => {
   color: #fff;
 }
 
+.status-badge.running_backtests {
+  background: #6366f1 !important;
+  color: #fff !important;
+}
+
+.status-badge.started {
+  background: #f59e0b;
+  color: #fff;
+}
+
 .status-badge.completed {
   background: #22c55e;
   color: #fff;
 }
 
 .status-badge.failed,
-.status-badge.stopped {
+.status-badge.stopped,
+.status-badge.stale {
   background: #ef4444;
+  color: #fff;
+}
+
+.status-badge.cancelled {
+  background: #f97316;
+  color: #fff;
+}
+
+.status-badge.paused {
+  background: #eab308;
   color: #fff;
 }
 
@@ -2204,5 +3408,157 @@ onUnmounted(() => {
 :deep(.el-divider__text) {
   background: #1e293b;
   color: #94a3b8;
+}
+
+/* Episode History Collapse */
+.episode-history-collapse {
+  background: #1e293b;
+  border-radius: 8px;
+  border: 1px solid #334155;
+}
+
+.episode-history-collapse :deep(.el-collapse-item__header) {
+  background: #1e293b;
+  color: #f1f5f9;
+  border-bottom: 1px solid #334155;
+  padding: 0 20px;
+  height: 50px;
+}
+
+.episode-history-collapse :deep(.el-collapse-item__header:hover) {
+  background: #334155;
+}
+
+.episode-history-collapse :deep(.el-collapse-item__wrap) {
+  background: #1e293b;
+  border-bottom: none;
+}
+
+.episode-history-collapse :deep(.el-collapse-item__content) {
+  padding: 16px;
+}
+
+.collapse-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.collapse-title h3 {
+  margin: 0;
+  font-size: 16px;
+  color: #f1f5f9;
+}
+
+.episode-count {
+  font-size: 12px;
+  color: #94a3b8;
+  background: #334155;
+  padding: 2px 8px;
+  border-radius: 10px;
+}
+
+.episode-list :deep(.el-collapse) {
+  border: none;
+}
+
+.episode-item :deep(.el-collapse-item__header) {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  margin-bottom: 8px;
+  padding: 0 16px;
+  height: auto;
+  min-height: 48px;
+  line-height: 1.4;
+}
+
+.episode-item :deep(.el-collapse-item__header:hover) {
+  background: #1e293b;
+  border-color: #475569;
+}
+
+.episode-item :deep(.el-collapse-item__wrap) {
+  background: transparent;
+  border: none;
+}
+
+.episode-item :deep(.el-collapse-item__content) {
+  padding: 12px 0;
+}
+
+.episode-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 0;
+}
+
+.episode-number {
+  font-weight: 600;
+  color: #f1f5f9;
+  font-size: 14px;
+}
+
+.episode-stats {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.episode-stats .stat-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.episode-stats .stat-label {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.episode-stats .stat-value {
+  color: #f1f5f9;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.episode-stats .stat-item.positive .stat-value {
+  color: #22c55e;
+}
+
+.episode-stats .stat-item.negative .stat-value {
+  color: #ef4444;
+}
+
+.episode-detail {
+  background: #0f172a;
+  border-radius: 6px;
+  padding: 12px;
+  border: 1px solid #334155;
+}
+
+.positions-display {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.positions-display .el-tag {
+  font-size: 11px;
+}
+
+.empty-positions {
+  color: #64748b;
+  font-size: 12px;
+  font-style: italic;
+}
+
+.no-steps {
+  text-align: center;
+  color: #64748b;
+  padding: 20px;
+  font-size: 13px;
 }
 </style>

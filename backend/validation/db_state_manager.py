@@ -17,8 +17,8 @@ from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger(__name__)
 
-# 环境变量控制是否启用 JSON 回退（默认禁用）
-ENABLE_JSON_FALLBACK = os.getenv("ENABLE_JSON_STATE_FALLBACK", "false").lower() in ("true", "1", "yes")
+# 环境变量控制是否启用 JSON 回退（默认启用）
+ENABLE_JSON_FALLBACK = os.getenv("ENABLE_JSON_STATE_FALLBACK", "true").lower() in ("true", "1", "yes")
 
 # 延迟导入数据库模块
 try:

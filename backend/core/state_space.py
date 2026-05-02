@@ -347,7 +347,7 @@ class ActionSpaceConfig:
     """
 
     # Dead zone threshold - actions within this range are treated as "hold"
-    HOLD_THRESHOLD: float = 0.20
+    HOLD_THRESHOLD: float = 0.05
 
     # Ignore tiny same-direction deltas to reduce over-trading.
     MIN_EFFECTIVE_DELTA: float = 0.10

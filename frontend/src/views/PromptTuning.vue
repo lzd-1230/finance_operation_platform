@@ -205,7 +205,7 @@
                   <el-table-column prop="test_case.label" label="标签" width="100" />
                   <el-table-column prop="status" label="状态" width="80">
                     <template #default="{ row }">
-                      <el-tag size="small" :type="row.status === 'completed' ? 'success' : 'danger'">
+                      <el-tag size="small" :type="getBacktestStatusType(row.status)">
                         {{ getBacktestStatusText(row.status) }}
                       </el-tag>
                     </template>
@@ -287,29 +287,10 @@
           <div class="card-header">
             <span>调优配置</span>
             <div class="config-actions">
-              <el-select
-                v-model="selectedPreset"
-                placeholder="选择配置预设"
-                clearable
-                @change="applyConfigPreset"
-                style="width: 200px; margin-right: 12px"
-              >
-                <el-option
-                  v-for="preset in tuningPresets"
-                  :key="preset.id"
-                  :label="preset.name"
-                  :value="preset.id"
-                >
-                  <span style="display: flex; align-items: center; gap: 8px">
-                    <span>{{ preset.icon }}</span>
-                    <span>{{ preset.name }}</span>
-                  </span>
-                </el-option>
-              </el-select>
               <el-button v-if="!isRunning" type="primary" @click="startTuning" :loading="isStarting">
                 开始调优
               </el-button>
-              <el-button v-else type="danger" @click="stopTuning">
+              <el-button v-else type="danger" @click="stopTuning" :loading="isStopping">
                 停止调优
               </el-button>
             </div>
@@ -429,8 +410,8 @@
 
           <el-form-item label="Judge 来源">
             <el-radio-group v-model="configForm.judgeSource">
-              <el-radio label="profile">复用已有 Profile</el-radio>
-              <el-radio label="custom">自定义配置</el-radio>
+              <el-radio value="profile">复用已有 Profile</el-radio>
+              <el-radio value="custom">自定义配置</el-radio>
             </el-radio-group>
           </el-form-item>
 
@@ -485,7 +466,7 @@
           <el-row :gutter="20">
             <el-col :span="8">
               <el-form-item label="最大轮数">
-                <el-input-number v-model="configForm.maxRounds" :min="1" :max="10000" />
+                <el-input-number v-model="configForm.maxRounds" :min="1" :max="100" />
               </el-form-item>
             </el-col>
             <el-col :span="8">
@@ -496,6 +477,12 @@
             <el-col :span="8">
               <el-form-item label="初始资金">
                 <el-input-number v-model="configForm.initialBalance" :min="10000" :step="10000" />
+              </el-form-item>
+            </el-col>
+            <el-col :span="8">
+              <el-form-item label="回滚阈值">
+                <el-input-number v-model="configForm.rollbackThreshold" :min="1" :max="20" />
+                <div class="form-tip">连续下降N轮后回滚到最佳Prompt</div>
               </el-form-item>
             </el-col>
           </el-row>
@@ -622,7 +609,7 @@
             <el-timeline-item
               v-for="(round, idx) in currentSession.rounds"
               :key="idx"
-              :type="round.status === 'completed' ? 'success' : (round.status === 'running_backtests' ? 'primary' : 'info')"
+              :type="round.status === 'completed' ? 'success' : (round.status === 'running' || round.status === 'running_backtests' ? 'primary' : 'info')"
               :timestamp="`第 ${idx + 1} 轮`"
               placement="top"
               :class="{ 'active-round': idx === currentSession.current_round, 'current-running': round.status === 'running_backtests' || round.status === 'judging' }"
@@ -650,21 +637,251 @@
                   </el-collapse>
                 </div>
 
-                <!-- Judge 分析内容 -->
-                <div v-if="round.judge_analysis" class="judge-analysis-section">
-                  <el-divider content-position="left">Judge 评价</el-divider>
-                  <div class="judge-analysis-text">
-                    {{ round.judge_analysis }}
-                  </div>
+                <!-- Judge 分析内容 - 默认折叠 -->
+                <div v-if="round.judge_analysis || round.status === 'judging' || (round.judge_tool_calls?.length > 0) || (round.judge_case_analyses?.length > 0) || (round.judge_tool_timeline?.length > 0)" class="judge-analysis-section">
+                  <el-collapse v-model="activeRoundDetails">
+                    <el-collapse-item :name="`judge-${idx}`">
+                      <template #title>
+                        <span class="collapse-title">
+                          <el-icon><ChatDotRound /></el-icon>
+                          Judge 评价
+                        </span>
+                      </template>
+                      <div v-if="round.judge_analysis" class="judge-analysis-text">
+                        {{ round.judge_analysis }}
+                      </div>
+                      <div v-else-if="round.status === 'judging'" class="judge-analysis-pending">
+                        Judge 正在分析中，工具调用记录会实时显示在下方。
+                      </div>
+
+                      <div v-if="round.judge_case_analyses?.length > 0" class="judge-case-analyses-inline">
+                        <div class="judge-tool-calls-inline-header">
+                          <span>分用例缺陷总结</span>
+                          <el-tag type="warning" size="small">{{ round.judge_case_analyses.length }} 条</el-tag>
+                        </div>
+                        <el-table :data="round.judge_case_analyses" size="small" stripe>
+                          <el-table-column label="#" width="56">
+                            <template #default="{ row }">
+                              {{ (row.case_index ?? 0) + 1 }}
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="用例" width="200">
+                            <template #default="{ row }">
+                              <div>{{ row.stock_code || '-' }}</div>
+                              <div class="case-meta-text">{{ row.case_label || '-' }}</div>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="状态" width="90">
+                            <template #default="{ row }">
+                              <el-tag
+                                :type="row.status === 'completed' ? 'success' : 'primary'"
+                                size="small"
+                              >
+                                {{ row.status === 'completed' ? '成功' : '运行中' }}
+                              </el-tag>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="严重度/置信度" width="130">
+                            <template #default="{ row }">
+                              <div>{{ row.case_summary?.severity || '-' }}</div>
+                              <div class="case-meta-text">{{ formatCaseConfidence(row.case_summary) }}</div>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="主要缺陷" min-width="260">
+                            <template #default="{ row }">
+                              <div class="case-summary-text">
+                                <div
+                                  v-for="(line, lineIdx) in formatCaseSummaryLines(row.case_summary?.main_defects, row.analysis || '-')"
+                                  :key="`defect-${lineIdx}`"
+                                  class="case-summary-line"
+                                >
+                                  <template v-for="(seg, segIdx) in splitStateSegments(line)" :key="`defect-${lineIdx}-${segIdx}`">
+                                    <span v-if="seg.type === 'state'" class="state-chip">{{ seg.text }}</span>
+                                    <span v-else>{{ seg.text }}</span>
+                                  </template>
+                                </div>
+                              </div>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="修复方向" min-width="240">
+                            <template #default="{ row }">
+                              <div class="case-summary-text">
+                                <div
+                                  v-for="(line, lineIdx) in formatCaseSummaryLines(row.case_summary?.fix_directions, '-')"
+                                  :key="`fix-${lineIdx}`"
+                                  class="case-summary-line"
+                                >
+                                  <template v-for="(seg, segIdx) in splitStateSegments(line)" :key="`fix-${lineIdx}-${segIdx}`">
+                                    <span v-if="seg.type === 'state'" class="state-chip">{{ seg.text }}</span>
+                                    <span v-else>{{ seg.text }}</span>
+                                  </template>
+                                </div>
+                              </div>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="函数调用" min-width="280">
+                            <template #default="{ row }">
+                              <div v-if="Array.isArray(row.judge_tool_calls) && row.judge_tool_calls.length > 0" class="case-tool-call-list">
+                                <div
+                                  v-for="(callItem, callIdx) in row.judge_tool_calls"
+                                  :key="`case-tool-${row.case_index}-${callIdx}`"
+                                  class="case-tool-call-line"
+                                >
+                                  <el-tag type="primary" size="small">{{ formatToolName(callItem.tool) }}</el-tag>
+                                  <span
+                                    v-if="formatImportantToolArguments(callItem.arguments)"
+                                    class="case-tool-args"
+                                  >
+                                    {{ formatImportantToolArguments(callItem.arguments) }}
+                                  </span>
+                                </div>
+                              </div>
+                              <span v-else>-</span>
+                            </template>
+                          </el-table-column>
+                        </el-table>
+                      </div>
+
+                      <div v-if="round.judge_tool_calls?.length > 0" class="judge-tool-calls-inline">
+                        <div class="judge-tool-calls-inline-header">
+                          <span>工具调用记录</span>
+                          <el-tag type="success" size="small">{{ round.judge_tool_calls.length }} 次</el-tag>
+                          <el-tag
+                            v-if="round.judge_tool_calls_summary"
+                            type="info"
+                            size="small"
+                          >
+                            成功 {{ round.judge_tool_calls_summary.success_calls }} / 失败 {{ round.judge_tool_calls_summary.failed_calls }}
+                          </el-tag>
+                          <el-tag
+                            v-if="resolveStepDetailsReason(round)"
+                            :type="resolveStepDetailsReason(round) === 'called' ? 'success' : 'warning'"
+                            size="small"
+                          >
+                            step详情: {{ formatStepDetailsReason(resolveStepDetailsReason(round)) }}
+                          </el-tag>
+                        </div>
+                        <el-table :data="round.judge_tool_calls" size="small" stripe>
+                          <el-table-column label="#" width="56">
+                            <template #default="{ $index }">
+                              {{ $index + 1 }}
+                            </template>
+                          </el-table-column>
+                          <el-table-column prop="tool" label="工具名称" width="180">
+                            <template #default="{ row }">
+                              <el-tag type="primary" size="small">{{ formatToolName(row.tool) }}</el-tag>
+                            </template>
+                          </el-table-column>
+                          <el-table-column prop="arguments" label="调用参数" min-width="220">
+                            <template #default="{ row }">
+                              <div class="tool-arguments">{{ formatToolArguments(row.arguments) }}</div>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="结果摘要" min-width="260">
+                            <template #default="{ row }">
+                              <div class="tool-result-summary" :class="{ error: row.has_error }">
+                                {{ formatToolResultSummary(row) }}
+                              </div>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="状态" width="84">
+                            <template #default="{ row }">
+                              <el-tag :type="row.has_error ? 'danger' : 'success'" size="small">
+                                {{ row.has_error ? '失败' : '成功' }}
+                              </el-tag>
+                            </template>
+                          </el-table-column>
+                          <el-table-column prop="timestamp" label="时间" width="170">
+                            <template #default="{ row }">
+                              {{ formatDateTime(row.timestamp) }}
+                            </template>
+                          </el-table-column>
+                        </el-table>
+                      </div>
+
+                      <div v-if="round.judge_tool_timeline?.length > 0" class="judge-tool-calls-inline">
+                        <div class="judge-tool-calls-inline-header">
+                          <span>函数调用时间线</span>
+                          <el-tag type="info" size="small">{{ round.judge_tool_timeline.length }} 条</el-tag>
+                        </div>
+                        <el-table :data="round.judge_tool_timeline" size="small" stripe>
+                          <el-table-column prop="type" label="阶段" width="130">
+                            <template #default="{ row }">
+                              <el-tag size="small" :type="timelineType(row.type)">
+                                {{ formatTimelineType(row.type) }}
+                              </el-tag>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="迭代" width="80">
+                            <template #default="{ row }">
+                              {{ row.iteration ?? '-' }}
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="内容" min-width="360">
+                            <template #default="{ row }">
+                              <div v-if="row.type === 'intent'" class="tool-result-summary">
+                                {{ row.assistant_pre_tool_text || '模型未输出可见文本，直接发起 function call。' }}
+                              </div>
+                              <div v-else-if="row.type === 'tool_call'" class="tool-result-summary" :class="{ error: row.has_error }">
+                                {{ formatToolName(row.tool) }} | {{ formatToolResultSummary(row) }}
+                              </div>
+                              <div v-else-if="row.type === 'tool_calls_complete'" class="tool-result-summary">
+                                {{ formatDecisionSummary(row.decision_summary) }}
+                              </div>
+                              <div v-else class="tool-result-summary">
+                                {{ row.type || '-' }}
+                              </div>
+                            </template>
+                          </el-table-column>
+                          <el-table-column label="时间" width="170">
+                            <template #default="{ row }">
+                              {{ formatDateTime(row.timestamp) }}
+                            </template>
+                          </el-table-column>
+                        </el-table>
+                      </div>
+                    </el-collapse-item>
+                  </el-collapse>
                 </div>
 
-                <!-- Prompt Diff 对比 -->
+                <!-- Prompt Diff 对比 - 默认折叠 -->
                 <div v-if="round.judge_suggested_prompt" class="prompt-diff-section">
-                  <el-divider content-position="left">Prompt 变更</el-divider>
-                  <el-collapse>
-                    <el-collapse-item title="查看 Prompt 变更详情" name="prompt-diff">
-                      <!-- 对比视图 -->
-                      <div class="prompt-diff-container">
+                  <el-collapse v-model="activeRoundDetails">
+                    <el-collapse-item :name="`prompt-${idx}`">
+                      <template #title>
+                        <span class="collapse-title">
+                          <el-icon><Document /></el-icon>
+                          Prompt 变更
+                        </span>
+                      </template>
+                        <!-- Git Diff 风格的统一视图 -->
+                        <div v-if="idx > 0 && round.system_prompt" class="git-diff-view">
+                    <div class="diff-header">
+                      <span class="diff-title">Prompt Diff (第 {{ idx }} 轮 → 第 {{ idx + 1 }} 轮)</span>
+                      <div class="diff-stats">
+                        <span class="stat-item added">
+                          <el-icon><Plus /></el-icon> +{{ getRoundDiff(idx).added.length }}
+                        </span>
+                        <span class="stat-item removed">
+                          <el-icon><Minus /></el-icon> -{{ getRoundDiff(idx).removed.length }}
+                        </span>
+                      </div>
+                    </div>
+                    <div class="diff-lines">
+                      <div
+                        v-for="(line, lineIdx) in getRoundDiffLines(idx)"
+                        :key="lineIdx"
+                        :class="['diff-line', line.type]"
+                      >
+                        <span class="line-num old">{{ line.oldLineNum || '' }}</span>
+                        <span class="line-num new">{{ line.newLineNum || '' }}</span>
+                        <span class="line-prefix">{{ line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' ' }}</span>
+                        <span class="line-content">{{ line.content }}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <!-- 完整 Prompt 对比内容 -->
+                  <div class="prompt-diff-container">
                         <!-- 原始 Prompt -->
                         <div class="diff-panel original">
                           <div class="diff-header">
@@ -779,16 +996,18 @@
 
     <!-- 结果展示 -->
     <section v-if="sessions.length > 0" class="results-panel">
+      <!-- 评分趋势图 - 使用全宽显示 -->
       <el-row :gutter="20">
-        <!-- 评分趋势图 -->
-        <el-col :span="12">
-          <ChartContainer title="评分趋势" height="400px">
+        <el-col :span="24">
+          <ChartContainer title="评分趋势" height="420px">
             <div ref="scoreChartRef" class="chart-container"></div>
           </ChartContainer>
         </el-col>
+      </el-row>
 
-        <!-- 轮次对比表 -->
-        <el-col :span="12">
+      <!-- 轮次对比表 -->
+      <el-row :gutter="20" style="margin-top: 20px">
+        <el-col :span="24">
           <el-card>
             <template #header>轮次对比</template>
             <DataTable
@@ -841,6 +1060,16 @@
                 :loading="isBatchDeleting"
               >
                 批量删除 ({{ selectedSessionIds.length }})
+              </el-button>
+              <el-button
+                v-if="failedSessionIds.length > 0"
+                size="small"
+                type="danger"
+                plain
+                @click="deleteFailedSessions"
+                :loading="isBatchDeleting"
+              >
+                一键删除失败 ({{ failedSessionIds.length }})
               </el-button>
               <el-button size="small" @click="recoverZombieSessions" :loading="isRecoveringSessions" type="warning" plain>
                 恢复中断会话
@@ -967,6 +1196,7 @@
         </el-button>
       </template>
     </el-dialog>
+
     </div>
   </Transition>
 </template>
@@ -974,7 +1204,7 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, nextTick, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Loading, Plus, Minus, Edit } from '@element-plus/icons-vue'
+import { Loading, Plus, Minus, Edit, ChatDotRound, Document } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import { tuningApi, createTuningSSE } from '../api/tuning'
 import { llmApi } from '../api/index'
@@ -1001,6 +1231,7 @@ const sessions = ref([])
 const currentSession = ref(null)
 const currentWs = ref(null)
 const isStarting = ref(false)
+const isStopping = ref(false)
 const isRunning = ref(false)
 const isLoadingSessions = ref(false)
 const isRecoveringSessions = ref(false)
@@ -1035,6 +1266,12 @@ const quickTestSessionId = ref(null)
 // Judge 评价结果
 const judgeResults = ref([])
 const activeJudgeResults = ref([])
+
+// 轮次详情折叠状态 - 用于控制每个轮次的 Judge 评价和 Prompt 变更折叠
+const collapsedRounds = ref(new Set())
+
+// 轮次详情展开状态 - 控制哪些轮次的详情区域展开（默认全部折叠）
+const activeRoundDetails = ref([])
 
 // 当前进度信息（从 WebSocket progress 消息获取）
 const currentProgress = ref({
@@ -1071,61 +1308,14 @@ const configForm = reactive({
   judgeModel: 'gpt-4o',
   judgeTemperature: 0.3,
   judgeMaxTokens: 8192,
-  maxRounds: 5,
+  maxRounds: 100,
   seqLength: 10,
   initialBalance: 100000,
   wExcess: 0.4,
   wAbsolute: 0.3,
-  wDrawdown: 0.3
+  wDrawdown: 0.3,
+  rollbackThreshold: 5
 })
-
-// 配置预设
-const tuningPresets = [
-  {
-    id: 'quick',
-    name: '快速测试',
-    description: '2用例×4轮 - 快速验证调优流程',
-    icon: '⚡',
-    config: {
-      maxRounds: 4,
-      seqLength: 10,
-      initialBalance: 100000,
-      wExcess: 0.4,
-      wAbsolute: 0.3,
-      wDrawdown: 0.3
-    }
-  },
-  {
-    id: 'deep',
-    name: '深度调优',
-    description: '5用例×10轮 - 全面深度优化',
-    icon: '🎯',
-    config: {
-      maxRounds: 10,
-      seqLength: 15,
-      initialBalance: 200000,
-      wExcess: 0.5,
-      wAbsolute: 0.3,
-      wDrawdown: 0.2
-    }
-  },
-  {
-    id: 'conservative',
-    name: '保守调优',
-    description: '3用例×5轮 - 稳健保守配置',
-    icon: '🛡️',
-    config: {
-      maxRounds: 5,
-      seqLength: 8,
-      initialBalance: 100000,
-      wExcess: 0.3,
-      wAbsolute: 0.4,
-      wDrawdown: 0.3
-    }
-  }
-]
-
-const selectedPreset = ref('')
 
 const formRules = {
   testCases: [
@@ -1163,7 +1353,11 @@ const normalizedWeights = computed(() => {
 function getBacktestStatusType(status) {
   if (status === 'completed') return 'success'
   if (status === 'running') return 'primary'
+  if (status === 'running_backtests') return 'primary'
+  if (status === 'judging') return 'warning'
+  if (status === 'pending') return 'info'
   if (status === 'failed') return 'danger'
+  if (status === 'cancelled') return 'warning'
   return 'info'
 }
 
@@ -1171,6 +1365,8 @@ function getBacktestStatusText(status) {
   const statusMap = {
     pending: '等待中',
     running: '运行中',
+    running_backtests: '回测中',
+    judging: 'Judge分析中',
     completed: '完成',
     failed: '失败'
   }
@@ -1180,6 +1376,7 @@ function getBacktestStatusText(status) {
 const statusType = computed(() => {
   const status = currentSession.value?.status
   if (status === 'running') return 'primary'
+  if (status === 'cancelling') return 'warning'
   if (status === 'completed') return 'success'
   if (status === 'failed') return 'danger'
   if (status === 'cancelled') return 'warning'
@@ -1190,6 +1387,7 @@ const statusText = computed(() => {
   const statusMap = {
     pending: '等待中',
     running: '运行中',
+    cancelling: '停止中',
     completed: '已完成',
     failed: '失败',
     cancelled: '已取消'
@@ -1243,11 +1441,27 @@ const roundComparisonColumns = computed(() => [
   { prop: 'status', label: '状态', width: 80, formatter: (v) => getBacktestStatusText(v) }
 ])
 
+// 失败的会话ID列表
+const failedSessionIds = computed(() => {
+  return sessions.value
+    .filter(s => s.status === 'failed')
+    .map(s => s.session_id)
+})
+
 // 快速测试结果表格列配置
 const quickTestResultColumns = [
   { prop: 'test_case.stock_code', label: '股票', width: 100 },
   { prop: 'test_case.label', label: '标签', width: 100 },
-  { prop: 'status', label: '状态', width: 80, formatter: (v) => v === 'completed' ? '完成' : '失败' },
+  { prop: 'status', label: '状态', width: 80, formatter: (v) => {
+    if (v === 'completed') return '完成';
+    if (v === 'running') return '运行中';
+    if (v === 'running_backtests') return '运行中';
+    if (v === 'pending') return '等待中';
+    if (v === 'failed') return '失败';
+    if (v === 'cancelled') return '已取消';
+    // 【修复】如果状态是空值或其他未知状态，返回"未知"
+    return v || '未知';
+  } },
   { prop: 'total_return', label: '收益%', width: 90, isValueColumn: true, formatter: (v, row) => row.status === 'completed' ? v?.toFixed(2) : '-' },
   { prop: 'buy_and_hold_return', label: 'Buy&Hold%', width: 100, formatter: (v, row) => row.status === 'completed' ? v?.toFixed(2) : '-' },
   { prop: 'excess_return', label: '超额%', width: 90, isValueColumn: true, formatter: (v, row) => row.status === 'completed' ? v?.toFixed(2) : '-' },
@@ -1296,6 +1510,206 @@ function computePromptDiff(oldPrompt, newPrompt) {
   })
 
   return { added, removed, modified }
+}
+
+// 计算两个 prompt 之间的差异，返回带有类型的行列表（用于 git diff 风格的显示）
+function computePromptDiffLines(oldPrompt, newPrompt) {
+  if (!oldPrompt || !newPrompt) return []
+
+  const oldLines = oldPrompt.split('\n')
+  const newLines = newPrompt.split('\n')
+  const result = []
+
+  // 使用改进的 LCS 算法，考虑相似行
+  const lcs = computeImprovedLCS(oldLines, newLines)
+
+  let oldIdx = 0
+  let newIdx = 0
+  let lcsIdx = 0
+
+  while (oldIdx < oldLines.length || newIdx < newLines.length) {
+    if (lcsIdx < lcs.length && oldIdx < oldLines.length && newIdx < newLines.length) {
+      const oldLine = oldLines[oldIdx]
+      const newLine = newLines[newIdx]
+      const lcsItem = lcs[lcsIdx]
+
+      if (lcsItem.type === 'exact' && oldLine === newLine && oldLine === lcsItem.content) {
+        // 相同的行
+        result.push({
+          type: 'unchanged',
+          content: oldLine,
+          oldLineNum: oldIdx + 1,
+          newLineNum: newIdx + 1
+        })
+        oldIdx++
+        newIdx++
+        lcsIdx++
+      } else if (lcsItem.type === 'similar' && isSimilarLine(oldLine, newLine) && oldLine === lcsItem.oldLine && newLine === lcsItem.newLine) {
+        // 相似行 - 显示为删除旧行+新增新行
+        result.push({
+          type: 'removed',
+          content: oldLine,
+          oldLineNum: oldIdx + 1,
+          newLineNum: null
+        })
+        result.push({
+          type: 'added',
+          content: newLine,
+          oldLineNum: null,
+          newLineNum: newIdx + 1
+        })
+        oldIdx++
+        newIdx++
+        lcsIdx++
+      } else {
+        // 尝试向前查找
+        let foundMatch = false
+        // 先尝试在新行中查找
+        for (let lookAhead = 1; lookAhead <= 3 && newIdx + lookAhead < newLines.length; lookAhead++) {
+          const nextNew = newLines[newIdx + lookAhead]
+          if (lcsItem.type === 'exact' && nextNew === lcsItem.content) {
+            // 添加中间的新行
+            for (let i = 0; i < lookAhead; i++) {
+              result.push({
+                type: 'added',
+                content: newLines[newIdx + i],
+                oldLineNum: null,
+                newLineNum: newIdx + i + 1
+              })
+            }
+            newIdx += lookAhead
+            foundMatch = true
+            break
+          }
+        }
+        if (!foundMatch) {
+          // 再尝试在旧行中查找
+          for (let lookAhead = 1; lookAhead <= 3 && oldIdx + lookAhead < oldLines.length; lookAhead++) {
+            const nextOld = oldLines[oldIdx + lookAhead]
+            if (lcsItem.type === 'exact' && nextOld === lcsItem.content) {
+              // 添加中间的旧行
+              for (let i = 0; i < lookAhead; i++) {
+                result.push({
+                  type: 'removed',
+                  content: oldLines[oldIdx + i],
+                  oldLineNum: oldIdx + i + 1,
+                  newLineNum: null
+                })
+              }
+              oldIdx += lookAhead
+              foundMatch = true
+              break
+            }
+          }
+        }
+        if (!foundMatch) {
+          // 没有匹配，按正常流程处理
+          if (newIdx < newLines.length) {
+            result.push({
+              type: 'added',
+              content: newLines[newIdx],
+              oldLineNum: null,
+              newLineNum: newIdx + 1
+            })
+            newIdx++
+          } else if (oldIdx < oldLines.length) {
+            result.push({
+              type: 'removed',
+              content: oldLines[oldIdx],
+              oldLineNum: oldIdx + 1,
+              newLineNum: null
+            })
+            oldIdx++
+          }
+        }
+      }
+    } else {
+      // 没有更多 LCS 项
+      if (newIdx < newLines.length) {
+        result.push({
+          type: 'added',
+          content: newLines[newIdx],
+          oldLineNum: null,
+          newLineNum: newIdx + 1
+        })
+        newIdx++
+      }
+      if (oldIdx < oldLines.length) {
+        result.push({
+          type: 'removed',
+          content: oldLines[oldIdx],
+          oldLineNum: oldIdx + 1,
+          newLineNum: null
+        })
+        oldIdx++
+      }
+    }
+  }
+
+  return result
+}
+
+// 判断两行是否相似
+function isSimilarLine(line1, line2) {
+  if (!line1 || !line2) return false
+  const words1 = line1.split(/\s+/)
+  const words2 = line2.split(/\s+/)
+  if (words1.length === 0 || words2.length === 0) return false
+  const intersection = words1.filter(w => words2.includes(w))
+  return intersection.length >= Math.min(words1.length, words2.length) * 0.6
+}
+
+// 计算改进的 LCS（包含精确匹配和相似匹配）
+function computeImprovedLCS(arr1, arr2) {
+  const m = arr1.length
+  const n = arr2.length
+  const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0))
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      if (arr1[i - 1] === arr2[j - 1]) {
+        dp[i][j] = dp[i - 1][j - 1] + 1
+      } else if (isSimilarLine(arr1[i - 1], arr2[j - 1])) {
+        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1] + 0.8)
+      } else {
+        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1])
+      }
+    }
+  }
+
+  // 回溯得到 LCS
+  const lcs = []
+  let i = m, j = n
+  while (i > 0 && j > 0) {
+    if (arr1[i - 1] === arr2[j - 1]) {
+      lcs.unshift({ type: 'exact', content: arr1[i - 1] })
+      i--
+      j--
+    } else if (isSimilarLine(arr1[i - 1], arr2[j - 1]) && dp[i][j] === dp[i - 1][j - 1] + 0.8) {
+      lcs.unshift({ type: 'similar', oldLine: arr1[i - 1], newLine: arr2[j - 1] })
+      i--
+      j--
+    } else if (dp[i - 1][j] > dp[i][j - 1]) {
+      i--
+    } else {
+      j--
+    }
+  }
+
+  return lcs
+}
+
+// 获取指定轮次的 Prompt 变更（行级别）
+function getRoundDiffLines(roundIdx) {
+  if (!currentSession.value?.rounds) return []
+  const currentRound = currentSession.value.rounds[roundIdx]
+  const prevRound = roundIdx > 0 ? currentSession.value.rounds[roundIdx - 1] : null
+
+  if (!currentRound?.system_prompt || !prevRound?.system_prompt) {
+    return []
+  }
+
+  return computePromptDiffLines(prevRound.system_prompt, currentRound.system_prompt)
 }
 
 // 计算两行文本的相似度
@@ -1399,18 +1813,6 @@ function importSelectedPresets() {
   selectedPresetsForImport.value = []
   showImportPresetsDialog.value = false
   ElMessage.success(`已导入 ${count} 个测试用例`)
-}
-
-function applyConfigPreset(presetId) {
-  if (!presetId) return
-
-  const preset = tuningPresets.value.find(p => p.id === presetId)
-  if (!preset) return
-
-  // 应用预设配置
-  Object.assign(configForm, preset.config)
-
-  ElMessage.success(`已应用 "${preset.name}" 配置预设`)
 }
 
 // localStorage 键名
@@ -1531,6 +1933,52 @@ async function loadSession(sessionId) {
     const res = await tuningApi.getSession(sessionId)
     const data = res.data || res
     currentSession.value = data
+
+    // Debug: Log backtest results status
+    if (data.rounds) {
+      data.rounds.forEach((round, idx) => {
+        if (round.backtest_results) {
+          // Check each backtest result status
+        }
+      })
+    }
+
+    // 检测所有轮次是否实际已完成（修复中断会话状态显示问题）
+    if (currentSession.value.rounds && currentSession.value.rounds.length > 0) {
+      // Fix stale "judging" status for rounds that have backtest results
+      currentSession.value.rounds.forEach(round => {
+        if (
+          currentSession.value.status !== 'running' &&
+          round.status === 'judging' &&
+          round.backtest_results?.length > 0
+        ) {
+          round.status = 'completed'
+        }
+
+        // 【修复】如果会话已停止但回测状态仍是中间状态，保持中间状态显示
+        // 不要将 running/running_backtests/pending/judging 状态的回测误判为 failed
+        if (currentSession.value.status !== 'running' && round.backtest_results) {
+          round.backtest_results.forEach(result => {
+            // 保持所有中间状态不变，让用户知道这个回测正在进行中
+            const intermediateStatuses = ['running', 'running_backtests', 'pending', 'judging']
+            if (intermediateStatuses.includes(result.status)) {
+              // 保持中间状态，不修改
+              console.log(`[loadSession] Keeping ${result.status} status for backtest: ${result.test_case?.stock_code}`)
+            }
+          })
+        }
+      })
+      const allRoundsCompleted = currentSession.value.rounds.every(round => {
+        if (!round.backtest_results || round.backtest_results.length === 0) return false
+        // 只有当所有回测都是终态（completed 或 failed）时，才认为轮次完成
+        return round.backtest_results.every(r => r.status === 'completed' || r.status === 'failed')
+      })
+      // 只有所有轮次都完成，且会话状态不是 running 时，才标记为 completed
+      if (allRoundsCompleted && currentSession.value.status !== 'running') {
+        currentSession.value.status = 'completed'
+      }
+    }
+
     isRunning.value = data.status === 'running'
     // 清除恢复状态
     isRestoringSession.value = false
@@ -1560,6 +2008,54 @@ function connectWebSocket(sessionId) {
     currentWs.value.close()
   }
   currentWs.value = createTuningSSE(sessionId, {
+    onBacktestStart: (data) => {
+      console.log('[WS] onBacktestStart received:', data)
+
+      // Update currentSession.rounds to show backtest is running
+      if (!currentSession.value) {
+        console.warn('[WS] currentSession is null on backtest_start')
+        return
+      }
+
+      if (data.round !== undefined) {
+        // Ensure rounds array exists
+        if (!currentSession.value.rounds) {
+          currentSession.value.rounds = []
+        }
+
+        // Ensure current round exists
+        const roundIdx = data.round
+        while (currentSession.value.rounds.length <= roundIdx) {
+          currentSession.value.rounds.push({})
+        }
+
+        const roundEntry = currentSession.value.rounds[roundIdx]
+        if (!roundEntry.round_number) {
+          roundEntry.round_number = roundIdx
+        }
+        if (!roundEntry.backtest_results) {
+          roundEntry.backtest_results = []
+        }
+
+        // Add/update backtest result with running status
+        if (data.case_index !== undefined) {
+          while (roundEntry.backtest_results.length <= data.case_index) {
+            roundEntry.backtest_results.push({
+              status: 'pending',
+              test_case: {}
+            })
+          }
+
+          const result = roundEntry.backtest_results[data.case_index]
+          result.status = data.status || 'running'
+          if (data.stock_code && !result.test_case) {
+            result.test_case = { stock_code: data.stock_code }
+          } else if (data.stock_code && result.test_case) {
+            result.test_case.stock_code = data.stock_code
+          }
+        }
+      }
+    },
     onBacktestComplete: (data) => {
       console.log('[WS] onBacktestComplete received:', data)
 
@@ -1598,7 +2094,10 @@ function connectWebSocket(sessionId) {
           }
 
           const result = roundEntry.backtest_results[data.case_index]
-          result.status = data.status
+          // Update status from backend (running/completed/failed)
+          if (data.status) {
+            result.status = data.status
+          }
           if (data.metrics) {
             result.metrics = data.metrics
             result.total_return = data.metrics.total_return
@@ -1694,6 +2193,8 @@ function connectWebSocket(sessionId) {
 
       if (currentSession.value.rounds[idx]) {
         Object.assign(currentSession.value.rounds[idx], data)
+        // Ensure round status is set to completed on round_complete
+        currentSession.value.rounds[idx].status = 'completed'
       }
 
       // 更新最佳分数
@@ -1752,7 +2253,95 @@ function connectWebSocket(sessionId) {
       }
     },
     onJudging: (data) => {
-      // Judge 正在分析...
+      // Judge 正在分析 - 更新轮次状态为 judging
+      if (currentSession.value && data.round !== undefined) {
+        if (!currentSession.value.rounds) {
+          currentSession.value.rounds = []
+        }
+        while (currentSession.value.rounds.length <= data.round) {
+          currentSession.value.rounds.push({})
+        }
+        currentSession.value.rounds[data.round].status = 'judging'
+        currentSession.value.rounds[data.round].judging_phase = data.phase || 'final'
+      }
+    },
+    onJudgingCaseStart: (data) => {
+      if (!currentSession.value || data.round === undefined) return
+      if (!currentSession.value.rounds) {
+        currentSession.value.rounds = []
+      }
+      while (currentSession.value.rounds.length <= data.round) {
+        currentSession.value.rounds.push({})
+      }
+      const roundEntry = currentSession.value.rounds[data.round]
+      roundEntry.status = 'judging'
+      roundEntry.judging_phase = 'case'
+      if (!Array.isArray(roundEntry.judge_case_analyses)) {
+        roundEntry.judge_case_analyses = []
+      }
+      if (data.case_index !== undefined) {
+        const idx = roundEntry.judge_case_analyses.findIndex(
+          c => c.case_index === data.case_index
+        )
+        const base = {
+          case_index: data.case_index,
+          stock_code: data.stock_code || '',
+          case_label: data.label || '',
+          status: 'running',
+          analysis: '',
+          case_summary: {},
+          judge_tool_calls: []
+        }
+        if (idx >= 0) {
+          roundEntry.judge_case_analyses[idx] = { ...base, ...roundEntry.judge_case_analyses[idx] }
+        } else {
+          roundEntry.judge_case_analyses.push(base)
+        }
+      }
+    },
+    onJudgingCaseResult: (data) => {
+      if (!currentSession.value || data.round === undefined) return
+      if (!currentSession.value.rounds) {
+        currentSession.value.rounds = []
+      }
+      while (currentSession.value.rounds.length <= data.round) {
+        currentSession.value.rounds.push({})
+      }
+      const roundEntry = currentSession.value.rounds[data.round]
+      if (!Array.isArray(roundEntry.judge_case_analyses)) {
+        roundEntry.judge_case_analyses = []
+      }
+      const idx = roundEntry.judge_case_analyses.findIndex(
+        c => c.case_index === data.case_index
+      )
+      const patch = {
+        case_index: data.case_index,
+        stock_code: data.stock_code || '',
+        case_label: data.label || '',
+        status: data.status || (data.has_error ? 'failed' : 'completed'),
+        analysis: data.analysis || '',
+        case_summary: data.case_summary || {},
+        error: data.error || null
+      }
+      if (idx >= 0) {
+        roundEntry.judge_case_analyses[idx] = {
+          ...roundEntry.judge_case_analyses[idx],
+          ...patch
+        }
+      } else {
+        roundEntry.judge_case_analyses.push(patch)
+      }
+    },
+    onJudgingFinal: (data) => {
+      if (!currentSession.value || data.round === undefined) return
+      if (!currentSession.value.rounds) {
+        currentSession.value.rounds = []
+      }
+      while (currentSession.value.rounds.length <= data.round) {
+        currentSession.value.rounds.push({})
+      }
+      currentSession.value.rounds[data.round].status = 'judging'
+      currentSession.value.rounds[data.round].judging_phase = 'final'
     },
     onJudgeResult: (data) => {
       // 存储 Judge 评价结果
@@ -1761,13 +2350,182 @@ function connectWebSocket(sessionId) {
         analysis: data.analysis,
         timestamp: new Date().toISOString()
       })
-      // 同时更新 currentSession
+      // 同时更新 currentSession - 恢复状态为 completed
       if (currentSession.value?.rounds[data.round]) {
-        currentSession.value.rounds[data.round].judge_analysis = data.analysis
+        const roundEntry = currentSession.value.rounds[data.round]
+        roundEntry.judge_analysis = data.analysis
+        roundEntry.judge_suggested_prompt = data.new_prompt || roundEntry.judge_suggested_prompt || ''
+        roundEntry.judge_new_prompt_length = data.new_prompt_length || roundEntry.judge_new_prompt_length || 0
+        roundEntry.status = 'completed'
+        roundEntry.judging_phase = null
+        roundEntry.judge_debug_summary = data.judge_debug_summary || roundEntry.judge_debug_summary || null
+        if (!Array.isArray(roundEntry.judge_tool_timeline)) {
+          roundEntry.judge_tool_timeline = []
+        }
+        roundEntry.judge_tool_timeline.push({
+          type: 'judge_result',
+          phase: data.phase || 'final',
+          analysis: data.analysis,
+          decision_summary: data.judge_debug_summary || null,
+          timestamp: new Date().toISOString()
+        })
       }
       // 对于快速测试结果，也更新对应轮次
       if (sessionId === quickTestSessionId.value && quickTestResults.value[data.round]) {
         quickTestResults.value[data.round].judge_analysis = data.analysis
+        quickTestResults.value[data.round].judge_suggested_prompt = data.new_prompt || quickTestResults.value[data.round].judge_suggested_prompt || ''
+      }
+    },
+    onJudgeToolIntent: (data) => {
+      console.log('[WS] onJudgeToolIntent received:', data)
+      if (!currentSession.value || data.round === undefined) {
+        return
+      }
+      if (!currentSession.value.rounds) {
+        currentSession.value.rounds = []
+      }
+      while (currentSession.value.rounds.length <= data.round) {
+        currentSession.value.rounds.push({})
+      }
+      const roundEntry = currentSession.value.rounds[data.round]
+      if (!Array.isArray(roundEntry.judge_tool_timeline)) {
+        roundEntry.judge_tool_timeline = []
+      }
+      roundEntry.judge_tool_timeline.push({
+        type: 'intent',
+        phase: data.phase || 'final',
+        case_index: data.case_index,
+        stock_code: data.stock_code,
+        iteration: data.iteration,
+        assistant_pre_tool_text: data.assistant_pre_tool_text || '',
+        planned_tools: data.planned_tools || [],
+        timestamp: data.timestamp || new Date().toISOString()
+      })
+    },
+    onJudgeToolCall: (data) => {
+      // 记录 Judge 工具调用
+      console.log('[WS] onJudgeToolCall received:', data)
+      if (!currentSession.value || data.round === undefined) {
+        return
+      }
+      if (!currentSession.value.rounds) {
+        currentSession.value.rounds = []
+      }
+      while (currentSession.value.rounds.length <= data.round) {
+        currentSession.value.rounds.push({})
+      }
+      const roundEntry = currentSession.value.rounds[data.round]
+      const toolRecord = {
+        tool: data.tool,
+        arguments: data.arguments,
+        result_summary: data.result_summary,
+        has_error: data.has_error,
+        error: data.error,
+        timestamp: data.timestamp || new Date().toISOString(),
+        phase: data.phase || 'final',
+        iteration: data.iteration,
+        tool_call_id: data.tool_call_id,
+        latency_ms: data.latency_ms,
+        result_size_bytes: data.result_size_bytes,
+        candidate_steps: data.candidate_steps || [],
+        called_get_step_details: data.called_get_step_details === true,
+        assistant_pre_tool_text: data.assistant_pre_tool_text || ''
+      }
+      if (!Array.isArray(roundEntry.judge_tool_timeline)) {
+        roundEntry.judge_tool_timeline = []
+      }
+      roundEntry.judge_tool_timeline.push({
+        type: 'tool_call',
+        phase: data.phase || 'final',
+        case_index: data.case_index,
+        stock_code: data.stock_code,
+        tool: data.tool,
+        arguments: data.arguments,
+        result_summary: data.result_summary,
+        has_error: data.has_error,
+        error: data.error,
+        iteration: data.iteration,
+        tool_call_id: data.tool_call_id,
+        latency_ms: data.latency_ms,
+        result_size_bytes: data.result_size_bytes,
+        candidate_steps: data.candidate_steps || [],
+        called_get_step_details: data.called_get_step_details === true,
+        timestamp: data.timestamp || new Date().toISOString()
+      })
+      if (data.phase === 'case' && data.case_index !== undefined) {
+        if (!Array.isArray(roundEntry.judge_case_analyses)) {
+          roundEntry.judge_case_analyses = []
+        }
+        const caseIdx = roundEntry.judge_case_analyses.findIndex(
+          c => c.case_index === data.case_index
+        )
+        if (caseIdx >= 0) {
+          if (!Array.isArray(roundEntry.judge_case_analyses[caseIdx].judge_tool_calls)) {
+            roundEntry.judge_case_analyses[caseIdx].judge_tool_calls = []
+          }
+          roundEntry.judge_case_analyses[caseIdx].judge_tool_calls.push(toolRecord)
+        }
+        return
+      }
+      if (!Array.isArray(roundEntry.judge_tool_calls)) {
+        roundEntry.judge_tool_calls = []
+      }
+      roundEntry.judge_tool_calls.push(toolRecord)
+    },
+    onJudgeToolCallsComplete: (data) => {
+      // Judge 工具调用完成
+      console.log('[WS] onJudgeToolCallsComplete received:', data)
+      // 更新当前轮次的工具调用信息
+      if (currentSession.value && data.round !== undefined) {
+        if (!currentSession.value.rounds) {
+          currentSession.value.rounds = []
+        }
+        while (currentSession.value.rounds.length <= data.round) {
+          currentSession.value.rounds.push({})
+        }
+        const roundEntry = currentSession.value.rounds[data.round]
+        if (data.phase === 'case' && data.case_index !== undefined) {
+          if (!Array.isArray(roundEntry.judge_case_analyses)) {
+            roundEntry.judge_case_analyses = []
+          }
+          const caseIdx = roundEntry.judge_case_analyses.findIndex(
+            c => c.case_index === data.case_index
+          )
+          if (caseIdx >= 0) {
+            roundEntry.judge_case_analyses[caseIdx].judge_tool_calls = data.tool_calls || []
+            roundEntry.judge_case_analyses[caseIdx].judge_tool_calls_count = data.total_calls
+            roundEntry.judge_case_analyses[caseIdx].judge_tool_calls_summary = data.summary || null
+          }
+          if (!Array.isArray(roundEntry.judge_tool_timeline)) {
+            roundEntry.judge_tool_timeline = []
+          }
+          roundEntry.judge_tool_timeline.push({
+            type: 'tool_calls_complete',
+            phase: data.phase || 'case',
+            case_index: data.case_index,
+            stock_code: data.stock_code,
+            total_calls: data.total_calls,
+            summary: data.summary || null,
+            decision_summary: data.decision_summary || null,
+            timestamp: new Date().toISOString()
+          })
+          return
+        }
+        roundEntry.judge_tool_calls = data.tool_calls || []
+        roundEntry.judge_tool_calls_count = data.total_calls
+        roundEntry.judge_tool_calls_summary = data.summary || null
+        roundEntry.judge_debug_summary = data.decision_summary || roundEntry.judge_debug_summary || null
+        if (!Array.isArray(roundEntry.judge_tool_timeline)) {
+          roundEntry.judge_tool_timeline = []
+        }
+        roundEntry.judge_tool_timeline.push({
+          type: 'tool_calls_complete',
+          phase: data.phase || 'final',
+          total_calls: data.total_calls,
+          summary: data.summary || null,
+          decision_summary: data.decision_summary || null,
+          timestamp: new Date().toISOString()
+        })
       }
     },
     onComplete: (data) => {
@@ -1790,6 +2548,24 @@ function connectWebSocket(sessionId) {
 
       loadSessions()
       ElMessage.success('调优完成！')
+    },
+    onCancelled: (data) => {
+      console.log('[WS] onCancelled received:', data)
+      currentSession.value.status = 'cancelled'
+      currentSession.value.is_running = false
+      isRunning.value = false
+      heartbeatStatus.isConnected = false
+
+      // 清除保存的会话 ID
+      clearSavedSessionId()
+
+      // 如果是快速测试，取消后也清除快速测试状态
+      if (sessionId === quickTestSessionId.value) {
+        clearQuickTestSession()
+      }
+
+      loadSessions()
+      ElMessage.warning('调优已停止')
     },
     onError: (data) => {
       console.error('[WS] Error:', data)
@@ -1861,7 +2637,7 @@ async function retryWebSocketConnection() {
   try {
     // 断开现有连接
     if (currentWs.value) {
-      currentWs.value.disconnect()
+      currentWs.value.close()
       currentWs.value = null
     }
 
@@ -1936,9 +2712,14 @@ async function startQuickTest() {
           // 用户选择取消并重启
           ElMessage.info('正在取消当前会话...')
           try {
-            await tuningApi.stop(runningSessionId)
-            ElMessage.success('当前会话已取消，等待 2 秒后重新启动...')
-            await new Promise(r => setTimeout(r, 2000))
+            const stopResponse = await tuningApi.stop(runningSessionId)
+            const stopData = stopResponse?.data || stopResponse
+            if (stopData?.status === 'cancelled' || stopData?.status === 'not_running') {
+              ElMessage.success('当前会话已停止，正在启动新的测试...')
+            } else {
+              ElMessage.info('当前会话停止中，稍后将尝试重新启动...')
+              await new Promise(r => setTimeout(r, 1000))
+            }
             // 重新调用自己
             await startQuickTest()
           } catch (stopError) {
@@ -2007,6 +2788,7 @@ async function startTuning() {
       max_rounds: configForm.maxRounds,
       seq_length: configForm.seqLength,
       initial_balance: configForm.initialBalance,
+      rollback_threshold: configForm.rollbackThreshold,
       scoring_weights: {
         w_excess_return: normalizedWeights.value.w1,
         w_absolute_return: normalizedWeights.value.w2,
@@ -2076,13 +2858,49 @@ async function startTuning() {
 }
 
 async function stopTuning() {
-  if (!currentSession.value) return
+  if (!currentSession.value || isStopping.value) return
+
+  // 保存当前状态用于可能的回滚
+  const previousStatus = currentSession.value.status
+  const previousIsRunning = isRunning.value
+
+  // 进入停止中状态，等待后端确认真正终止
+  isStopping.value = true
+  if (currentSession.value) {
+    currentSession.value.status = 'cancelling'
+  }
+
   try {
-    await tuningApi.stop(currentSession.value.session_id)
-    ElMessage.success('停止请求已发送')
+    const response = await tuningApi.stop(currentSession.value.session_id)
+    const data = response?.data || response
+
+    if (data?.status === 'cancelled') {
+      if (currentSession.value) {
+        currentSession.value.status = 'cancelled'
+        currentSession.value.is_running = false
+      }
+      isRunning.value = false
+      heartbeatStatus.isConnected = false
+      clearSavedSessionId()
+      ElMessage.success('调优已停止')
+      loadSessions()
+    } else if (data?.status === 'not_running') {
+      isRunning.value = false
+      ElMessage.info(data?.message || '会话当前不在运行状态')
+      loadSessions()
+    } else {
+      ElMessage.info('停止请求已发送，正在等待后端终止...')
+    }
   } catch (e) {
     console.error('Failed to stop tuning:', e)
-    ElMessage.error('停止失败')
+    // 回滚状态
+    if (currentSession.value) {
+      currentSession.value.status = previousStatus
+    }
+    isRunning.value = previousIsRunning
+    ElMessage.error(e.response?.data?.message || '停止失败')
+  } finally {
+    isStopping.value = false
   }
 }
 
@@ -2122,7 +2940,7 @@ async function deleteSession(sessionId, sessionStatus) {
       isRunning.value = false
       clearSavedSessionId()
       if (currentWs.value) {
-        currentWs.value.disconnect()
+        currentWs.value.close()
         currentWs.value = null
       }
     }
@@ -2202,7 +3020,7 @@ async function batchDeleteSessions() {
       isRunning.value = false
       clearSavedSessionId()
       if (currentWs.value) {
-        currentWs.value.disconnect()
+        currentWs.value.close()
         currentWs.value = null
       }
     }
@@ -2225,6 +3043,45 @@ async function batchDeleteSessions() {
   }
 }
 
+// 一键删除所有失败会话
+async function deleteFailedSessions() {
+  const failedIds = failedSessionIds.value
+  if (failedIds.length === 0) {
+    ElMessage.info('没有失败的会话需要删除')
+    return
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      `确定要删除所有 ${failedIds.length} 个失败会话吗？此操作不可恢复。`,
+      '确认删除',
+      {
+        confirmButtonText: '确定删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+      }
+    )
+
+    isBatchDeleting.value = true
+
+    // 使用批量删除API
+    const data = await tuningApi.batchDelete(failedIds, true)
+
+    ElMessage.success(`成功删除 ${data.deleted_count} 个失败会话`)
+
+    // 刷新列表
+    loadSessions()
+  } catch (e) {
+    if (e !== 'cancel') {
+      console.error('Delete failed sessions error:', e)
+      const errorMsg = e.response?.data?.message || e.response?.data?.detail || '删除失败'
+      ElMessage.error(errorMsg)
+    }
+  } finally {
+    isBatchDeleting.value = false
+  }
+}
+
 function addTestCase() {
   configForm.testCases.push({ stockCode: '', startDate: '', endDate: '', label: '' })
 }
@@ -2238,6 +3095,7 @@ function removeTestCase(index) {
 function roundStatusType(status) {
   const map = {
     pending: 'info',
+    running: 'primary',
     running_backtests: 'primary',
     judging: 'warning',
     completed: 'success',
@@ -2249,18 +3107,20 @@ function roundStatusType(status) {
 function roundStatusText(status) {
   const map = {
     pending: '等待',
+    running: '运行中',
     running_backtests: '回测中',
     judging: '分析中',
     completed: '完成',
     failed: '失败'
   }
-  return map[status] || status
+  return map[status] || status || '未知'
 }
 
 function getStatusType(status) {
   const map = {
     pending: 'info',
     running: 'primary',
+    cancelling: 'warning',
     completed: 'success',
     failed: 'danger',
     cancelled: 'warning'
@@ -2272,6 +3132,7 @@ function getStatusText(status) {
   const map = {
     pending: '等待中',
     running: '运行中',
+    cancelling: '停止中',
     completed: '已完成',
     failed: '失败',
     cancelled: '已取消'
@@ -2282,6 +3143,180 @@ function getStatusText(status) {
 function formatDateTime(str) {
   if (!str) return '-'
   return new Date(str).toLocaleString('zh-CN')
+}
+
+// 格式化工具名称为中文
+function formatToolName(toolName) {
+  const toolNames = {
+    'get_underperform_dates': '获取跑输日期',
+    'get_full_metrics': '获取完整指标',
+    'get_key_failure_steps': '获取关键失败步骤',
+    'get_step_details': '获取步骤详情',
+    'compare_with_best': '对比历史最佳'
+  }
+  return toolNames[toolName] || toolName
+}
+
+// 格式化工具参数
+function formatToolArguments(args) {
+  if (!args) return '-'
+  try {
+    const parsed = typeof args === 'string' ? JSON.parse(args) : args
+    // 过滤掉 session_id 和 round_num，只显示业务相关参数
+    const filtered = { ...parsed }
+    delete filtered.session_id
+    delete filtered.round_num
+    if (Object.keys(filtered).length === 0) return '-'
+    return JSON.stringify(filtered)
+  } catch {
+    return String(args).substring(0, 100)
+  }
+}
+
+function parseToolArguments(args) {
+  if (!args) return null
+  try {
+    return typeof args === 'string' ? JSON.parse(args) : args
+  } catch {
+    return null
+  }
+}
+
+function formatImportantToolArguments(args) {
+  const parsed = parseToolArguments(args)
+  if (!parsed || typeof parsed !== 'object') return ''
+  const importantKeys = [
+    'date',
+    'target_date',
+    'start_date',
+    'end_date',
+    'step',
+    'step_idx',
+    'step_index',
+    'stock_code',
+    'case_index',
+    'top_k',
+    'limit'
+  ]
+  const pairs = []
+  importantKeys.forEach((key) => {
+    const value = parsed[key]
+    if (value === undefined || value === null || value === '') return
+    pairs.push(`${key}=${value}`)
+  })
+  return pairs.join(', ')
+}
+
+function formatToolResultSummary(callItem) {
+  if (!callItem) return '-'
+  if (callItem.result_summary) return callItem.result_summary
+  if (callItem.error) return `ERROR: ${callItem.error}`
+  if (callItem.result === undefined || callItem.result === null) return '-'
+  try {
+    const text = typeof callItem.result === 'string' ? callItem.result : JSON.stringify(callItem.result)
+    return text.length > 240 ? `${text.slice(0, 240)}...` : text
+  } catch {
+    return String(callItem.result)
+  }
+}
+
+function resolveStepDetailsReason(round) {
+  if (!round) return ''
+  return (
+    round.judge_debug_summary?.skipped_step_details_reason_code ||
+    round.judge_debug?.tool_trace_summary?.skipped_step_details_reason_code ||
+    ''
+  )
+}
+
+function formatStepDetailsReason(reasonCode) {
+  const reasonMap = {
+    called: '已调用',
+    no_tool_call_executed: '未发生函数调用',
+    model_chose_summary_only: '模型选择摘要信息',
+    no_key_steps_returned: '无可用关键step',
+    iteration_budget_pressure: '迭代预算受限',
+    tool_error_blocked: '工具报错阻塞',
+    unknown: '原因未知'
+  }
+  return reasonMap[reasonCode] || reasonCode || '-'
+}
+
+function timelineType(type) {
+  const map = {
+    intent: 'warning',
+    tool_call: 'primary',
+    tool_calls_complete: 'success',
+    judge_result: 'info'
+  }
+  return map[type] || 'info'
+}
+
+function formatTimelineType(type) {
+  const map = {
+    intent: '调用前意图',
+    tool_call: '工具调用',
+    tool_calls_complete: '调用批次完成',
+    judge_result: 'Judge结果'
+  }
+  return map[type] || type || '-'
+}
+
+function formatDecisionSummary(summary) {
+  if (!summary) return '-'
+  const reason = formatStepDetailsReason(summary.skipped_step_details_reason_code)
+  const called = summary.called_get_step_details ? '是' : '否'
+  const steps = Array.isArray(summary.candidate_steps) && summary.candidate_steps.length > 0
+    ? summary.candidate_steps.join(', ')
+    : '-'
+  return `step详情调用: ${called} | 原因: ${reason} | 候选step: ${steps}`
+}
+
+function formatCaseSummaryLines(lines, fallback = '-') {
+  const result = []
+  if (Array.isArray(lines)) {
+    lines.forEach((item) => {
+      const text = String(item ?? '').trim()
+      if (text) result.push(text)
+    })
+  } else if (lines !== undefined && lines !== null) {
+    const text = String(lines).trim()
+    if (text) result.push(text)
+  }
+  if (result.length === 0) {
+    const fallbackText = String(fallback ?? '-').trim()
+    if (fallbackText) result.push(fallbackText)
+  }
+  return result
+}
+
+function splitStateSegments(text) {
+  const raw = String(text ?? '')
+  if (!raw) return [{ type: 'text', text: '-' }]
+
+  const segments = []
+  const regex = /State\s+[A-Z]/g
+  let cursor = 0
+  let match = regex.exec(raw)
+  while (match) {
+    if (match.index > cursor) {
+      segments.push({ type: 'text', text: raw.slice(cursor, match.index) })
+    }
+    segments.push({ type: 'state', text: match[0] })
+    cursor = regex.lastIndex
+    match = regex.exec(raw)
+  }
+  if (cursor < raw.length) {
+    segments.push({ type: 'text', text: raw.slice(cursor) })
+  }
+  return segments.length > 0 ? segments : [{ type: 'text', text: raw }]
+}
+
+function formatCaseConfidence(caseSummary) {
+  const value = caseSummary?.confidence
+  const num = Number(value)
+  if (Number.isFinite(num)) return num.toFixed(2)
+  return value ?? '-'
 }
 
 function formatHeartbeatTime(timestamp) {
@@ -2304,26 +3339,87 @@ function updateScoreChart() {
   }
 
   const rounds = currentSession.value.rounds
-  const data = rounds.map((r, idx) => ({
-    round: idx + 1,
-    score: r.avg_composite_score || 0,
-    excess: r.avg_excess_return || 0,
-    absolute: r.avg_absolute_return || 0
-  }))
+
+  // Helper to safely get numeric score value
+  const getScore = (r) => {
+    // Handle both avg_score (WebSocket) and avg_composite_score (API)
+    const score = r.avg_composite_score ?? r.avg_score ?? 0
+    // Validate: return null for invalid values (NaN, Infinity, -Infinity)
+    if (!Number.isFinite(score)) return null
+    return score
+  }
+
+  const getReturn = (r, field) => {
+    const value = r[field] ?? 0
+    if (!Number.isFinite(value)) return null
+    return value
+  }
+
+  // Map rounds to chart data, filtering out invalid entries
+  const data = rounds
+    .map((r, idx) => ({
+      round: idx + 1,
+      score: getScore(r),
+      excess: getReturn(r, 'avg_excess_return'),
+      absolute: getReturn(r, 'avg_absolute_return')
+    }))
+    .filter(d => d.score !== null) // Only include rounds with valid scores
 
   const option = {
+    title: {
+      text: '评分趋势图',
+      subtext: '综合评分与收益对比',
+      left: 'center',
+      top: 5,
+      textStyle: {
+        color: '#303133',
+        fontSize: 16,
+        fontWeight: 'bold'
+      },
+      subtextStyle: {
+        color: '#909399',
+        fontSize: 12
+      }
+    },
+    grid: {
+      top: '28%',
+      right: '8%',
+      bottom: '12%',
+      left: '8%',
+      containLabel: true
+    },
     tooltip: {
       trigger: 'axis',
       formatter: (params) => {
         const p = params[0]
+        const score = p.data.score ?? '-'
+        const excess = p.data.excess ?? '-'
+        const absolute = p.data.absolute ?? '-'
         return `第 ${p.axisValue}轮<br/>
-          评分: <strong>${p.data.score?.toFixed(4)}</strong><br/>
-          超额收益: ${p.data.excess?.toFixed(2)}%<br/>
-          绝对收益: ${p.data.absolute?.toFixed(2)}%`
+          评分: <strong>${typeof score === 'number' ? score.toFixed(4) : score}</strong><br/>
+          超额收益: ${typeof excess === 'number' ? excess.toFixed(2) + '%' : excess}<br/>
+          绝对收益: ${typeof absolute === 'number' ? absolute.toFixed(2) + '%' : absolute}`
       }
     },
     legend: {
-      data: ['综合评分', '超额收益%', '绝对收益%']
+      data: ['综合评分', '超额收益%', '绝对收益%'],
+      top: 60,
+      orient: 'horizontal',
+      textStyle: {
+        color: '#1a1a1a',
+        fontSize: 14,
+        fontWeight: 'bold'
+      },
+      backgroundColor: 'rgba(255, 255, 255, 0.95)',
+      borderColor: '#409EFF',
+      borderWidth: 1,
+      padding: [10, 15],
+      itemGap: 25,
+      itemWidth: 22,
+      itemHeight: 14,
+      borderRadius: 4,
+      shadowBlur: 3,
+      shadowColor: 'rgba(0, 0, 0, 0.2)'
     },
     xAxis: {
       type: 'category',
@@ -2346,7 +3442,7 @@ function updateScoreChart() {
       {
         name: '综合评分',
         type: 'line',
-        data: data.map(d => ({ value: [d.round - 1, d.score], score: d.score, excess: d.excess, absolute: d.absolute })),
+        data: data.map(d => ({ value: [d.round - 1, d.score ?? 0], score: d.score, excess: d.excess, absolute: d.absolute })),
         smooth: true,
         lineStyle: { width: 3 },
         itemStyle: { color: '#409EFF' }
@@ -2355,7 +3451,7 @@ function updateScoreChart() {
         name: '超额收益%',
         type: 'line',
         yAxisIndex: 1,
-        data: data.map(d => ({ value: [d.round - 1, d.excess], excess: d.excess })),
+        data: data.map(d => ({ value: [d.round - 1, d.excess ?? null], excess: d.excess })),
         smooth: true,
         lineStyle: { width: 2, type: 'dashed' },
         itemStyle: { color: '#67C23A' }
@@ -2364,7 +3460,7 @@ function updateScoreChart() {
         name: '绝对收益%',
         type: 'line',
         yAxisIndex: 1,
-        data: data.map(d => ({ value: [d.round - 1, d.absolute], absolute: d.absolute })),
+        data: data.map(d => ({ value: [d.round - 1, d.absolute ?? null], absolute: d.absolute })),
         smooth: true,
         lineStyle: { width: 2, type: 'dashed' },
         itemStyle: { color: '#E6A23C' }
@@ -2585,7 +3681,7 @@ window.addEventListener('resize', () => {
 }
 
 .results-panel {
-  .chart-container { height: 300px; width: 100%; }
+  .chart-container { height: 100%; width: 100%; }
   .best-prompt-info { margin-bottom: 10px; .score { font-size: 14px; color: #67C23A; } }
   .best-prompt-text { font-family: 'Monaco', 'Consolas', monospace; font-size: 12px; }
   .best-prompt-actions { display: flex; gap: 8px; }
@@ -2606,20 +3702,183 @@ window.addEventListener('resize', () => {
 }
 
 .import-presets-content { max-height: 400px; overflow-y: auto;
-  .preset-checkbox-item { padding: 8px 0; border-bottom: 1px solid #ebeef5; &:last-child { border-bottom: none; }
+  .preset-checkbox-item { padding: 8px 0; border-bottom: 1px solid #334155; &:last-child { border-bottom: none; }
     .preset-item-info { display: flex; flex-direction: column; gap: 4px;
-      .preset-name { font-weight: 500; color: #303133; }
-      .preset-detail { font-size: 12px; color: #909399; }
+      .preset-name { font-weight: 500; color: #f8fafc; }
+      .preset-detail { font-size: 12px; color: #94a3b8; }
     }
   }
-  .no-presets-tip { text-align: center; padding: 40px 0; color: #909399; font-size: 14px; }
+  .no-presets-tip { text-align: center; padding: 40px 0; color: #94a3b8; font-size: 14px; }
 }
 
 .judge-analysis-section { margin-top: 12px; padding-top: 12px; border-top: 1px dashed #ebeef5;
+  .collapse-title { display: flex; align-items: center; gap: 6px; font-weight: 500; color: #409EFF; }
   .judge-analysis-text { font-size: 13px; line-height: 1.6; color: #606266; background-color: #fafafa; padding: 12px; border-radius: 4px; max-height: 200px; overflow-y: auto; }
+  .judge-analysis-pending { font-size: 13px; color: #909399; margin-bottom: 10px; }
+  .judge-case-analyses-inline {
+    margin-top: 10px;
+    .case-meta-text {
+      font-size: 12px;
+      line-height: 1.5;
+      color: #8aa0bf;
+      white-space: normal;
+      word-break: break-word;
+    }
+    .case-summary-text {
+      font-size: 13px;
+      line-height: 1.65;
+      color: #e7eef9;
+      white-space: normal;
+      word-break: break-word;
+      max-height: none;
+      overflow: visible;
+    }
+    .case-summary-line {
+      margin-bottom: 4px;
+      &:last-child {
+        margin-bottom: 0;
+      }
+    }
+    .state-chip {
+      display: inline-block;
+      margin: 0 4px 2px 0;
+      padding: 0 6px;
+      border-radius: 10px;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 18px;
+      color: #0f172a;
+      background: #fde047;
+      border: 1px solid #facc15;
+      vertical-align: baseline;
+    }
+    .case-tool-call-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .case-tool-call-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .case-tool-args {
+      font-family: 'Monaco', 'Consolas', monospace;
+      font-size: 12px;
+      color: #8aa0bf;
+      white-space: normal;
+      word-break: break-word;
+    }
+  }
+  .judge-tool-calls-inline { margin-top: 10px; }
+  .judge-tool-calls-inline-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-size: 13px;
+    color: #303133;
+  }
+  .tool-arguments {
+    font-family: 'Monaco', 'Consolas', monospace;
+    font-size: 12px;
+    color: #606266;
+    max-width: 460px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tool-result-summary {
+    font-family: 'Monaco', 'Consolas', monospace;
+    font-size: 12px;
+    line-height: 1.4;
+    color: #606266;
+    max-height: 52px;
+    overflow: hidden;
+  }
+  .tool-result-summary.error {
+    color: #f56c6c;
+  }
 }
 
 .prompt-diff-section { margin-top: 12px; padding-top: 12px; border-top: 1px dashed #ebeef5;
+  .collapse-title { display: flex; align-items: center; gap: 6px; font-weight: 500; color: #67C23A; }
+  .git-diff-view {
+    margin-bottom: 12px;
+    border: 1px solid #e4e7ed;
+    border-radius: 4px;
+    overflow: hidden;
+    .diff-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 12px;
+      background-color: #f5f7fa;
+      border-bottom: 1px solid #e4e7ed;
+      .diff-title { font-weight: 600; font-size: 13px; }
+      .diff-stats {
+        display: flex;
+        gap: 12px;
+        font-size: 12px;
+        .stat-item {
+          display: flex;
+          align-items: center;
+          gap: 4px;
+          &.added { color: #67c23a; }
+          &.removed { color: #f56c6c; }
+        }
+      }
+    }
+    .diff-lines {
+      max-height: 300px;
+      overflow-y: auto;
+      background-color: #fafafa;
+      font-family: 'Monaco', 'Consolas', monospace;
+      font-size: 11px;
+      line-height: 1.5;
+    }
+    .diff-line {
+      display: flex;
+      padding: 1px 0;
+      .line-num {
+        width: 32px;
+        text-align: right;
+        padding: 0 8px;
+        color: #909399;
+        background-color: #f0f0f0;
+        user-select: none;
+        flex-shrink: 0;
+        &.old { border-right: 1px solid #e4e7ed; }
+        &.new { border-right: 1px solid #e4e7ed; }
+      }
+      .line-prefix {
+        width: 20px;
+        text-align: center;
+        flex-shrink: 0;
+        font-weight: bold;
+      }
+      .line-content {
+        flex: 1;
+        white-space: pre-wrap;
+        word-break: break-all;
+        padding-right: 8px;
+      }
+      &.added {
+        background-color: #e6ffec;
+        .line-prefix { color: #67c23a; }
+        .line-content { background-color: #e6ffec; }
+      }
+      &.removed {
+        background-color: #ffe6e6;
+        .line-prefix { color: #f56c6c; }
+        .line-content { background-color: #ffe6e6; text-decoration: line-through; color: #f56c6c; }
+      }
+      &.unchanged {
+        .line-content { color: #606266; }
+      }
+    }
+  }
   .prompt-diff-container { display: flex; gap: 16px; margin-top: 12px; @media (max-width: 768px) { flex-direction: column; } }
   .diff-panel { flex: 1; border: 1px solid #e4e7ed; border-radius: 4px; overflow: hidden;
     .diff-header { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; font-size: 13px; font-weight: 500;

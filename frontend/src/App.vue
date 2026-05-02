@@ -79,18 +79,28 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { checkApiHealth } from './api/index'
 
 const isConnected = ref(false)
+let healthInterval = null
 
-onMounted(async () => {
+async function checkHealth() {
   try {
     await checkApiHealth()
     isConnected.value = true
-  } catch (e) {
+  } catch {
     isConnected.value = false
   }
+}
+
+onMounted(() => {
+  checkHealth()  // 立即检查一次
+  healthInterval = setInterval(checkHealth, 10000)  // 每10秒心跳
+})
+
+onUnmounted(() => {
+  if (healthInterval) clearInterval(healthInterval)
 })
 </script>
 

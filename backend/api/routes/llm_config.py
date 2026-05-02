@@ -9,6 +9,7 @@ import os
 import json
 import httpx
 import uuid
+import datetime
 from typing import Optional, List, Dict, Any, Tuple
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -71,6 +72,19 @@ class TestConnectionRequest(BaseModel):
     api_base_url: Optional[str] = None
     api_key: Optional[str] = None
     model: Optional[str] = None
+
+
+class SystemPromptRequest(BaseModel):
+    """System prompt save request model."""
+    system_prompt: str = Field(..., description="System prompt text")
+    profile_id: Optional[str] = Field(default=None, description="Optional profile ID to save to")
+
+
+class SystemPromptResponse(BaseModel):
+    """System prompt response model."""
+    system_prompt: str
+    profile_id: Optional[str] = None
+    saved_at: str
 
 
 def _load_config() -> dict:
@@ -165,6 +179,93 @@ async def save_llm_config(request: LLMConfigRequest):
             "include_history_days": new_config["include_history_days"],
             "has_api_key": bool(new_config["api_key"])
         }
+    }
+
+
+# ==================== System Prompt Management ====================
+
+def _get_system_prompt_storage_path(profile_id: str = None) -> str:
+    """Get the file path for system prompt storage."""
+    if profile_id:
+        return os.path.join(PROFILES_DIR, f"{profile_id}_system_prompt.json")
+    return os.path.join(CONFIG_DIR, "system_prompt.json")
+
+
+def _load_system_prompt(profile_id: str = None) -> str:
+    """Load system prompt from file or profile."""
+    # If profile_id is provided, try to load from profile first
+    if profile_id:
+        profile = _load_profile(profile_id)
+        if profile and profile.get("system_prompt"):
+            return profile["system_prompt"]
+
+    # Try to load from dedicated system prompt file
+    path = _get_system_prompt_storage_path(profile_id)
+    if os.path.exists(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                return data.get("system_prompt", "")
+        except Exception as e:
+            print(f"[SystemPrompt] Error loading: {e}")
+
+    # Fallback to default from LLMConfig
+    try:
+        from core.config import LLMConfig
+        return LLMConfig.system_prompt
+    except ImportError:
+        return ""
+
+
+def _save_system_prompt_to_file(system_prompt: str, profile_id: str = None) -> str:
+    """Save system prompt to file. Returns the saved timestamp."""
+    path = _get_system_prompt_storage_path(profile_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    data = {
+        "system_prompt": system_prompt,
+        "saved_at": datetime.datetime.now().isoformat()
+    }
+
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+    return data["saved_at"]
+
+
+@router.get("/system-prompt", response_model=SystemPromptResponse)
+async def get_system_prompt(profile_id: Optional[str] = None):
+    """
+    Get the current system prompt.
+
+    If profile_id is provided, loads from that profile.
+    Otherwise loads from default storage.
+    Falls back to the default system prompt from config.
+    """
+    system_prompt = _load_system_prompt(profile_id)
+
+    return SystemPromptResponse(
+        system_prompt=system_prompt,
+        profile_id=profile_id,
+        saved_at=datetime.datetime.now().isoformat()
+    )
+
+
+@router.post("/system-prompt")
+async def save_system_prompt(request: SystemPromptRequest):
+    """
+    Save the system prompt.
+
+    If profile_id is provided, saves to that profile's storage.
+    Otherwise saves to default storage.
+    """
+    saved_at = _save_system_prompt_to_file(request.system_prompt, request.profile_id)
+
+    return {
+        "status": "success",
+        "message": "System prompt saved successfully",
+        "saved_at": saved_at,
+        "profile_id": request.profile_id
     }
 
 
@@ -313,27 +414,41 @@ async def list_available_models():
     }
 
 
-def get_llm_config_dict(profile_id: str = None) -> dict:
+def get_llm_config_dict(
+    profile_id: str = None, custom_system_prompt: Optional[str] = None
+) -> dict:
     """
     Get LLM configuration as dict for use by other modules.
 
     Args:
         profile_id: Optional profile ID. If provided, loads from that profile.
                    If None, loads from legacy config file.
+        custom_system_prompt: Optional custom prompt for one-time override.
 
     This function is used by the backtest route to get saved LLM settings.
     """
+    config: dict
     if profile_id:
         profile = _load_profile(profile_id)
         if profile:
-            return {
+            config = {
                 "api_base_url": profile.get("api_base_url", "https://api.openai.com/v1"),
                 "api_key": profile.get("api_key", ""),
                 "model": profile.get("model", "gpt-4o-mini"),
                 "temperature": profile.get("temperature", 0.1),
                 "include_history_days": profile.get("include_history_days", 30)
             }
-    return _load_config()
+        else:
+            config = _load_config()
+    else:
+        config = _load_config()
+
+    resolved_system_prompt = _load_system_prompt(profile_id)
+    if isinstance(custom_system_prompt, str) and custom_system_prompt.strip():
+        resolved_system_prompt = custom_system_prompt
+    config["system_prompt"] = resolved_system_prompt
+
+    return config
 
 
 # ==================== Profile Management ====================
@@ -671,7 +786,7 @@ def resolve_judge_config(judge_config: dict) -> dict:
                 "model": model_from_profile if model_from_profile else "Qwen3-Coder-Next",
                 "temperature": profile.get("temperature", 0.3),
                 "include_history_days": profile.get("include_history_days", 30),
-                "max_tokens": profile.get("max_tokens", 8192),  # 从 Profile 读取 max_tokens
+                "max_tokens": profile.get("max_tokens", 262144),  # 从 Profile 读取 max_tokens
             }
             print(f"[resolve_judge_config] Loaded profile '{profile_id}': model={result['model']}, api_base_url={result['api_base_url']}")
         else:
@@ -683,7 +798,7 @@ def resolve_judge_config(judge_config: dict) -> dict:
                 "model": "Qwen3-Coder-Next",
                 "temperature": 0.3,
                 "include_history_days": 30,
-                "max_tokens": 8192,
+                "max_tokens": 262144,
             }
     else:
         # 没有profile_id时使用默认值
@@ -693,7 +808,7 @@ def resolve_judge_config(judge_config: dict) -> dict:
             "model": "Qwen3-Coder-Next",
             "temperature": 0.3,
             "include_history_days": 30,
-            "max_tokens": 8192,
+            "max_tokens": 262144,
         }
 
     # Step 2: 使用内联字段覆盖Profile配置

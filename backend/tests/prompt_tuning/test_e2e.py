@@ -72,6 +72,7 @@ def mock_judge_config():
         "api_key": "judge-key",
         "model": "gpt-4o-mini",
         "temperature": 0.3,
+        "use_function_call": False,  # Use call_judge instead of call_with_tools
     }
 
 
@@ -209,6 +210,7 @@ class TestOrchestratorE2E:
                                     "backend.prompt_tuning.orchestrator.JudgeLLMClient"
                                 ) as mock_judge_cls:
                                     mock_judge = MagicMock()
+                                    mock_judge.use_function_call = False  # Use call_judge
                                     mock_judge.call_judge.return_value = {
                                         "new_prompt": "Optimized: You are a trader. Focus on trend following.",
                                         "analysis": "Improved trend detection",
@@ -354,6 +356,7 @@ class TestOrchestratorE2E:
                                     "backend.prompt_tuning.orchestrator.JudgeLLMClient"
                                 ) as mock_judge_cls:
                                     mock_judge = MagicMock()
+                                    mock_judge.use_function_call = False  # Use call_judge
                                     mock_judge.call_judge.return_value = {
                                         "new_prompt": "",  # Empty prompt indicates failure
                                         "analysis": "Judge LLM error: API timeout",

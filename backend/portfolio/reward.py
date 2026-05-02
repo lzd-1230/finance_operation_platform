@@ -52,7 +52,8 @@ class PortfolioReward:
         benchmark_return: float,
         total_value: float,
         initial_value: float,
-        terminated: bool = False
+        terminated: bool = False,
+        exposure_uncertainty: float = 0.0
     ) -> Tuple[float, Dict, np.ndarray]:
         """
         计算组合奖励（简化版本）
@@ -66,6 +67,7 @@ class PortfolioReward:
             benchmark_return: 基准收益率
             total_value: 当前总资产
             initial_value: 初始资产
+            exposure_uncertainty: 当前持仓不确定性暴露 (0~1)
             terminated: 是否 episode 结束
 
         Returns:
@@ -98,12 +100,19 @@ class PortfolioReward:
             drawdown = (initial_value - total_value) / initial_value
             drawdown_penalty = drawdown * 10
 
+        # 5. Uncertainty exposure penalty
+        uncertainty_penalty = self.config.weight_uncertainty * max(
+            0.0,
+            float(exposure_uncertainty) - float(self.config.uncertainty_threshold),
+        )
+
         # Calculate reward (simplified, aligned with SingleStockDayEnv)
         reward = (
             self.w1 * normalized_return -
             self.w2 * downside_risk +
             self.w3 * differential_return -
-            drawdown_penalty
+            drawdown_penalty -
+            uncertainty_penalty
         )
 
         # Terminal reward
@@ -125,11 +134,16 @@ class PortfolioReward:
             'downside_penalty': -self.w2 * downside_risk,
             'differential_return': self.w3 * differential_return,
             'drawdown_penalty': -drawdown_penalty,
+            'uncertainty_penalty': -uncertainty_penalty,
             'terminal_reward': terminal_reward,
             'terminal_diff_reward': terminal_diff_reward,
             'raw_portfolio_return': portfolio_return,
             'raw_benchmark_return': benchmark_return,
             'excess_return': excess_return,
+            'uncertainty_exposure': float(exposure_uncertainty),
+            'max_drawdown': self.risk_metrics.calculate_max_drawdown(
+                np.cumprod(1 + np.array(self.portfolio_returns_history))
+            ) if len(self.portfolio_returns_history) > 0 else 0.0,
         }
 
         # MHV reward vector (5 heads, aligned with SingleStockDayEnv)
@@ -140,7 +154,7 @@ class PortfolioReward:
         # Head 4: Cost (placeholder, transaction cost deducted implicitly in rebalance)
         reward_vector = np.array([
             self.w1 * normalized_return + terminal_reward,
-            -(self.w2 * downside_risk + drawdown_penalty),
+            -(self.w2 * downside_risk + drawdown_penalty + uncertainty_penalty),
             self.w3 * differential_return + terminal_diff_reward,
             0.0,  # Placeholder for efficiency (Portfolio doesn't compute Treynor)
             0.0   # Placeholder for cost (transaction cost handled in execution)

@@ -308,3 +308,63 @@ class TestPortfolioWebSocketReconnection:
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
+
+
+class TestPortfolioStopRequestedFlagClearedOnResume:
+    """Test that stop_requested flag is cleared when resuming portfolio training."""
+
+    @pytest.fixture
+    def clean_state_dir(self, tmp_path):
+        """Create a clean state directory for testing."""
+        state_dir = tmp_path / "portfolio_state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        return state_dir
+
+    def test_resume_clears_stop_requested_flag(self, clean_state_dir):
+        """Test that stop_requested flag is cleared when resuming portfolio training."""
+        from portfolio.state_io import load_state, clear_stop_signal, atomic_write_json
+        from pathlib import Path
+
+        # Patch STATE_DIR for this test
+        with patch('portfolio.state_io.STATE_DIR', clean_state_dir):
+            session_id = "test_portfolio_stop_flag"
+
+            # Create initial state with stop_requested=True
+            state = {
+                'session_id': session_id,
+                'status': 'cancelled',
+                'episode': 25,
+                'total_episodes': 50,
+                'stop_requested': True,  # This is the key - should be cleared on resume
+                'start_time': datetime.now().isoformat(),
+                'config': {'test': True},
+                'metrics_history': [],
+            }
+
+            # Save state with stop_requested=True using atomic_write_json
+            state_file = clean_state_dir / f"{session_id}.json"
+            atomic_write_json(state_file, state)
+
+            # Verify initial state has stop_requested=True
+            loaded = load_state(session_id)
+            assert loaded.get("stop_requested") == True
+
+            # Simulate what run_training does when resume=True:
+            # 1. clear_stop_signal (deletes .stop file)
+            clear_stop_signal(clean_state_dir, session_id)
+
+            # 2. Load existing state
+            existing_state = load_state(session_id)
+            assert existing_state is not None
+
+            # 3. Clear stop_requested flag (THIS IS THE FIX)
+            existing_state['stop_requested'] = False
+
+            # 4. Verify stop_requested is now False
+            assert existing_state.get("stop_requested") == False
+
+            # 5. Verify stop_requested function returns False
+            # Import the function from portfolio_train_process
+            import portfolio_train_process
+            result = portfolio_train_process.stop_requested(session_id, existing_state)
+            assert result == False

@@ -3,7 +3,7 @@ LLM回测数据持久化管理器。
 
 保存：
 - Step0 完整 prompt
-- 其余 step 的 prompt 前250字符
+- 每个 step 的完整真实 prompt
 - 每步 action 决策
 - 完整回测结果（用于图表渲染）
 - 断点恢复检查点
@@ -134,18 +134,18 @@ class LLMDataSaver:
             f.write(prompt)
         return str(file_path)
 
-    def save_step_prompt(self, step_idx: int, prompt: str, max_length: int = 250) -> str:
-        """保存step_idx的prompt（前max_length字符）
+    def save_step_prompt(self, step_idx: int, prompt: str, max_length: Optional[int] = None) -> str:
+        """保存step_idx的真实prompt。
 
         Args:
             step_idx: 步骤索引
             prompt: prompt内容
-            max_length: 最大保存长度，默认250字符
+            max_length: 可选最大保存长度。默认None表示保存完整prompt，便于审计。
 
         Returns:
             保存的文件路径
         """
-        truncated_prompt = prompt[:max_length]
+        truncated_prompt = prompt if max_length is None else prompt[:max_length]
         file_path = self.data_dir / f"step_{step_idx}_prompt.txt"
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(truncated_prompt)
@@ -158,7 +158,9 @@ class LLMDataSaver:
         action_type: str,
         price: float,
         reasoning: str = None,
-        date: Optional[str] = None
+        date: Optional[str] = None,
+        parse_status: Optional[str] = None,
+        parse_note: Optional[str] = None,
     ) -> None:
         """保存action决策（追加到jsonl文件）
 
@@ -169,6 +171,8 @@ class LLMDataSaver:
             price: 当前价格
             reasoning: 模型推理结果（根据debug模式决定保存策略）
             date: 对应日期（YYYY-MM-DD）
+            parse_status: LLM响应解析状态
+            parse_note: LLM响应解析说明
         """
         if not self.is_active():
             return
@@ -182,6 +186,11 @@ class LLMDataSaver:
 
         if date:
             record = {"date": date, **record}
+
+        if parse_status:
+            record["parse_status"] = parse_status
+        if parse_note:
+            record["parse_note"] = parse_note
 
         # 根据debug模式决定reasoning保存策略
         if reasoning:
@@ -647,17 +656,27 @@ class LLMDataSaver:
                 metadata = self.get_metadata()
                 if metadata:
                     metadata_config = metadata.get('config', {})
+                    if not isinstance(metadata_config, dict):
+                        metadata_config = {}
             except Exception:
                 pass
 
             # 合并result中的config和metadata中的config
             result_config = result.get('config', {})
+            if not isinstance(result_config, dict):
+                result_config = {}
             merged_config = {**metadata_config, **result_config}
+            resolved_agent_type = (
+                result.get('agent_type')
+                or result_config.get('agent_type')
+                or metadata_config.get('agent_type')
+                or 'llm'
+            )
 
             return {
                 'session_id': self.session_id,
                 'status': result.get('status', 'unknown'),
-                'agent_type': result.get('agent_type', 'llm'),
+                'agent_type': resolved_agent_type,
                 'stock_code': result.get('stock_code', merged_config.get('stock_code', '')),
                 'start_time': result.get('start_time', ''),
                 'end_time': result.get('end_time', ''),
@@ -675,12 +694,16 @@ class LLMDataSaver:
 
         if metadata:
             checkpoint = metadata.get('checkpoint', {})
+            metadata_config = metadata.get('config', {})
+            if not isinstance(metadata_config, dict):
+                metadata_config = {}
+            resolved_agent_type = metadata_config.get('agent_type') or 'llm'
             return {
                 'session_id': self.session_id,
                 'status': 'incomplete',
-                'agent_type': 'llm',
+                'agent_type': resolved_agent_type,
                 'created_at': metadata.get('created_at', ''),
-                'config': metadata.get('config', {}),
+                'config': metadata_config,
                 'checkpoint': checkpoint,
                 'has_step_data': (self.data_dir / "step_data.jsonl").exists()
             }
@@ -797,35 +820,56 @@ class LLMDataSaver:
         return chunks
 
 
-def list_all_sessions(agent_type: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
-    """列出所有已保存的回测会话
+def _list_ppo_sessions(limit: int = 50) -> List[Dict[str, Any]]:
+    """读取 PPO 回测会话列表
 
     Args:
-        agent_type: 过滤的agent类型 (llm 或 None表示全部)
         limit: 最大返回数量
 
     Returns:
-        会话摘要列表
+        PPO 会话摘要列表
     """
-    base_dir = Path(_DEFAULT_BASE_DIR)
-    if not base_dir.exists():
-        return []
+    from pathlib import Path
+    import json
+    from backtest.state_manager import get_state_manager
 
-    signature = _build_session_signature(base_dir)
-    if _session_list_cache["signature"] != signature:
-        sessions: List[Dict[str, Any]] = []
-        for session_dir in base_dir.iterdir():
-            if not session_dir.is_dir():
-                continue
+    try:
+        state_manager = get_state_manager()
+        ppo_state_dir = Path(state_manager._state_dir) / "ppo"
 
+        if not ppo_state_dir.exists():
+            return []
+
+        sessions = []
+        for state_file in ppo_state_dir.glob("*.json"):
             try:
-                saver = LLMDataSaver(session_dir.name, create_dir=False)
-                summary = saver.get_summary()
-            except Exception:
-                continue  # 损坏的session会被静默跳过
+                with open(state_file, 'r', encoding='utf-8') as f:
+                    state = json.load(f)
 
-            if summary:
+                # 转换为与 LLM 回测相同的格式
+                config = state.get('config', {})
+                result = state.get('result', {})
+                metrics = result.get('metrics', {}) if result else {}
+
+                summary = {
+                    'session_id': state.get('session_id', state_file.stem),
+                    'agent_type': 'ppo',
+                    'status': state.get('status', 'unknown'),
+                    'stock_code': config.get('stock_code', ''),
+                    'start_time': state.get('start_time', ''),
+                    'end_time': state.get('updated_at', '') if state.get('status') in ['completed', 'cancelled', 'failed'] else '',
+                    'created_at': state.get('created_at', ''),
+                    'metrics': {
+                        'total_return': metrics.get('total_return'),
+                        'max_drawdown': metrics.get('max_drawdown'),
+                        'trading_days': metrics.get('trading_days'),
+                        'baseline_return': metrics.get('baseline_return'),
+                        'excess_return': metrics.get('excess_return'),
+                    } if metrics else {},
+                }
                 sessions.append(summary)
+            except Exception:
+                continue  # 损坏的状态文件会被静默跳过
 
         # 按时间排序（最新的在前）
         sessions.sort(
@@ -833,10 +877,67 @@ def list_all_sessions(agent_type: Optional[str] = None, limit: int = 50) -> List
             reverse=True
         )
 
-        _session_list_cache["signature"] = signature
-        _session_list_cache["sessions"] = sessions
+        return sessions[:max(0, limit)]
+    except Exception as e:
+        print(f"[list_all_sessions] Error reading PPO sessions: {e}")
+        return []
 
-    sessions = _session_list_cache["sessions"]
+
+def list_all_sessions(agent_type: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    """列出所有已保存的回测会话（包括 LLM 和 PPO）
+
+    Args:
+        agent_type: 过滤的agent类型 (llm/ppo 或 None表示全部)
+        limit: 最大返回数量
+
+    Returns:
+        会话摘要列表
+    """
+    sessions: List[Dict[str, Any]] = []
+
+    # 1. 读取 LLM 回测数据
+    if not agent_type or agent_type == 'llm':
+        base_dir = Path(_DEFAULT_BASE_DIR)
+        if base_dir.exists():
+            signature = _build_session_signature(base_dir)
+            if _session_list_cache["signature"] != signature:
+                llm_sessions = []
+                for session_dir in base_dir.iterdir():
+                    if not session_dir.is_dir():
+                        continue
+
+                    try:
+                        saver = LLMDataSaver(session_dir.name, create_dir=False)
+                        summary = saver.get_summary()
+                    except Exception:
+                        continue  # 损坏的session会被静默跳过
+
+                    if summary:
+                        llm_sessions.append(summary)
+
+                # 按时间排序（最新的在前）
+                llm_sessions.sort(
+                    key=lambda x: x.get('end_time') or x.get('start_time') or x.get('created_at') or '',
+                    reverse=True
+                )
+
+                _session_list_cache["signature"] = signature
+                _session_list_cache["sessions"] = llm_sessions
+
+            sessions.extend(_session_list_cache["sessions"])
+
+    # 2. 读取 PPO 回测数据
+    if not agent_type or agent_type == 'ppo':
+        ppo_sessions = _list_ppo_sessions(limit * 2)  # 获取更多以便后续排序
+        sessions.extend(ppo_sessions)
+
+    # 3. 合并后按时间排序（最新的在前）
+    sessions.sort(
+        key=lambda x: x.get('end_time') or x.get('start_time') or x.get('created_at') or '',
+        reverse=True
+    )
+
+    # 4. 如果指定了 agent_type，过滤结果
     if agent_type:
         sessions = [s for s in sessions if s.get('agent_type') == agent_type]
 

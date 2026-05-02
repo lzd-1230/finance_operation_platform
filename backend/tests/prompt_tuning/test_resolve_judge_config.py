@@ -76,7 +76,7 @@ class TestResolveJudgeConfig:
         assert resolved["api_key"] == ""
         assert resolved["model"] == "Qwen3-Coder-Next"
         assert resolved["temperature"] == 0.3
-        assert resolved["max_tokens"] == 8192
+        assert resolved["max_tokens"] == 262144
         assert "profile_id" not in resolved
 
     def test_resolve_judge_config_with_model_only(self):
@@ -90,7 +90,7 @@ class TestResolveJudgeConfig:
         assert resolved["api_key"] == ""
         assert resolved["model"] == "claude-3-5-sonnet"
         assert resolved["temperature"] == 0.3
-        assert resolved["max_tokens"] == 8192
+        assert resolved["max_tokens"] == 262144
 
 
 if __name__ == "__main__":

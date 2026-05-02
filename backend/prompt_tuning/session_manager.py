@@ -38,32 +38,35 @@ class TuningSessionManager:
     def _recover_sessions_on_startup(self):
         """服务器启动时检查并恢复running状态的会话。
 
-        当服务器重启时，后台任务已丢失，需要将所有running状态的会话标记为failed。
+        注意：不再自动将会话标记为失败，因为服务器重启后无法准确判断进程是否存活。
+        保持原状态不变，由用户手动处理或等待进程心跳超时。
         """
         try:
             state_mgr = get_db_tuning_state_manager()
             disk_sessions = state_mgr.list_sessions()
-            recovered_count = 0
+            running_count = 0
 
             for s in disk_sessions:
+                # 跳过空 session_id 的损坏会话
+                if not s.session_id:
+                    print("[SessionMgr] Skipping corrupted session with empty session_id")
+                    continue
                 if s.status in ("running", "pending"):
-                    # 检查是否有活着的task或subprocess
-                    if not self.is_task_alive(s.session_id):
-                        # 标记为failed，因为后台任务已丢失
-                        s.status = "failed"
-                        s.error_message = (
-                            "会话在服务器重启后被自动标记为失败，请重新开始"
-                        )
-                        s.updated_at = datetime.now().isoformat()
-                        state_mgr.save_session(s)
-                        recovered_count += 1
-                        print(f"[SessionMgr] Recovered zombie session: {s.session_id}")
+                    running_count += 1
+                    print(f"[SessionMgr] Found running session on startup: {s.session_id}, status={s.status}, pid={s.pid}")
 
-            if recovered_count > 0:
+                    # 检查进程是否存活
+                    if s.pid:
+                        is_alive = self.check_disk_session_process_alive(s)
+                        print(f"[SessionMgr]   Process {s.pid} alive: {is_alive}")
+
+            if running_count > 0:
                 print(
-                    f"[SessionMgr] Startup recovery: marked {recovered_count} zombie sessions as failed"
+                    f"[SessionMgr] Startup: found {running_count} running/pending sessions. "
+                    f"Call recover_running_sessions() to restore polling tasks."
                 )
         except Exception as e:
+            print(f"[SessionMgr] Startup recovery check failed: {e}")
             print(f"[SessionMgr] Startup recovery failed: {e}")
 
     def get_session(self, session_id: str) -> Optional[TuningSession]:
@@ -72,12 +75,52 @@ class TuningSessionManager:
         if session is None:
             session = get_db_tuning_state_manager().load_session(session_id)
             if session:
+                # Repair stale "judging" round statuses from older sessions
+                for r in session.rounds:
+                    if r.status == "judging" and r.backtest_results:
+                        r.status = "completed"
                 self._sessions[session_id] = session
         return session
 
+    @staticmethod
+    def _parse_updated_at(value: Optional[str]) -> Optional[datetime]:
+        """Parse ISO timestamp safely."""
+        if not value:
+            return None
+        if isinstance(value, datetime):
+            return value
+        try:
+            # Accept RFC3339 trailing Z.
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+
+    def _is_newer_or_equal(self, candidate: TuningSession, existing: TuningSession) -> bool:
+        """Return True if candidate should replace existing in memory."""
+        candidate_ts = self._parse_updated_at(candidate.updated_at)
+        existing_ts = self._parse_updated_at(existing.updated_at)
+
+        if candidate_ts and existing_ts:
+            return candidate_ts >= existing_ts
+        if candidate_ts and not existing_ts:
+            return True
+        if existing_ts and not candidate_ts:
+            return False
+        # If both timestamps are missing/unparseable, keep latest write behavior.
+        return True
+
     def set_session(self, session: TuningSession):
-        """Store session in memory."""
+        """Store session in memory, preventing stale overwrite when possible."""
         with self._sync_lock:
+            existing = self._sessions.get(session.session_id)
+            if existing and not self._is_newer_or_equal(session, existing):
+                print(
+                    f"[SessionMgr] Skip stale in-memory overwrite: "
+                    f"session={session.session_id}, "
+                    f"candidate.updated_at={session.updated_at}, "
+                    f"existing.updated_at={existing.updated_at}"
+                )
+                return
             self._sessions[session.session_id] = session
 
     def remove_session(self, session_id: str):
@@ -158,41 +201,95 @@ class TuningSessionManager:
             return True
         return False
 
+    def is_process_alive_by_pid(self, pid: int) -> bool:
+        """Check if a process is still running by PID.
+
+        Args:
+            pid: Process ID to check
+
+        Returns:
+            True if process is running, False otherwise
+        """
+        import psutil
+        try:
+            return psutil.pid_exists(pid) and psutil.Process(pid).is_running()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            return False
+
+    def check_disk_session_process_alive(self, session: TuningSession) -> bool:
+        """Check if a session from disk still has a running process.
+
+        Args:
+            session: Session to check
+
+        Returns:
+            True if process is alive, False otherwise
+        """
+        if session.pid is None:
+            return False
+        return self.is_process_alive_by_pid(session.pid)
+
     def list_all_sessions(self) -> List[TuningSession]:
-        """List all sessions (memory + database) with zombie detection and state sync.
+        """List all sessions (memory + database).
 
         Returns:
             List of all sessions, sorted by created_at descending
         """
         state_mgr = get_db_tuning_state_manager()
-
-        # First, perform zombie detection and mark sessions as failed
-        disk_sessions = state_mgr.list_sessions()
-        for s in disk_sessions:
-            if s.status in ("running", "pending"):
-                if not self.is_task_alive(s.session_id):
-                    s.status = "failed"
-                    s.error_message = "会话在服务器重启后被自动标记为失败"
-                    s.updated_at = datetime.now().isoformat()
-                    try:
-                        state_mgr.save_session(s)
-                        print(
-                            f"[SessionMgr] Marked zombie session {s.session_id} as failed"
-                        )
-                    except Exception as e:
-                        print(
-                            f"[SessionMgr] Failed to save zombie session {s.session_id}: {e}"
-                        )
-
-        # Reload sessions from database to get the latest state
         disk_sessions = state_mgr.list_sessions()
 
-        # Merge: memory sessions take priority
-        merged = {}
+        # 不再自动标记僵尸会话为失败，避免服务器重启时误判
+        # 僵尸检测由 check_zombie_sessions 方法处理
+
+        merged: Dict[str, TuningSession] = {}
+        disk_map: Dict[str, TuningSession] = {}
+        memory_map: Dict[str, TuningSession] = {}
+
         for s in disk_sessions:
-            merged[s.session_id] = s
+            if s.session_id:
+                disk_map[s.session_id] = s
         for s in self._sessions.values():
-            merged[s.session_id] = s
+            if s.session_id:
+                memory_map[s.session_id] = s
+
+        all_session_ids = set(disk_map.keys()) | set(memory_map.keys())
+        for session_id in all_session_ids:
+            disk_session = disk_map.get(session_id)
+            memory_session = memory_map.get(session_id)
+
+            if disk_session is None:
+                merged[session_id] = memory_session
+                continue
+            if memory_session is None:
+                merged[session_id] = disk_session
+                continue
+
+            disk_updated = self._parse_updated_at(disk_session.updated_at)
+            memory_updated = self._parse_updated_at(memory_session.updated_at)
+
+            chosen = None
+            if disk_updated and memory_updated:
+                chosen = (
+                    disk_session if disk_updated >= memory_updated else memory_session
+                )
+            elif disk_updated and not memory_updated:
+                chosen = disk_session
+            elif memory_updated and not disk_updated:
+                chosen = memory_session
+            else:
+                # No reliable timestamp: for running/pending prefer persisted state.
+                chosen = disk_session
+
+            if chosen is disk_session and memory_session is not disk_session:
+                print(
+                    f"[SessionMgr] list_all_sessions uses disk snapshot: "
+                    f"session={session_id}, "
+                    f"memory_round={memory_session.current_round}, "
+                    f"disk_round={disk_session.current_round}, "
+                    f"memory_updated={memory_session.updated_at}, "
+                    f"disk_updated={disk_session.updated_at}"
+                )
+            merged[session_id] = chosen
 
         result = list(merged.values())
         result.sort(key=lambda s: s.created_at, reverse=True)
@@ -232,6 +329,9 @@ class TuningSessionManager:
             state_mgr = get_db_tuning_state_manager()
             disk_sessions = state_mgr.list_sessions()
             for s in disk_sessions:
+                # 跳过空 session_id 的损坏会话
+                if not s.session_id:
+                    continue
                 if s.session_id in sessions_copy:
                     continue
                 if s.status not in ("running", "pending"):
@@ -369,6 +469,9 @@ class TuningSessionManager:
         disk_sessions = state_mgr.list_sessions()
 
         for s in disk_sessions:
+            # 跳过空 session_id 的损坏会话
+            if not s.session_id:
+                continue
             if s.status in ("running", "pending") and not self.is_task_alive(
                 s.session_id
             ):
@@ -379,6 +482,88 @@ class TuningSessionManager:
                 self._sessions[s.session_id] = s
                 recovered.append(s.session_id)
                 print(f"[SessionMgr] Recovered zombie session: {s.session_id}")
+
+        return recovered
+
+    async def recover_running_sessions(self) -> List[str]:
+        """恢复服务器重启后仍在运行的会话轮询任务。
+
+        检查所有 running/pending 状态的会话，如果其子进程仍在运行，
+        则重新启动轮询任务以继续接收进度更新。
+
+        Returns:
+            List of recovered session IDs
+        """
+        import asyncio
+
+        recovered = []
+        state_mgr = get_db_tuning_state_manager()
+        disk_sessions = state_mgr.list_sessions()
+
+        for s in disk_sessions:
+            # 跳过空 session_id 的损坏会话
+            if not s.session_id:
+                continue
+            if s.status not in ("running", "pending"):
+                continue
+            if s.pid is None:
+                print(
+                    f"[SessionMgr] Session {s.session_id} has no PID, marking as failed"
+                )
+                s.status = "failed"
+                s.error_message = "会话缺少子进程 PID，已自动标记为失败"
+                s.updated_at = datetime.now().isoformat()
+                state_mgr.save_session(s)
+                self.set_session(s)
+                continue
+
+            # 检查进程是否仍然存活
+            is_alive = self.check_disk_session_process_alive(s)
+            if not is_alive:
+                print(f"[SessionMgr] Session {s.session_id} process {s.pid} is dead, marking as failed")
+                s.status = "failed"
+                s.error_message = f"子进程 (PID: {s.pid}) 在服务器重启后已终止"
+                s.updated_at = datetime.now().isoformat()
+                state_mgr.save_session(s)
+                self.set_session(s)
+                continue
+
+            # 进程仍在运行，恢复轮询任务
+            print(f"[SessionMgr] Recovering session {s.session_id}, process {s.pid} is alive")
+
+            # 已有活跃 task 时跳过（幂等）
+            if self.is_task_alive(s.session_id):
+                print(
+                    f"[SessionMgr] Session {s.session_id} already has an active task/subprocess, skipping"
+                )
+                continue
+
+            # 加载完整的 session
+            full_session = state_mgr.load_session(s.session_id)
+            if not full_session:
+                print(f"[SessionMgr] Failed to load session {s.session_id}")
+                continue
+
+            self.set_session(full_session)
+
+            # 重新启动轮询任务
+            try:
+                # 延迟导入以避免循环依赖
+                from backend.api.routes.prompt_tuning import (
+                    _run_tuning_subprocess,
+                )
+
+                task = asyncio.create_task(
+                    _run_tuning_subprocess(
+                        s.session_id, full_session, recover_existing=True
+                    )
+                )
+                self._running_tasks[s.session_id] = task
+                self._last_heartbeat[s.session_id] = time.time()
+                recovered.append(s.session_id)
+                print(f"[SessionMgr] Recovered polling task for session {s.session_id}")
+            except Exception as e:
+                print(f"[SessionMgr] Failed to recover session {s.session_id}: {e}")
 
         return recovered
 

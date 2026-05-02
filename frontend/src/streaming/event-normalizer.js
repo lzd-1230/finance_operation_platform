@@ -245,6 +245,30 @@ export class EventNormalizer {
         })
         break
 
+      case 'judging_case_start':
+        this.callbacks.onJudgingCaseStart?.({
+          ...payload,
+          sessionId,
+          timestamp,
+        })
+        break
+
+      case 'judging_case_result':
+        this.callbacks.onJudgingCaseResult?.({
+          ...payload,
+          sessionId,
+          timestamp,
+        })
+        break
+
+      case 'judging_final':
+        this.callbacks.onJudgingFinal?.({
+          ...payload,
+          sessionId,
+          timestamp,
+        })
+        break
+
       case 'judge_result':
         this.callbacks.onJudgeResult?.({
           ...payload,

@@ -104,6 +104,14 @@ class PortfolioEnv:
         self.current_date_idx: int = 0
         self.current_seq_length: int = seq_length
         self.episode_step: int = 0
+        configured_upper = int(getattr(self.portfolio_config, "max_stocks_upper_bound", 0) or 0)
+        auto_upper = int(getattr(self.portfolio_config, "max_stocks", 0) or 0)
+        if auto_upper <= 0:
+            auto_upper = len(self.stock_codes)
+        self.max_stocks_upper_bound: int = max(
+            configured_upper if configured_upper > 0 else auto_upper,
+            len(self.stock_codes),
+        )
 
         # Action/observation spaces
         self._action_dim = None  # Will be set based on active_stocks
@@ -136,32 +144,8 @@ class PortfolioEnv:
         self._prediction_step = -1
 
     def _sample_active_stocks(self) -> List[str]:
-        """随机采样活跃股票
-
-        支持空仓（min_stocks=0）和自动 max_stocks（max_stocks=0 或 None）
-        """
-        # Get actual max_stocks (auto from pool size if 0 or None)
-        if self.portfolio_config.max_stocks is None or self.portfolio_config.max_stocks <= 0:
-            max_n = len(self.stock_codes)
-        else:
-            max_n = min(self.portfolio_config.max_stocks, len(self.stock_codes))
-
-        min_n = self.portfolio_config.min_stocks
-
-        # Handle edge case: min > max (use max)
-        if min_n > max_n:
-            n_stocks = max_n
-        else:
-            # Allow 0 stocks (empty position) when min_n = 0
-            n_stocks = np.random.randint(min_n, max_n + 1) if max_n > 0 else 0
-
-        # Random sample without replacement
-        if n_stocks > 0:
-            indices = np.random.choice(len(self.stock_codes), n_stocks, replace=False)
-            return [self.stock_codes[i] for i in indices]
-        else:
-            # Empty position (all cash)
-            return []
+        """返回当前股票池中的全部股票（全股票池逐步决策）。"""
+        return self.stock_codes.copy()
 
     def _get_current_prices(self) -> Dict[str, float]:
         """获取当前价格"""
@@ -196,14 +180,9 @@ class PortfolioEnv:
         if len(self.aligned_dates) == 0:
             raise ValueError("No aligned dates available! Check that stock data files exist.")
 
-        # 随机选择活跃股票
-        self.active_stocks = self._sample_active_stocks()
+        # 全股票池决策：每个 step 都在完整股票集合上做权重分配
+        self.active_stocks = self.stock_codes.copy()
         self._action_dim = len(self.active_stocks) + 1  # +1 for cash
-
-        # 随机选择起始日期
-        min_start = self.current_seq_length
-        max_start = max(min_start + 1, len(self.aligned_dates) - 100)
-        self.current_date_idx = np.random.randint(min_start, max_start + 1)
 
         # 随机上下文长度（如果启用）
         if self.portfolio_config.variable_context:
@@ -213,6 +192,11 @@ class PortfolioEnv:
             )
         else:
             self.current_seq_length = self.portfolio_config.base_seq_length
+
+        # 随机选择起始日期
+        min_start = self.current_seq_length
+        max_start = max(min_start + 1, len(self.aligned_dates) - 100)
+        self.current_date_idx = np.random.randint(min_start, max_start + 1)
 
         # 重置组合状态
         self.portfolio_state.reset(self.portfolio_config.initial_cash)
@@ -241,10 +225,13 @@ class PortfolioEnv:
         info = {
             'active_stocks': self.active_stocks.copy(),
             'n_stocks': len(self.active_stocks),
+            'valid_stock_count': len(self.active_stocks),
+            'stock_mask': [1] * len(self.active_stocks),
             'current_date_idx': self.current_date_idx,
             'seq_length': self.current_seq_length,
             'total_value': self.portfolio_state.total_value,
             'cash': self.portfolio_state.cash,
+            'positions': self.portfolio_state.positions.copy(),  # Current stock holdings
         }
 
         self.episode_step = 0
@@ -330,43 +317,46 @@ class PortfolioEnv:
         """
         self.episode_step += 1
 
-        # DEBUG: 打印 next_state 维度
-        next_state = self._build_state()
-        print(f"[PortfolioEnv.step] DEBUG: next_state.shape = {next_state.shape}, expected features = {self._get_num_features() + 5}")
-
-        # 1. Softmax 归一化动作
-        action = np.array(action)
+        # 1. 解析动作为权重（避免对已归一化动作二次 softmax）
+        action = np.asarray(action, dtype=np.float64).reshape(-1)
         if len(action) != self._action_dim:
             raise ValueError(f"Action dimension mismatch: expected {self._action_dim}, got {len(action)}")
 
-        # Softmax to get weights
-        exp_action = np.exp(action - np.max(action))  # Numerical stability
-        weights = exp_action / np.sum(exp_action)
+        finite_nonnegative = np.all(np.isfinite(action)) and np.all(action >= 0)
+        action_sum = float(np.sum(action))
+        if finite_nonnegative and action_sum > 0:
+            weights = action / action_sum
+        else:
+            sanitized = np.nan_to_num(action, nan=0.0, posinf=0.0, neginf=0.0)
+            exp_action = np.exp(sanitized - np.max(sanitized))
+            exp_sum = float(np.sum(exp_action))
+            if exp_sum <= 0:
+                weights = np.ones_like(sanitized) / len(sanitized)
+            else:
+                weights = exp_action / exp_sum
 
         stock_weights = weights[:-1]  # N stock weights
-        cash_weight = weights[-1]     # Cash weight
+        cash_weight = float(weights[-1])     # Cash target weight
 
         # 2. 获取当前价格
         prices = self._get_current_prices()
 
-        # 3. 计算目标持仓
-        total_value = self.portfolio_state.total_value
-        target_positions = {}
-
-        for i, code in enumerate(self.active_stocks):
-            price = prices.get(code, 0.0)
-            if price > 0:
-                target_value = total_value * stock_weights[i]
-                target_shares = int(target_value / price)
-                target_positions[code] = target_shares
-            else:
-                target_positions[code] = 0
+        # 3. 目标权重与调仓前权重
+        target_weights = {
+            code: float(stock_weights[i])
+            for i, code in enumerate(self.active_stocks)
+        }
+        prev_weights = {
+            code: self.portfolio_state.get_position_weight(code, prices.get(code, 0.0))
+            for code in self.active_stocks
+        }
+        prev_cash_weight = self.portfolio_state.get_cash_ratio()
 
         # 4. 执行再平衡（交易成本在execute_rebalance中自动扣除）
         # Handle empty position (all cash - no stocks to rebalance)
         if len(self.active_stocks) > 0:
             total_cost, shares_traded, new_positions = self.portfolio_state.execute_rebalance(
-                {code: stock_weights[i] for i, code in enumerate(self.active_stocks)},
+                target_weights,
                 prices,
                 self.cost_calculator
             )
@@ -394,12 +384,27 @@ class PortfolioEnv:
         truncated = False
 
         # 10. 计算奖励（简化版本，移除weights和turnover参数）
+        # 计算不确定性暴露（按调仓后实际权重）
+        actual_weights = {
+            code: self.portfolio_state.get_position_weight(code, new_prices.get(code, 0.0))
+            for code in self.active_stocks
+        }
+        uncertainty_by_stock = {
+            code: float(self._cached_predictions.get(code, {}).get('uncertainty', 0.5))
+            for code in self.active_stocks
+        }
+        uncertainty_exposure = float(sum(
+            actual_weights.get(code, 0.0) * uncertainty_by_stock.get(code, 0.5)
+            for code in self.active_stocks
+        ))
+
         reward, reward_components, reward_vector = self.reward_fn.calculate(
             portfolio_return,
             benchmark_return,
             new_total_value,
             self.initial_value,
-            terminated
+            exposure_uncertainty=uncertainty_exposure,
+            terminated=terminated,
         )
 
         # 11. 构建新状态
@@ -409,18 +414,22 @@ class PortfolioEnv:
                 self.current_seq_length,
                 self._get_num_features() + 5
             ), dtype=np.float32)  # +2账户 +3预测
+        else:
+            next_state = self._build_state()
 
         # 12. 构建 info（保留分析指标，但不用于训练奖励）
         # 计算实际现金权重和股票权重
         actual_cash_weight = self.portfolio_state.cash / new_total_value if new_total_value > 0 else 0.0
-        current_weights = np.array([
-            self.portfolio_state.get_position_weight(code, new_prices.get(code, 0.0))
-            for code in self.active_stocks
-        ])
 
         # 计算换手率
         turnover = sum(abs(shares_traded.get(code, 0)) * new_prices.get(code, 0)
                      for code in self.active_stocks) / new_total_value if new_total_value > 0 else 0
+
+        weight_delta = {
+            code: float(target_weights.get(code, 0.0) - prev_weights.get(code, 0.0))
+            for code in self.active_stocks
+        }
+        cash_weight_delta = float(cash_weight - prev_cash_weight)
 
         info = {
             'total_value': new_total_value,
@@ -433,10 +442,20 @@ class PortfolioEnv:
             'turnover': turnover,  # 换手率
             'reward_components': reward_components,
             'reward_vector': reward_vector,
-            'weights': {code: float(current_weights[i])
-                       for i, code in enumerate(self.active_stocks)},
+            'weights': actual_weights,  # Actual portfolio weights after trading
+            'target_weights': target_weights,
+            'prev_weights': prev_weights,
+            'weight_delta': weight_delta,
+            'cash_weight_delta': cash_weight_delta,
+            'target_cash_weight': cash_weight,
             'cash_weight': float(actual_cash_weight),
+            'prev_cash_weight': float(prev_cash_weight),
+            'predicted_uncertainty': uncertainty_by_stock,
+            'uncertainty_exposure': uncertainty_exposure,
+            'valid_stock_count': len(self.active_stocks),
+            'stock_mask': [1] * len(self.active_stocks),
             'step': self.episode_step,
+            'positions': self.portfolio_state.positions.copy(),  # Current stock holdings
         }
 
         return next_state, reward, terminated, truncated, info
@@ -454,7 +473,7 @@ class PortfolioEnv:
         """观察空间: (N, seq_len, features + 5) - Phase 2扩展"""
         num_features = self._get_num_features()
         return {
-            'shape': (self.portfolio_config.max_stocks,
+            'shape': (self.max_stocks_upper_bound,
                      self.portfolio_config.max_seq_length,
                      num_features + 5)  # +2账户 +3预测
         }
@@ -463,7 +482,7 @@ class PortfolioEnv:
     def action_space(self):
         """动作空间: (N + 1,) — N只股票 + 1个现金"""
         return {
-            'shape': (self.portfolio_config.max_stocks + 1,),
+            'shape': (self.max_stocks_upper_bound + 1,),
             'low': -np.inf,
             'high': np.inf
         }
@@ -555,9 +574,13 @@ class PortfolioEnv:
             rank_pos = rank_map[code]
             rank_score = 1 - (rank_pos / max(n_stocks - 1, 1))  # 避免除零
 
+            # 归一化预测特征到 [0, 1] 范围，避免训练不稳定
+            predicted_return = float(np.clip(score.get('return_prob', 0.5), 0.0, 1.0))
+            uncertainty = float(np.clip(score.get('uncertainty', 0.5), 0.0, 1.0))
+
             results[code] = {
-                'predicted_return': float(score.get('return_prob', 0.5)),
-                'uncertainty': float(score.get('uncertainty', 0.5)),
+                'predicted_return': predicted_return,
+                'uncertainty': uncertainty,
                 'rank_score': float(rank_score),
                 'rank_position': rank_pos + 1,
                 'composite_score': float(score.get('composite_score', 0.5))

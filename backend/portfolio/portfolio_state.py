@@ -148,44 +148,109 @@ class PortfolioState:
         Returns:
             Tuple of (total_cost, shares_traded, new_positions)
         """
-        total_cost = 0.0
-        shares_traded = {}
-        new_positions = {}
+        all_codes = sorted(set(target_weights.keys()) | set(self.positions.keys()))
+        desired_positions: Dict[str, int] = {}
 
-        # Calculate target positions
-        for code, weight in target_weights.items():
+        # 先按权重推导目标持仓（以当前总资产为预算基准）
+        for code in all_codes:
             price = prices.get(code, 0.0)
             if price <= 0:
-                new_positions[code] = 0
+                desired_positions[code] = 0
                 continue
 
+            weight = max(0.0, float(target_weights.get(code, 0.0)))
             target_value = self.total_value * weight
-            target_shares = int(target_value / price)
-            new_positions[code] = target_shares
+            desired_positions[code] = int(target_value / price)
 
-            # Calculate current shares
-            current_shares = self.positions.get(code, 0)
-            shares_to_trade = abs(target_shares - current_shares)
-            shares_traded[code] = shares_to_trade
+        def evaluate(candidate_positions: Dict[str, int]) -> Tuple[float, float, Dict[str, int]]:
+            """Return (cash_after, total_cost, shares_traded) for a candidate rebalance."""
+            total_cost_local = 0.0
+            sell_proceeds = 0.0
+            buy_value = 0.0
+            shares_traded_local: Dict[str, int] = {}
 
-            # Calculate cost
-            if shares_to_trade > 0:
-                cost = transaction_cost_calc.calculate_cost(shares_to_trade, price)
-                total_cost += cost
+            for code in all_codes:
+                price = prices.get(code, 0.0)
+                current_shares = int(self.positions.get(code, 0))
+                target_shares = int(max(candidate_positions.get(code, 0), 0))
+                delta_shares = target_shares - current_shares
+                traded = abs(delta_shares)
+                shares_traded_local[code] = traded
 
-        # Update positions and cash
-        if total_cost < self.cash:
-            self.positions = new_positions.copy()
-            self.cash -= total_cost
+                if price <= 0:
+                    continue
+                if traded > 0:
+                    total_cost_local += transaction_cost_calc.calculate_cost(traded, price)
+                if delta_shares < 0:
+                    sell_proceeds += (-delta_shares) * price
+                elif delta_shares > 0:
+                    buy_value += delta_shares * price
 
-            # Recalculate total value after costs
-            self.update_prices(prices)
-        else:
-            # Not enough cash for transaction costs, skip rebalance
-            total_cost = 0.0
-            shares_traded = {code: 0 for code in target_weights.keys()}
+            cash_after_local = self.cash + sell_proceeds - buy_value - total_cost_local
+            return cash_after_local, total_cost_local, shares_traded_local
 
-        return total_cost, shares_traded, new_positions
+        cash_after, total_cost, shares_traded = evaluate(desired_positions)
+
+        # 若目标仓位超预算，仅按比例保留买入单，直到现金不为负
+        if cash_after < -1e-8:
+            buy_codes = [
+                code for code in all_codes
+                if desired_positions.get(code, 0) > int(self.positions.get(code, 0))
+                and prices.get(code, 0.0) > 0
+            ]
+
+            # ratio=0: 保留卖出，取消新增买入
+            fallback_positions = desired_positions.copy()
+            for code in buy_codes:
+                fallback_positions[code] = int(self.positions.get(code, 0))
+
+            fb_cash, fb_cost, fb_trades = evaluate(fallback_positions)
+            if fb_cash < -1e-8:
+                # 连“只卖不买”都无法覆盖费用，跳过本次调仓
+                return 0.0, {code: 0 for code in all_codes}, self.positions.copy()
+
+            best_positions = fallback_positions
+            best_cash = fb_cash
+            best_cost = fb_cost
+            best_trades = fb_trades
+
+            lo = 0.0
+            hi = 1.0
+            for _ in range(24):
+                mid = (lo + hi) / 2.0
+                candidate = desired_positions.copy()
+                for code in buy_codes:
+                    current_shares = int(self.positions.get(code, 0))
+                    target_shares = int(desired_positions.get(code, 0))
+                    scaled_target = current_shares + int((target_shares - current_shares) * mid)
+                    candidate[code] = scaled_target
+
+                mid_cash, mid_cost, mid_trades = evaluate(candidate)
+                if mid_cash >= -1e-8:
+                    lo = mid
+                    best_positions = candidate
+                    best_cash = mid_cash
+                    best_cost = mid_cost
+                    best_trades = mid_trades
+                else:
+                    hi = mid
+
+            desired_positions = best_positions
+            cash_after = best_cash
+            total_cost = best_cost
+            shares_traded = best_trades
+
+        # 应用最终持仓，确保资产守恒：total = cash + stock_value
+        applied_positions = {
+            code: int(shares)
+            for code, shares in desired_positions.items()
+            if int(shares) > 0
+        }
+        self.positions = applied_positions
+        self.cash = max(0.0, float(cash_after))
+        self.update_prices(prices)
+
+        return float(total_cost), shares_traded, applied_positions.copy()
 
     def get_portfolio_return(self) -> float:
         """

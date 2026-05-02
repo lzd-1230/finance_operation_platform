@@ -22,11 +22,19 @@ export default defineConfig({
       }
     }
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: undefined
+      }
+    }
+  },
   resolve: {
     alias: {
       "@": "/src"
     }
   },
+  cacheDir: 'node_modules/.vite-new', // 使用新的缓存目录
   test: {
     environment: 'happy-dom',
     globals: true

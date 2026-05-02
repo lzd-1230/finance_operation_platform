@@ -4,6 +4,7 @@ Data management API routes.
 
 import os
 import sys
+import asyncio
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
@@ -24,6 +25,87 @@ _data_sources = {
 _current_source = 'akshare'
 
 
+def _is_etf_code(symbol: str) -> bool:
+    """Best-effort ETF code detection (same rule as AKShareDataSource)."""
+    return len(symbol) == 6 and symbol.startswith(('51', '52', '15', '16', '11', '56'))
+
+
+def _looks_like_nav_fallback_frame(df) -> bool:
+    """
+    Detect suspicious NAV-derived OHLCV rows.
+
+    Heuristic:
+    - volume/amount/turnover are all zero;
+    - high/low are exact envelope of open/close;
+    - open ~= previous close for most rows.
+    """
+    import pandas as pd
+
+    if df is None or df.empty or len(df) < 3:
+        return False
+
+    def _pick_col(candidates):
+        for c in candidates:
+            if c in df.columns:
+                return c
+        return None
+
+    open_col = _pick_col(["开盘", "open", "Open"])
+    close_col = _pick_col(["收盘", "close", "Close"])
+    high_col = _pick_col(["最高", "high", "High"])
+    low_col = _pick_col(["最低", "low", "Low"])
+    vol_col = _pick_col(["成交量", "volume", "Volume", "vol"])
+    amt_col = _pick_col(["成交额", "amount", "Amount"])
+    turn_col = _pick_col(["换手率", "turnover", "Turnover"])
+
+    if not all([open_col, close_col, high_col, low_col]):
+        return False
+    if not (vol_col or amt_col or turn_col):
+        return False
+
+    o = pd.to_numeric(df[open_col], errors="coerce")
+    c = pd.to_numeric(df[close_col], errors="coerce")
+    h = pd.to_numeric(df[high_col], errors="coerce")
+    l = pd.to_numeric(df[low_col], errors="coerce")
+
+    if o.isna().all() or c.isna().all() or h.isna().all() or l.isna().all():
+        return False
+
+    eps = 1e-8
+    shape_ok = ((h - pd.concat([o, c], axis=1).max(axis=1)).abs() <= eps) & (
+        (l - pd.concat([o, c], axis=1).min(axis=1)).abs() <= eps
+    )
+    prev_close_ok = (o.iloc[1:].reset_index(drop=True) - c.iloc[:-1].reset_index(drop=True)).abs() <= eps
+
+    zero_masks = []
+    if vol_col:
+        v = pd.to_numeric(df[vol_col], errors="coerce").fillna(0.0)
+        zero_masks.append((v.abs() <= eps))
+    if amt_col:
+        a = pd.to_numeric(df[amt_col], errors="coerce").fillna(0.0)
+        zero_masks.append((a.abs() <= eps))
+    if turn_col:
+        t = pd.to_numeric(df[turn_col], errors="coerce").fillna(0.0)
+        zero_masks.append((t.abs() <= eps))
+
+    if not zero_masks:
+        return False
+
+    zero_all = zero_masks[0]
+    for m in zero_masks[1:]:
+        zero_all = zero_all & m
+
+    valid_rows = min(len(df) - 1, len(prev_close_ok))
+    if valid_rows <= 0:
+        return False
+
+    suspicious_rows = (shape_ok.iloc[1:].reset_index(drop=True) & prev_close_ok & zero_all.iloc[1:].reset_index(drop=True))
+    ratio = suspicious_rows.mean() if len(suspicious_rows) > 0 else 0.0
+
+    # Require strong signal to avoid false positives on occasional zero-volume days.
+    return len(suspicious_rows) >= 3 and ratio >= 0.8
+
+
 class DataSourceInfo(BaseModel):
     id: str
     name: str
@@ -41,6 +123,7 @@ class StockDataRequest(BaseModel):
     start_date: str = "20000101"
     end_date: Optional[str] = None
     adjust: str = "qfq"
+    allow_nav_fallback: bool = False  # Allow NAV-derived ETF data when market data unavailable
 
 
 class DataProcessRequest(BaseModel):
@@ -151,40 +234,43 @@ async def list_stocks(
     source = _data_sources[_current_source]
 
     try:
-        # Get all stocks from source
-        all_stocks = source.list_available_stocks(market)
+        def _fetch_stocks():
+            # Get all stocks from source
+            all_stocks = source.list_available_stocks(market)
 
-        # Calculate pagination
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
+            # Calculate pagination
+            start_idx = (page - 1) * page_size
+            end_idx = start_idx + page_size
 
-        # Apply pagination
-        paginated_stocks = all_stocks[start_idx:end_idx]
+            # Apply pagination
+            paginated_stocks = all_stocks[start_idx:end_idx]
 
-        # Get row counts for each stock
-        import pandas as pd
-        from core.config import SystemConfig
-        config = SystemConfig()
+            # Get row counts for each stock
+            import pandas as pd
+            from core.config import SystemConfig
+            config = SystemConfig()
 
-        result = []
-        for s in paginated_stocks:
-            stock_info = {
-                'code': s['code'],
-                'name': s.get('name', ''),
-                'row_count': 0
-            }
+            result = []
+            for s in paginated_stocks:
+                stock_info = {
+                    'code': s['code'],
+                    'name': s.get('name', ''),
+                    'row_count': 0
+                }
 
-            # Try to get row count from data file
-            try:
-                file_path = os.path.join(config.paths.stock_data_path, f"{s['code']}.csv")
-                if os.path.exists(file_path):
-                    df = pd.read_csv(file_path, encoding='utf-8-sig')
-                    stock_info['row_count'] = len(df)
-            except:
-                pass
+                # Try to get row count from data file
+                try:
+                    file_path = os.path.join(config.paths.stock_data_path, f"{s['code']}.csv")
+                    if os.path.exists(file_path):
+                        df = pd.read_csv(file_path, encoding='utf-8-sig')
+                        stock_info['row_count'] = len(df)
+                except:
+                    pass
 
-            result.append(stock_info)
+                result.append(stock_info)
+            return result
 
+        result = await asyncio.to_thread(_fetch_stocks)
         return {"stocks": result}
 
     except Exception as e:
@@ -231,23 +317,49 @@ async def download_stock_data(request: StockDataRequest):
     config = SystemConfig()
     
     try:
-        success = source.save_stock_data(
+        from datetime import datetime
+
+        end_date = request.end_date or datetime.now().strftime("%Y%m%d")
+        df = source.fetch_stock_data(
             symbol=request.symbol,
-            save_path=config.paths.stock_data_path,
             start_date=request.start_date,
-            end_date=request.end_date,
+            end_date=end_date,
             adjust=request.adjust
         )
-        
-        if success:
-            return {
-                "status": "success",
-                "message": f"Data for {request.symbol} downloaded successfully",
-                "path": os.path.join(config.paths.stock_data_path, f"{request.symbol}.csv")
-            }
-        else:
+
+        if df is None or df.empty:
             raise HTTPException(status_code=500, detail="Failed to download data")
+
+        # Check for NAV fallback data
+        is_nav_fallback = _is_etf_code(request.symbol) and _looks_like_nav_fallback_frame(df)
+        if is_nav_fallback and not request.allow_nav_fallback:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Downloaded data for {request.symbol} appears to be NAV-derived fallback "
+                    f"(zero volume/amount). Set allow_nav_fallback=true to accept this data, "
+                    f"but note it may affect backtesting accuracy."
+                ),
+            )
+
+        os.makedirs(config.paths.stock_data_path, exist_ok=True)
+        file_path = os.path.join(config.paths.stock_data_path, f"{request.symbol}.csv")
+        df.to_csv(file_path, index=False, encoding='utf-8-sig')
+
+        response = {
+            "status": "success",
+            "message": f"Data for {request.symbol} downloaded successfully",
+            "path": file_path
+        }
+
+        # Add warning if NAV fallback data was accepted
+        if is_nav_fallback and request.allow_nav_fallback:
+            response["warning"] = "NAV-derived data with volume=0 accepted. May affect backtesting accuracy."
+
+        return response
             
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -335,6 +447,7 @@ async def update_stock_data(code: str, adjust: str = Query("qfq", description="A
 
     source = _data_sources[_current_source]
     config = SystemConfig()
+    is_etf = _is_etf_code(code)
 
     try:
         # Load existing data
@@ -439,8 +552,29 @@ async def update_stock_data(code: str, adjust: str = Query("qfq", description="A
             new_df = new_df.loc[~new_dates.isna()].copy()
             new_df[date_col] = new_dates.loc[~new_dates.isna()].dt.strftime("%Y-%m-%d")
 
+        if is_etf and _looks_like_nav_fallback_frame(new_df):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Update for {code} was blocked: detected NAV-derived fallback rows "
+                    f"(zero volume/amount/turnover)."
+                ),
+            )
+
         # Align columns to avoid ETF/stock schema mismatch on update
         existing_cols = existing_df.columns.tolist()
+        if is_etf:
+            critical_volume_cols = [c for c in existing_cols if c in ['成交量', '成交额', 'volume', 'amount']]
+            missing_critical = [c for c in critical_volume_cols if c not in new_df.columns]
+            if missing_critical:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Update for {code} was blocked: ETF payload missing critical market fields "
+                        f"{missing_critical}. Strict mode refuses zero-fill."
+                    ),
+                )
+
         for col in existing_cols:
             if col not in new_df.columns:
                 if col in ['股票代码', 'code']:

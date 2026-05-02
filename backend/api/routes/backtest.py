@@ -20,7 +20,7 @@ from fastapi import (
     Request,
 )
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 import pandas as pd
 import numpy as np
 
@@ -66,6 +66,119 @@ from streaming.sse_endpoint import (
 )
 
 router = APIRouter()
+
+
+_LLM_PARSE_FAILURE_STATUSES = {"fallback_default", "action_only_regex", "error"}
+
+
+def _safe_float_from_df(
+    df: pd.DataFrame,
+    row_idx: int,
+    col_name: Optional[str],
+    fallback: Optional[float] = None,
+) -> float:
+    """Read a numeric value from a dataframe with an explicit fallback."""
+    if (
+        df is not None
+        and col_name
+        and col_name in df.columns
+        and 0 <= row_idx < len(df)
+    ):
+        try:
+            return float(df.iloc[row_idx][col_name])
+        except Exception:
+            pass
+    if fallback is not None:
+        return float(fallback)
+    return 0.0
+
+
+def _set_llm_context_for_trade_day(
+    agent: LLMAgent,
+    *,
+    market_data: pd.DataFrame,
+    price_data: pd.DataFrame,
+    trade_idx: int,
+    stock_code: str,
+    balance: float,
+    stock_owned: int,
+    close_col: str,
+    open_col: Optional[str],
+    dates: Optional[List[str]] = None,
+    cost_price: Optional[float] = None,
+    index_market_data_list: Optional[list] = None,
+    fundamental_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Set LLM context with the canonical backtest timing semantics.
+
+    trade_idx is T day. The LLM may see history up to T-1 plus T-day open price
+    because execution happens at T-day open. It must not receive T-day close,
+    high, low, or volume as decision context.
+    """
+    ctx_idx = max(trade_idx - 1, 0)
+    today_open = _safe_float_from_df(
+        price_data,
+        trade_idx,
+        open_col,
+        fallback=_safe_float_from_df(price_data, trade_idx, close_col),
+    )
+    yesterday_close = _safe_float_from_df(
+        price_data,
+        ctx_idx,
+        close_col,
+        fallback=today_open,
+    )
+
+    info: Dict[str, Any] = {
+        "balance": balance,
+        "stock_owned": stock_owned,
+        "current_price": today_open,
+        "today_open_price": today_open,
+        "yesterday_close_price": yesterday_close,
+    }
+    if cost_price is not None:
+        info["cost_price"] = cost_price
+
+    agent.set_env_context(
+        market_data=market_data,
+        current_idx=ctx_idx,
+        stock_code=stock_code,
+        dates=dates,
+        info=info,
+        index_market_data_list=index_market_data_list,
+        fundamental_data=fundamental_data,
+    )
+    return {
+        "ctx_idx": ctx_idx,
+        "today_open_price": today_open,
+        "yesterday_close_price": yesterday_close,
+    }
+
+
+def _get_llm_parse_meta(agent: Any) -> Dict[str, Any]:
+    """Return latest LLM parse metadata from an agent if available."""
+    if hasattr(agent, "get_last_output_meta"):
+        try:
+            return agent.get_last_output_meta()
+        except Exception:
+            return {}
+    client = getattr(agent, "client", None)
+    if client is not None and hasattr(client, "get_last_output_meta"):
+        try:
+            return client.get_last_output_meta()
+        except Exception:
+            return {}
+    return {}
+
+
+def _llm_parse_failure_message(agent: Any) -> Optional[str]:
+    """Classify strict LLM output parse failures for retry/fail-fast policy."""
+    meta = _get_llm_parse_meta(agent)
+    status = meta.get("parse_status")
+    if status in _LLM_PARSE_FAILURE_STATUSES:
+        note = meta.get("parse_note") or "invalid LLM action format"
+        return f"LLM响应解析失败: parse_status={status}, parse_note={note}"
+    return None
 
 
 def _atomic_write_json(file_path: Path, data: dict) -> None:
@@ -454,7 +567,8 @@ def run_backtest_with_env(
         if is_llm_agent and hasattr(agent, "set_env_context"):
             # LLM使用<=T-1的数据决策，T日开盘成交
             ctx_idx = max(i - 1, 0)
-            current_price = env._get_price_value(ctx_idx, "close")
+            today_open_price = env._get_price_value(i, "open")
+            yesterday_close_price = env._get_price_value(ctx_idx, "close")
             agent.set_env_context(
                 market_data=env.df,
                 current_idx=ctx_idx,
@@ -462,7 +576,9 @@ def run_backtest_with_env(
                 info={
                     "balance": env.balance,
                     "stock_owned": env.stock_owned,
-                    "current_price": current_price,
+                    "current_price": today_open_price,
+                    "today_open_price": today_open_price,
+                    "yesterday_close_price": yesterday_close_price,
                 },
             )
 
@@ -619,6 +735,7 @@ def run_backtest_with_env(
 
 class BacktestRequest(BaseModel):
     """Backtest configuration request."""
+    model_config = ConfigDict(protected_namespaces=())
 
     model_path: str
     stock_code: str = "600019"
@@ -631,6 +748,7 @@ class BacktestRequest(BaseModel):
 
 class RangeBacktestRequest(BaseModel):
     """Flexible date range backtest request."""
+    model_config = ConfigDict(protected_namespaces=())
 
     model_path: Optional[str] = None  # PPO only - optional for LLM agent
     stock_code: str
@@ -655,6 +773,9 @@ class RangeBacktestRequest(BaseModel):
     llm_failure_policy: Literal["continue", "fail_fast"] = "fail_fast"  # LLM失败策略
     llm_failure_consecutive_threshold: int = 3  # 连续失败达到阈值则失败退出
     llm_retry_per_step: int = 0  # 每步额外重试次数
+
+    # 自定义 System Prompt（用于覆盖默认 prompt）
+    system_prompt: Optional[str] = None  # 自定义 system prompt，如果提供则覆盖默认值
 
     # Uncertainty estimation parameters (for PPO agent)
     uncertainty_enabled: Optional[bool] = True
@@ -1152,6 +1273,13 @@ async def get_kline_data(
             elif en.capitalize() in df.columns:
                 col_map[en] = en.capitalize()
 
+        # Fallback: support common alternative date column names.
+        if "date" not in col_map:
+            for alt in ["trade_date", "datetime", "timestamp", "time", "day", "Date"]:
+                if alt in df.columns:
+                    col_map["date"] = alt
+                    break
+
         # Parse date column to datetime for filtering
         date_col = col_map.get("date", "date")
         if date_col in df.columns:
@@ -1190,6 +1318,9 @@ async def get_kline_data(
                         item["date"] = str(raw_date)
                 else:
                     item["date"] = str(raw_date)
+            else:
+                # Keep a stable x-axis key for frontend charts when source has no date column.
+                item["date"] = str(i)
 
             if "open" in col_map:
                 item["open"] = float(row[col_map["open"]])
@@ -1213,8 +1344,8 @@ async def get_kline_data(
             "dataset": dataset,
             "total_rows": len(df),
             "date_range": {
-                "start": kline_data[0]["date"] if kline_data else None,
-                "end": kline_data[-1]["date"] if kline_data else None,
+                "start": kline_data[0].get("date") if kline_data else None,
+                "end": kline_data[-1].get("date") if kline_data else None,
             },
             "columns": list(df.columns),
             "data": kline_data,
@@ -1339,21 +1470,32 @@ async def _run_range_backtest_with_env(
                 env.price_col_map = env._resolve_price_columns(list(env.df.columns))
                 env.observation_space.shape = (
                     env.seq_length,
-                    len(train_feature_names) + 2,
+                    len(train_feature_names) + 3,  # +3 for stock_owned, balance, and gap
                 )
 
         # 环境输出维度（包含账户特征）
         state_dim = env.observation_space.shape[1]
         checkpoint_input_dim = model_config_dict.get("input_dim")
         if checkpoint_input_dim and checkpoint_input_dim != state_dim:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Checkpoint input_dim={checkpoint_input_dim} does not match "
-                    f"backtest state_dim={state_dim}. "
-                    f"Feature set or seq_length is inconsistent with training."
-                ),
-            )
+            # Try to adapt: if checkpoint expects fewer dims, disable gap feature
+            if checkpoint_input_dim == state_dim - 1:
+                # Model trained without gap feature — disable gap in env
+                print(f"[Backtest Range] Model has no gap feature (dim={checkpoint_input_dim}), disabling gap in env (current={state_dim})")
+                env._disable_gap = True
+                env.observation_space.shape = (
+                    env.seq_length,
+                    checkpoint_input_dim,
+                )
+                state_dim = checkpoint_input_dim
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Checkpoint input_dim={checkpoint_input_dim} does not match "
+                        f"backtest state_dim={state_dim}. "
+                        f"Feature set or seq_length is inconsistent with training."
+                    ),
+                )
 
         agent = PPOAgent(
             state_dim=state_dim, model_config=model_config, continuous=True
@@ -1555,6 +1697,13 @@ async def _run_range_backtest_with_env(
                 # 保存状态（内部有频率限制）
                 manager.save_progress(session_id)
 
+                # 【修复】推送进度事件到 SSE
+                _publish_backtest_event(
+                    session_id,
+                    "progress",
+                    session.to_progress_dict()
+                )
+
                 # 【关键修复】让出事件循环，允许WebSocket轮询执行
                 # 每10步yield一次，平衡性能和实时性
                 if step_count % 10 == 0:
@@ -1633,6 +1782,14 @@ async def _run_range_backtest_with_env(
         # 更新 session 状态（仅当 session_id 提供时）
         if session_id:
             manager.complete_session(session_id, result=result)
+
+            # 【修复】推送完成事件到 SSE
+            _publish_backtest_event(
+                session_id,
+                "completed",
+                session.to_complete_dict()
+            )
+
             print(
                 f"[Backtest Range] Completed: session={session_id}, use_env_class=True, total_return={metrics.get('total_return', 'N/A')}%"
             )
@@ -1645,6 +1802,19 @@ async def _run_range_backtest_with_env(
         traceback.print_exc()
         if session_id:
             manager.complete_session(session_id, error=str(e))
+
+            # 【修复】推送错误事件到 SSE
+            _publish_backtest_event(
+                session_id,
+                "error",
+                {
+                    "type": "error",
+                    "session_id": session_id,
+                    "status": "failed",
+                    "error": str(e)
+                }
+            )
+
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1711,11 +1881,11 @@ async def run_range_backtest(request: RangeBacktestRequest):
             raise HTTPException(status_code=404, detail=str(e))
 
         # Validate range (adjust for dropped warmup rows)
-        if request.start_index < request.seq_length:
+        if request.start_index is not None and request.start_index < request.seq_length:
             request.start_index = request.seq_length
-        if request.end_index > len(df):
+        if request.end_index is not None and request.end_index > len(df):
             request.end_index = len(df)
-        if request.start_index >= request.end_index:
+        if request.start_index is not None and request.end_index is not None and request.start_index >= request.end_index:
             raise HTTPException(status_code=400, detail="Invalid range")
 
         # 为了保持K线图渲染，我们需要从原始数据中提取OHLCV
@@ -1785,15 +1955,19 @@ async def run_range_backtest(request: RangeBacktestRequest):
             from core.config import LLMConfig
 
             # Load config: prefer profile_id, fallback to legacy method
+            # 支持自定义 system_prompt 覆盖默认值
             if request.llm_profile_id:
                 saved_llm_config = get_llm_config_dict(
-                    profile_id=request.llm_profile_id
+                    profile_id=request.llm_profile_id,
+                    custom_system_prompt=request.system_prompt
                 )
                 print(
                     f"[Backtest] Loading LLM config from profile: {request.llm_profile_id}"
                 )
             else:
-                saved_llm_config = get_llm_config_dict()
+                saved_llm_config = get_llm_config_dict(
+                    custom_system_prompt=request.system_prompt
+                )
                 print(f"[Backtest] Loading LLM config from legacy config file")
 
             # Validate API key
@@ -1812,6 +1986,7 @@ async def run_range_backtest(request: RangeBacktestRequest):
                 if request.llm_temperature is not None
                 else saved_llm_config.get("temperature", 0.1),
                 include_history_days=saved_llm_config.get("include_history_days", 30),
+                system_prompt=saved_llm_config.get("system_prompt", LLMConfig.system_prompt),
             )
 
             agent = LLMAgent(state_dim=state_dim, llm_config=llm_config)
@@ -1984,6 +2159,10 @@ async def run_range_backtest(request: RangeBacktestRequest):
                 )
 
         # Boundary protection: ensure start_index >= seq_length
+        if request.start_index is None:
+            request.start_index = backtest_seq_len
+        if request.end_index is None:
+            request.end_index = len(df)
         actual_start = max(request.start_index, backtest_seq_len)
         if actual_start != request.start_index:
             print(
@@ -2056,25 +2235,25 @@ async def run_range_backtest(request: RangeBacktestRequest):
 
             # Set LLM agent context for prompt building
             if is_llm_agent:
-                ctx_idx = max(i - 1, 0)
-                current_price_for_context = (
-                    float(raw_df.iloc[ctx_idx][close_col])
-                    if close_col in raw_df.columns
-                    else prev_close_price
-                )
-                agent.set_env_context(
+                _set_llm_context_for_trade_day(
+                    agent,
                     market_data=raw_df,
-                    current_idx=ctx_idx,
+                    price_data=raw_df,
+                    trade_idx=i,
                     stock_code=request.stock_code,
-                    info={
-                        "balance": balance,
-                        "stock_owned": stock_owned,
-                        "current_price": current_price_for_context,
-                    },
+                    balance=balance,
+                    stock_owned=stock_owned,
+                    close_col=close_col,
+                    open_col=open_col,
+                    dates=dates,
                 )
 
             # Get action
             action = agent.select_action(state, deterministic=request.deterministic)
+            if is_llm_agent:
+                parse_failure = _llm_parse_failure_message(agent)
+                if parse_failure:
+                    raise Exception(parse_failure)
 
             # Apply uncertainty adjustment for PPO agent
             if uncertainty_estimator is not None and isinstance(
@@ -2384,15 +2563,46 @@ def start_llm_backtest_process(session_id: str, config_dict: dict) -> bool:
             print(f"[Backtest] ERROR: backtest_process.py not found at {script_path}")
             return False
 
-        config_json = json.dumps(config_dict)
-        cmd = [
-            python_exe,
-            script_path,
-            "--session-id",
-            session_id,
-            "--config",
-            config_json,
-        ]
+        config_file_path: Optional[Path] = None
+        custom_prompt = config_dict.get("system_prompt")
+        use_config_file = (
+            isinstance(custom_prompt, str) and custom_prompt.strip() != ""
+        )
+
+        if use_config_file:
+            state_manager = get_state_manager()
+            state_file_path = state_manager.get_state_file_path(session_id)
+            if not state_file_path:
+                state_file_path = state_manager._get_state_file_path(
+                    session_id, config_dict.get("agent_type", "llm")
+                )
+
+            launch_dir = (
+                Path(state_file_path).parent
+                if state_file_path
+                else Path("backtest_state") / "llm"
+            )
+            launch_dir.mkdir(parents=True, exist_ok=True)
+            config_file_path = launch_dir / f"{session_id}_launch.json"
+            _atomic_write_json(config_file_path, config_dict)
+            cmd = [
+                python_exe,
+                script_path,
+                "--session-id",
+                session_id,
+                "--config-file",
+                str(config_file_path),
+            ]
+        else:
+            config_json = json.dumps(config_dict, ensure_ascii=False)
+            cmd = [
+                python_exe,
+                script_path,
+                "--session-id",
+                session_id,
+                "--config",
+                config_json,
+            ]
 
         # Windows: Make process independent of server
         kwargs = {}
@@ -2439,6 +2649,8 @@ def start_llm_backtest_process(session_id: str, config_dict: dict) -> bool:
         raw_state = state_manager.load_raw_state(session_id)
         if raw_state:
             raw_state["log_file"] = str(log_file)
+            if config_file_path:
+                raw_state["launch_config_file"] = str(config_file_path)
             # Directly write to state file (state_manager doesn't have a simple save method)
             state_file_path = state_manager.get_state_file_path(session_id)
             if not state_file_path:
@@ -2623,10 +2835,16 @@ async def start_async_backtest(request: RangeBacktestRequest):
         )
 
         # Load LLM config from profile or legacy config
+        # 支持自定义 system_prompt 覆盖默认值
         if request.llm_profile_id:
-            llm_config = get_llm_config_dict(profile_id=request.llm_profile_id)
+            llm_config = get_llm_config_dict(
+                profile_id=request.llm_profile_id,
+                custom_system_prompt=request.system_prompt
+            )
         else:
-            llm_config = get_llm_config_dict()
+            llm_config = get_llm_config_dict(
+                custom_system_prompt=request.system_prompt
+            )
 
         if not llm_config.get("api_key"):
             manager.complete_session(
@@ -3300,6 +3518,50 @@ async def get_full_backtest_result(session_id: str):
         result = saver.get_full_result()
 
         if not result:
+            # Fallback: PPO sessions persist full result in backtest_state/<agent>/<session_id>.json
+            # instead of llm_backtest_data/<session_id>/backtest_result.json.
+            state_manager = get_state_manager()
+            raw_state = state_manager.load_raw_state(session_id) or {}
+            state_result = raw_state.get("result")
+            if isinstance(state_result, dict) and state_result:
+                merged_result = dict(state_result)
+                merged_result["session_id"] = merged_result.get("session_id") or session_id
+
+                state_config = (
+                    raw_state.get("config")
+                    if isinstance(raw_state.get("config"), dict)
+                    else {}
+                )
+                result_config = (
+                    merged_result.get("config")
+                    if isinstance(merged_result.get("config"), dict)
+                    else {}
+                )
+                if state_config:
+                    for field in (
+                        "stock_code",
+                        "start_date",
+                        "end_date",
+                        "dataset",
+                        "agent_type",
+                        "debug_mode",
+                    ):
+                        if result_config.get(field) in (None, "", []):
+                            result_config[field] = state_config.get(field)
+                    merged_result["config"] = result_config
+
+                    if merged_result.get("stock_code") in (None, ""):
+                        merged_result["stock_code"] = state_config.get("stock_code", "")
+                    if merged_result.get("agent_type") in (None, ""):
+                        merged_result["agent_type"] = state_config.get("agent_type", "")
+
+                if merged_result.get("agent_type") in (None, ""):
+                    merged_result["agent_type"] = raw_state.get("agent_type", "")
+                if merged_result.get("status") in (None, ""):
+                    merged_result["status"] = raw_state.get("status", "completed")
+
+                return merged_result
+
             # 尝试获取运行中回测的部分数据
             metadata = saver.get_metadata()
             step_data = saver.get_step_data(limit=100000)
@@ -3439,49 +3701,133 @@ async def list_running_backtests():
     """
     manager = get_session_manager()
     state_manager = get_state_manager()
+    terminal_statuses = {"completed", "cancelled", "failed"}
 
-    # Clean up stale running states (older than 1 hour without updates)
+    # Clean up stale running states and aggressively purge dead process sessions.
     state_manager.cleanup_stale_running_states(max_stale_seconds=3600)
 
-    # Get in-memory running sessions
-    in_memory_running = [
-        {
-            "session_id": s.session_id,
-            "status": s.status.value,
-            "agent_type": s.agent_type,
-            "progress_percent": s.progress_percent,
-            "current_step": s.current_step,
-            "total_steps": s.total_steps,
-            "current_date": s.current_date,
-            "elapsed_time": round(s.elapsed_time, 1),
-            "config": s.config,  # ✅ 添加config字段，包含stock_code, start_date, end_date等关键信息
-            "source": "memory",
-        }
-        for s in manager._sessions.values()
-        if s.status == BacktestStatus.RUNNING
-    ]
+    def _estimate_remaining(elapsed_time: float, progress_percent: float) -> float:
+        try:
+            elapsed = float(elapsed_time or 0.0)
+            progress = float(progress_percent or 0.0)
+            if elapsed > 0 and progress > 0 and progress < 100:
+                return round(elapsed * ((100 - progress) / progress), 1)
+        except Exception:
+            pass
+        return 0.0
+
+    # Build in-memory running sessions with raw-state reconciliation.
+    # If persisted state is terminal, do not expose session as running.
+    in_memory_running = []
+    in_memory_running_ids = set()
+    for s in manager._sessions.values():
+        session_status = s.status.value if hasattr(s.status, "value") else str(s.status)
+        if str(session_status).lower() != BacktestStatus.RUNNING.value:
+            continue
+
+        raw_state = state_manager.load_raw_state(s.session_id) or {}
+        raw_status = str(raw_state.get("status", "")).lower()
+
+        if raw_status in terminal_statuses:
+            # Keep memory session consistent with persisted terminal state
+            # so subsequent reads don't keep surfacing stale RUNNING entries.
+            if raw_status == "completed":
+                s.status = BacktestStatus.COMPLETED
+            elif raw_status == "cancelled":
+                s.status = BacktestStatus.CANCELLED
+            elif raw_status == "failed":
+                s.status = BacktestStatus.FAILED
+                if raw_state.get("error_message"):
+                    s.error = raw_state.get("error_message")
+            continue
+
+        if raw_status in {"running", "pending"}:
+            if "current_step" in raw_state:
+                s.current_step = raw_state.get("current_step", s.current_step)
+            if "total_steps" in raw_state:
+                s.total_steps = raw_state.get("total_steps", s.total_steps)
+            if "progress_percent" in raw_state:
+                s.progress_percent = raw_state.get("progress_percent", s.progress_percent)
+            if "current_date" in raw_state:
+                s.current_date = raw_state.get("current_date", s.current_date)
+            if "elapsed_time" in raw_state:
+                s.elapsed_time = raw_state.get("elapsed_time", s.elapsed_time)
+            if "step_time_ms" in raw_state:
+                s.step_time_ms = raw_state.get("step_time_ms", getattr(s, "step_time_ms", 0.0))
+            if "avg_step_time_ms" in raw_state:
+                s.avg_step_time_ms = raw_state.get(
+                    "avg_step_time_ms", getattr(s, "avg_step_time_ms", 0.0)
+                )
+            if "latest_step_data" in raw_state:
+                s.latest_step_data = raw_state.get("latest_step_data")
+
+        in_memory_running.append(
+            {
+                "session_id": s.session_id,
+                "status": BacktestStatus.RUNNING.value,
+                "agent_type": s.agent_type,
+                "progress_percent": s.progress_percent,
+                "current_step": s.current_step,
+                "total_steps": s.total_steps,
+                "current_date": s.current_date,
+                "elapsed_time": round(s.elapsed_time, 1),
+                "step_time_ms": round(getattr(s, "step_time_ms", 0.0), 2),
+                "avg_step_time_ms": round(getattr(s, "avg_step_time_ms", 0.0), 2),
+                "estimated_remaining": _estimate_remaining(s.elapsed_time, s.progress_percent),
+                "config": s.config,
+                "latest_step_data": getattr(s, "latest_step_data", None),
+                "source": "memory",
+            }
+        )
+        in_memory_running_ids.add(s.session_id)
 
     # Get persisted running sessions not already included above.
     # IMPORTANT: de-duplicate against returned running IDs only, not all memory sessions.
     # Otherwise, a memory session in PENDING could hide its persisted RUNNING state.
-    in_memory_running_ids = {s["session_id"] for s in in_memory_running}
-    persisted_running = [
-        {
-            "session_id": s.session_id,
-            "status": s.status,
-            "agent_type": s.agent_type,
-            "progress_percent": s.progress_percent,
-            "current_step": s.current_step,
-            "total_steps": s.total_steps,
-            "current_date": s.current_date,
-            "elapsed_time": s.elapsed_time,
-            "source": "persisted",
-            "config": s.config,  # 包含start_date, end_date, stock_code等
-            "latest_step_data": s.latest_step_data,  # 包含最近一步的交易数据，用于恢复时立即显示
-        }
-        for s in state_manager.list_running_states()
-        if s.session_id not in in_memory_running_ids
-    ]
+    persisted_running = []
+    for s in state_manager.list_running_states(verify_process=True):
+        if s.session_id not in in_memory_running_ids:
+            # CRITICAL: Restore session to memory for WebSocket access
+            # This ensures the session is available even after server restart
+            session = None
+            if hasattr(manager, 'restore_session_from_file'):
+                session = manager.restore_session_from_file(s.session_id)
+            if session:
+                # Session restored to memory, add to in-memory list
+                in_memory_running.append({
+                    "session_id": s.session_id,
+                    "status": s.status,
+                    "agent_type": s.agent_type,
+                    "progress_percent": s.progress_percent,
+                    "current_step": s.current_step,
+                    "total_steps": s.total_steps,
+                    "current_date": s.current_date,
+                    "elapsed_time": s.elapsed_time,
+                    "step_time_ms": s.step_time_ms,
+                    "avg_step_time_ms": s.avg_step_time_ms,
+                    "estimated_remaining": _estimate_remaining(s.elapsed_time, s.progress_percent),
+                    "source": "memory_restored",
+                    "config": s.config,
+                    "latest_step_data": s.latest_step_data,
+                })
+            else:
+                # Could not restore, add as persisted
+                persisted_running.append({
+                    "session_id": s.session_id,
+                    "status": s.status,
+                    "agent_type": s.agent_type,
+                    "progress_percent": s.progress_percent,
+                    "current_step": s.current_step,
+                    "total_steps": s.total_steps,
+                    "current_date": s.current_date,
+                    "elapsed_time": s.elapsed_time,
+                    "step_time_ms": s.step_time_ms,
+                    "avg_step_time_ms": s.avg_step_time_ms,
+                    "estimated_remaining": _estimate_remaining(s.elapsed_time, s.progress_percent),
+                    "source": "persisted",
+                    "config": s.config,
+                    "latest_step_data": s.latest_step_data,
+                })
 
     return {
         "running": in_memory_running + persisted_running,
@@ -3703,12 +4049,16 @@ def run_backtest_sync(session_id: str, request: RangeBacktestRequest):
         if is_llm_agent:
             from core.config import LLMConfig
 
+            # 支持自定义 system_prompt 覆盖默认值
             if request.llm_profile_id:
                 saved_llm_config = get_llm_config_dict(
-                    profile_id=request.llm_profile_id
+                    profile_id=request.llm_profile_id,
+                    custom_system_prompt=request.system_prompt
                 )
             else:
-                saved_llm_config = get_llm_config_dict()
+                saved_llm_config = get_llm_config_dict(
+                    custom_system_prompt=request.system_prompt
+                )
 
             if not saved_llm_config.get("api_key"):
                 manager.complete_session(session_id, error="LLM API key not configured")
@@ -3723,6 +4073,7 @@ def run_backtest_sync(session_id: str, request: RangeBacktestRequest):
                 if request.llm_temperature is not None
                 else saved_llm_config.get("temperature", 0.1),
                 include_history_days=saved_llm_config.get("include_history_days", 30),
+                system_prompt=saved_llm_config.get("system_prompt", LLMConfig.system_prompt),
             )
             agent = LLMAgent(state_dim=state_dim, llm_config=llm_config)
             # Set cancellation callback for LLM agent
@@ -3903,21 +4254,17 @@ def run_backtest_sync(session_id: str, request: RangeBacktestRequest):
 
             # Set LLM context
             if is_llm_agent:
-                ctx_idx = max(i - 1, 0)
-                current_price_for_context = (
-                    float(raw_df.iloc[ctx_idx][close_col])
-                    if close_col in raw_df.columns
-                    else prev_close_price
-                )
-                agent.set_env_context(
+                _set_llm_context_for_trade_day(
+                    agent,
                     market_data=df,
-                    current_idx=ctx_idx,
+                    price_data=raw_df,
+                    trade_idx=i,
                     stock_code=request.stock_code,
-                    info={
-                        "balance": balance,
-                        "stock_owned": stock_owned,
-                        "current_price": current_price_for_context,
-                    },
+                    balance=balance,
+                    stock_owned=stock_owned,
+                    close_col=close_col,
+                    open_col=open_col,
+                    dates=dates,
                 )
 
             # Get action (may raise CancelledException for LLM agent)
@@ -3943,6 +4290,17 @@ def run_backtest_sync(session_id: str, request: RangeBacktestRequest):
                         if attempt_idx < llm_retry_per_step:
                             print(
                                 f"[Backtest] Retry LLM step {step_idx}: attempt {attempt_idx + 1}/{max_attempts} failed: {step_error_msg}"
+                            )
+                            continue
+                        step_failed = True
+                        break
+
+                    parse_failure = _llm_parse_failure_message(agent)
+                    if parse_failure:
+                        step_error_msg = parse_failure
+                        if attempt_idx < llm_retry_per_step:
+                            print(
+                                f"[Backtest] Retry LLM step {step_idx}: attempt {attempt_idx + 1}/{max_attempts} parse failed: {step_error_msg}"
                             )
                             continue
                         step_failed = True
@@ -4131,27 +4489,18 @@ def run_backtest_sync(session_id: str, request: RangeBacktestRequest):
 
             # 保存LLM数据 (prompt和action)
             if is_llm_agent and llm_saver:
-                # 获取prompt（从agent的prompt_builder）
-                if hasattr(agent, "prompt_builder"):
-                    try:
+                # 保存真实发送给LLM的prompt，避免审计时看到重建后的简化版本。
+                try:
+                    prompt = getattr(agent, "last_prompt", None)
+                    if prompt:
                         if step_idx == 0:
-                            prompt = getattr(agent, "last_prompt", None)
-                            if prompt:
-                                llm_saver.save_first_prompt(prompt)
-                        else:
-                            # Save truncated prompt for subsequent steps
-                            prompt = agent.prompt_builder.build_simple_prompt(
-                                stock_code=request.stock_code,
-                                current_price=current_price_for_context,
-                                balance=balance,
-                                stock_owned=stock_owned,
-                                recent_prices=[],
-                            )
-                            llm_saver.save_step_prompt(step_idx, prompt)
-                    except Exception as e:
-                        print(f"[Backtest] Error saving prompt at step {step_idx}: {e}")
+                            llm_saver.save_first_prompt(prompt)
+                        llm_saver.save_step_prompt(step_idx, prompt)
+                except Exception as e:
+                    print(f"[Backtest] Error saving prompt at step {step_idx}: {e}")
 
                 # 保存action
+                parse_meta = _get_llm_parse_meta(agent)
                 llm_saver.save_action(
                     step_idx,
                     action,
@@ -4159,6 +4508,8 @@ def run_backtest_sync(session_id: str, request: RangeBacktestRequest):
                     open_price,
                     reasoning,
                     date=current_date,
+                    parse_status=parse_meta.get("parse_status"),
+                    parse_note=parse_meta.get("parse_note"),
                 )
 
             # Update progress

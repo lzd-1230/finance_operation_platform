@@ -489,22 +489,16 @@ class PPOAgent:
                 component_returns_normalized = torch.stack(component_returns_normalized, dim=-1)
         # ================================================================
 
-        # ========== Returns 归一化（解决 Critic Loss 过高问题）==========
-        returns_mean = returns.mean()
-        returns_std = returns.std() + 1e-8
-        returns_normalized = (returns - returns_mean) / returns_std
-        # ================================================================
-
         # Get stored tensors
         old_states, old_actions, old_logprobs, old_state_values = \
             self.buffer.get_tensors(self.device)
 
-        # Compute advantages（使用归一化后的 returns）
-        advantages = returns_normalized.detach() - old_state_values.detach()
+        # Compute advantages（使用原始尺度的 returns）
+        advantages = returns.detach() - old_state_values.detach()
 
-        # ========== Advantage 归一化（与 FinRL 对齐）==========
+        # ========== Advantage 归一化（只归一化 advantage，不归一化 returns）==========
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-        # ======================================================
+        # =============================================================================
 
         # Training metrics
         total_loss = 0
@@ -514,6 +508,9 @@ class PPOAgent:
         return_pred_losses = []  # Return prediction auxiliary task losses
         # MHV: Track individual head losses
         head_losses_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
+        # Rollout metrics accumulators
+        approx_kl_list = []
+        clip_frac_list = []
 
         # Prepare return prediction targets if enabled
         return_pred_targets = None
@@ -537,6 +534,13 @@ class PPOAgent:
 
             # Compute ratios
             ratios = torch.exp(logprobs - old_logprobs.detach())
+
+            # Rollout metrics: approx_kl and clip_fraction
+            with torch.no_grad():
+                approx_kl = 0.5 * ((ratios - 1.0) - (logprobs - old_logprobs.detach())).mean()
+                clip_frac = ((ratios - 1.0).abs() > self.eps_clip).float().mean()
+            approx_kl_list.append(approx_kl.item())
+            clip_frac_list.append(clip_frac.item())
 
             # Surrogate losses
             surr1 = ratios * advantages
@@ -565,10 +569,10 @@ class PPOAgent:
                 value_loss = 0.5 * sum(head_losses) / len(head_losses)
             else:
                 # Single head mode (original behavior)
-                value_loss = 0.5 * self.MseLoss(state_values, returns_normalized).mean()
+                value_loss = 0.5 * self.MseLoss(state_values, returns).mean()
             # =====================================================
 
-            entropy_loss = -0.02 * dist_entropy  # Increased from 0.01 to prevent collapse
+            entropy_loss = -0.01 * dist_entropy  # Entropy coefficient unified to 0.01
 
             # ========== Return Prediction Auxiliary Loss ==========
             return_pred_loss = torch.tensor(0.0, device=self.device)
@@ -615,8 +619,10 @@ class PPOAgent:
                 actor_loss.backward(retain_graph=not (stage1_active and self.return_pred_stage1_freeze_critic))
                 if not (stage1_active and self.return_pred_stage1_freeze_critic):
                     critic_loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.policy.get_actor_parameters(), max_norm=0.5)
                 self.optimizer_actor.step()
                 if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                    torch.nn.utils.clip_grad_norm_(self.policy.get_critic_parameters(), max_norm=0.5)
                     self.optimizer_critic.step()
                     loss = actor_loss + critic_loss  # For logging
                 else:
@@ -626,6 +632,7 @@ class PPOAgent:
                 loss = actor_loss + critic_loss
                 self.optimizer.zero_grad()
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=0.5)
                 self.optimizer.step()
 
             # Record metrics
@@ -643,13 +650,26 @@ class PPOAgent:
         # Update counter
         self.total_updates += 1
 
+        # Compute explained_variance
+        returns_var = returns.var()
+        if returns_var > 1e-8:
+            explained_var = max(0.0, 1.0 - (returns - old_state_values.detach()).var() / returns_var)
+        else:
+            explained_var = 0.0
+
         # Compute metrics
+        avg_approx_kl = float(np.mean(approx_kl_list)) if approx_kl_list else 0.0
+        avg_clip_frac = float(np.mean(clip_frac_list)) if clip_frac_list else 0.0
+
         metrics = {
             'total_loss': total_loss / self.K_epochs,
             'policy_loss': np.mean(policy_losses),
             'value_loss': np.mean(value_losses),
             'entropy_loss': np.mean(entropy_losses),
-            'update_count': self.total_updates
+            'update_count': self.total_updates,
+            'approx_kl': avg_approx_kl,
+            'clip_fraction': avg_clip_frac,
+            'explained_variance': float(explained_var),
         }
 
         # Return Prediction: Add auxiliary loss to metrics
@@ -1013,6 +1033,9 @@ class PPOAgent:
             _, _, _, old_state_values = self.buffer.get_tensors(self.device)
             advantages = returns - old_state_values.detach()
 
+        # Get old state values for explained_variance computation
+        _, _, _, old_state_values = self.buffer.get_tensors(self.device)
+
         # ========== MHV: Compute component returns if enabled ==========
         component_returns = None
         component_returns_normalized = None
@@ -1028,14 +1051,10 @@ class PPOAgent:
                 component_returns_normalized = torch.stack(comp_returns_list, dim=-1)
         # ================================================================
 
-        # ========== Returns 归一化（解决 Critic Loss 过高问题）==========
-        returns_mean = returns.mean()
-        returns_std = returns.std() + 1e-8
-        returns = (returns - returns_mean) / returns_std
-        # ================================================================
-
+        # ========== Advantage 归一化（只归一化 advantage，不归一化 returns）==========
         if self.normalize_advantage:
-            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-7)
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        # =============================================================================
 
         # Training metrics tracking
         total_loss = 0
@@ -1045,6 +1064,9 @@ class PPOAgent:
         return_pred_losses = []  # Return Prediction 损失跟踪
         # MHV: Track individual head losses
         head_losses_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
+        # Rollout metrics accumulators
+        approx_kl_list = []
+        clip_frac_list = []
 
         # ========== Return Prediction: 准备 targets 和 masks ==========
         return_pred_targets = None
@@ -1078,6 +1100,13 @@ class PPOAgent:
 
                 # Calculate ratios
                 ratios = torch.exp(logprobs - old_logprobs)
+
+                # Rollout metrics: approx_kl and clip_fraction
+                with torch.no_grad():
+                    approx_kl = 0.5 * ((ratios - 1.0) - (logprobs - old_logprobs)).mean()
+                    clip_frac = ((ratios - 1.0).abs() > self.eps_clip).float().mean()
+                approx_kl_list.append(approx_kl.item())
+                clip_frac_list.append(clip_frac.item())
 
                 # Surrogate Loss
                 surr1 = ratios * batch_advantages
@@ -1177,8 +1206,10 @@ class PPOAgent:
                     actor_loss.backward(retain_graph=not (stage1_active and self.return_pred_stage1_freeze_critic))
                     if not (stage1_active and self.return_pred_stage1_freeze_critic):
                         critic_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.policy.get_actor_parameters(), max_norm=0.5)
                     self.optimizer_actor.step()
                     if not (stage1_active and self.return_pred_stage1_freeze_critic):
+                        torch.nn.utils.clip_grad_norm_(self.policy.get_critic_parameters(), max_norm=0.5)
                         self.optimizer_critic.step()
                         # 计算总损失用于日志
                         total_step_loss = actor_loss + critic_loss
@@ -1189,6 +1220,7 @@ class PPOAgent:
                     loss = actor_loss + critic_loss
                     self.optimizer.zero_grad()
                     loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=0.5)
                     self.optimizer.step()
                     total_step_loss = loss
 
@@ -1209,12 +1241,25 @@ class PPOAgent:
         # Calculate average metrics
         num_batches = len(policy_losses)
 
+        # Compute explained_variance
+        returns_var = returns.var()
+        if returns_var > 1e-8:
+            explained_var = max(0.0, 1.0 - (returns - old_state_values.detach()).var() / returns_var)
+        else:
+            explained_var = 0.0
+
+        avg_approx_kl = float(np.mean(approx_kl_list)) if approx_kl_list else 0.0
+        avg_clip_frac = float(np.mean(clip_frac_list)) if clip_frac_list else 0.0
+
         metrics = {
             'total_loss': total_loss / num_batches if num_batches > 0 else 0,
             'policy_loss': np.mean(policy_losses) if policy_losses else 0,
             'value_loss': np.mean(value_losses) if value_losses else 0,
             'entropy_loss': np.mean(entropy_losses) if entropy_losses else 0,
-            'update_count': self.total_updates
+            'update_count': self.total_updates,
+            'approx_kl': avg_approx_kl,
+            'clip_fraction': avg_clip_frac,
+            'explained_variance': float(explained_var),
         }
 
         # Return Prediction: 添加损失到 metrics

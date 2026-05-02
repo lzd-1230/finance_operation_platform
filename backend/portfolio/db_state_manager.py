@@ -17,8 +17,8 @@ from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger(__name__)
 
-# 环境变量控制是否启用 JSON 回退（默认禁用）
-ENABLE_JSON_FALLBACK = os.getenv("ENABLE_JSON_STATE_FALLBACK", "false").lower() in ("true", "1", "yes")
+# 环境变量控制是否启用 JSON 回退（默认启用）
+ENABLE_JSON_FALLBACK = os.getenv("ENABLE_JSON_STATE_FALLBACK", "true").lower() in ("true", "1", "yes")
 
 # 延迟导入数据库模块
 try:
@@ -414,6 +414,19 @@ class DatabasePortfolioStateManager:
                 except:
                     end_time = None
 
+        # Process last_updated timestamp with proper type handling
+        last_updated = row.get("updated_at")
+        if last_updated:
+            if isinstance(last_updated, datetime):
+                last_updated = last_updated.timestamp()
+            elif isinstance(last_updated, str):
+                try:
+                    last_updated = datetime.fromisoformat(last_updated).timestamp()
+                except:
+                    last_updated = None
+            else:
+                last_updated = None
+
         return {
             'session_id': row["session_id"],
             'status': row["status"],
@@ -433,7 +446,7 @@ class DatabasePortfolioStateManager:
             'model_path': row.get("model_path"),
             'start_time': start_time,
             'end_time': end_time,
-            'last_updated': row.get("updated_at").timestamp() if isinstance(row.get("updated_at"), datetime) else None,
+            'last_updated': last_updated,
         }
 
     # ========== JSON 操作（回退和导入） ==========

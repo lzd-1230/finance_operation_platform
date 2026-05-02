@@ -59,6 +59,20 @@ LLM_DATA_DIR = SCRIPT_DIR / "llm_backtest_data"
 # 状态更新频率：每N步更新一次状态文件（减少I/O）
 UPDATE_STATE_FREQUENCY = 5
 
+_LLM_PARSE_FAILURE_STATUSES = {"fallback_default", "action_only_regex", "error"}
+
+
+def _llm_parse_failure_message(agent: LLMAgent) -> Optional[str]:
+    """Classify strict LLM output parse failures for retry/fail-fast policy."""
+    if not hasattr(agent, "get_last_output_meta"):
+        return None
+    meta = agent.get_last_output_meta()
+    status = meta.get("parse_status")
+    if status in _LLM_PARSE_FAILURE_STATUSES:
+        note = meta.get("parse_note") or "invalid LLM action format"
+        return f"LLM响应解析失败: parse_status={status}, parse_note={note}"
+    return None
+
 
 def update_state(session_id: str, state: dict) -> bool:
     """Update backtest state file.
@@ -993,6 +1007,15 @@ def run_backtest(session_id: str, config_dict: dict, resume: bool = False):
                     step_failed = True
                     break
 
+                parse_failure = _llm_parse_failure_message(agent)
+                if parse_failure:
+                    step_error_msg = parse_failure
+                    if attempt_idx < llm_retry_per_step:
+                        print(f"[{session_id}] Retry LLM step {step_idx}: attempt {attempt_idx + 1}/{max_attempts} parse failed: {step_error_msg}")
+                        continue
+                    step_failed = True
+                    break
+
                 if isinstance(reasoning, str) and reasoning.strip().lower().startswith("error:"):
                     step_error_msg = reasoning.strip()
                     if attempt_idx < llm_retry_per_step:
@@ -1123,18 +1146,29 @@ def run_backtest(session_id: str, config_dict: dict, resume: bool = False):
             llm_saver.save_step_data(step_data)
 
             # Save action record (包含reasoning)
-            llm_saver.save_action(step_idx, float(action), action_type, open_price, reasoning, date=current_date)
+            parse_meta = agent.get_last_output_meta() if hasattr(agent, "get_last_output_meta") else {}
+            llm_saver.save_action(
+                step_idx,
+                float(action),
+                action_type,
+                open_price,
+                reasoning,
+                date=current_date,
+                parse_status=parse_meta.get("parse_status"),
+                parse_note=parse_meta.get("parse_note"),
+            )
 
-            # Save first prompt using the exact prompt sent by LLMAgent
-            if step_idx == 0:
-                try:
-                    prompt = getattr(agent, "last_prompt", None)
-                    if prompt:
+            # Save the exact prompt sent by LLMAgent for audit/replay.
+            try:
+                prompt = getattr(agent, "last_prompt", None)
+                if prompt:
+                    if step_idx == 0:
                         llm_saver.save_first_prompt(prompt)
-                except Exception as e:
-                    print(f"[{session_id}] Failed to save first prompt: {e}")
-                    import traceback
-                    traceback.print_exc()
+                    llm_saver.save_step_prompt(step_idx, prompt)
+            except Exception as e:
+                print(f"[{session_id}] Failed to save prompt for step {step_idx}: {e}")
+                import traceback
+                traceback.print_exc()
 
             # Update state
             elapsed_time = time.time() - backtest_start_time
@@ -1291,12 +1325,20 @@ def run_backtest(session_id: str, config_dict: dict, resume: bool = False):
 def main():
     parser = argparse.ArgumentParser(description='Run LLM backtest process')
     parser.add_argument('--session-id', required=True, help='Session ID')
-    parser.add_argument('--config', required=True, help='JSON config string')
+    parser.add_argument('--config', help='JSON config string')
+    parser.add_argument('--config-file', help='Path to config JSON file')
     parser.add_argument('--resume', action='store_true', help='Resume from existing checkpoint')
 
     args = parser.parse_args()
 
-    config_dict = json.loads(args.config)
+    if args.config_file:
+        with open(args.config_file, "r", encoding="utf-8") as f:
+            config_dict = json.load(f)
+    elif args.config:
+        config_dict = json.loads(args.config)
+    else:
+        parser.error("one of --config-file or --config is required")
+
     run_backtest(args.session_id, config_dict, resume=args.resume)
 
 

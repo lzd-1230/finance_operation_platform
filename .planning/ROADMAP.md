@@ -1,78 +1,228 @@
-# Roadmap: RL Finance Trading System (强化学习金融交易系统)
+# ROADMAP.md — 基准评测集与多场景回测
 
-## Overview
+> Phase 1 范围: 后端基准评测集 API + 多场景批量回测 + 聚合统计报告
 
-将现有代码库从「可运行但积累大量债务」的状态，改造为「安全、结构清晰、核心创新点完整」的毕业设计系统。从安全修复和结构规范化开始，经过代码质量提升，完成 iTransformer 模型集成这一核心创新点，最后完善前端可视化展示。
+---
 
-## Phases
+## Phase 1: Benchmark Evaluation Suite
 
-**Phase Numbering:**
-- Integer phases (1, 2, 3, 4): Planned milestone work
-- Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
+**目标**: 建立一套可扩展的基准评测框架，支持 PPO、LLM 和经典策略（买入持有、随机交易、均线策略等）在相同场景下的公平对比。
 
-- [ ] **Phase 1: Security & Structure** — 消除安全隐患，规范化项目打包
-- [ ] **Phase 2: Code Quality** — 去重、拆分、结构化日志
-- [ ] **Phase 3: iTransformer Integration** — 核心创新点：集成 iTransformer 骨干网络
-- [ ] **Phase 4: Visualization** — 多模型对比、基准线、前端补全
+### Task 1: 基准评测集 API — 策略注册器与基准策略
 
-## Phase Details
+**目标**: 创建策略抽象层，让基准策略和 RL/LLM 策略使用统一接口。
 
-### Phase 1: Security & Structure
-**Goal**: 代码库可以安全分享（无密钥泄露），项目可通过 `pip install -e .` 正常安装，所有导入无需 `sys.path.insert`。
-**Depends on**: Nothing (first phase)
-**Requirements**: SEC-01, SEC-02, SEC-03, SEC-04, STR-01, STR-02, STR-03
-**Success Criteria**:
-  1. `git log` 中不再包含 API 密钥和 .env 文件（`git rm --cached` 后提交）
-  2. `pip install -e .` 成功，所有 Python 导入在无 `sys.path.insert` 的情况下正常解析
-  3. `grep -r "torch.load(" backend/` 所有结果均包含 `weights_only=True`
-  4. `grep -r "pickle.loads" backend/streaming/` 无结果（IPC 已改用 JSON）
-  5. `pip install -r backend/requirements.txt` 无前导空格解析错误
-**Plans**: TBD
+#### 子任务
 
-### Phase 2: Code Quality
-**Goal**: 代码可维护——共享状态逻辑集中管理，路由文件可导航，核心模块使用结构化日志，异常被正确捕获。
-**Depends on**: Phase 1（需要 pyproject.toml 先就位）
-**Requirements**: QUAL-01, QUAL-02, QUAL-03, QUAL-04, QUAL-05
-**Success Criteria**:
-  1. `backend/core/state_management/` 存在且被所有 5 个业务模块引用（不再有各自的 `db_state_manager.py`）
-  2. `backtest.py` 路由拆为子包，单文件不超过 600 行
-  3. `prompt_tuning.py` 路由拆为子包，单文件不超过 600 行
-  4. `grep -r "print(" backend/training/ backend/backtest/ backend/agents/` 无结果（核心模块使用 logging）
-  5. `grep -rn "except:" backend/ --include="*.py"` 无裸 except 子句
-**Plans**: TBD
+| # | 任务 | 产出文件 | 依赖 |
+|---|------|---------|------|
+| 1.1 | 定义 `BaseStrategy` 抽象基类 | `benchmark/strategies/base.py` | - |
+| 1.2 | 实现 `BuyAndHoldStrategy`（买入持有） | `benchmark/strategies/buy_and_hold.py` | 1.1 |
+| 1.3 | 实现 `RandomStrategy`（随机交易） | `benchmark/strategies/random.py` | 1.1 |
+| 1.4 | 实现 `MAStrategy`（均线交叉策略） | `benchmark/strategies/moving_average.py` | 1.1 |
+| 1.5 | 实现 `MomentumStrategy`（动量策略） | `benchmark/strategies/momentum.py` | 1.1 |
+| 1.6 | 创建 `StrategyRegistry` 注册器 | `benchmark/strategies/registry.py` | 1.2-1.5 |
+| 1.7 | 适配现有 `BenchmarkManager` 支持策略选择 | 修改 `benchmark/manager.py` | 1.6 |
+| 1.8 | 更新 `/api/benchmark/run` API 支持策略参数 | 修改 `api/routes/benchmark.py` | 1.7 |
+| 1.9 | 单元测试 | `tests/benchmark/test_strategies.py` | 1.6 |
 
-### Phase 3: iTransformer Integration
-**Goal**: 用户可在前端选择 iTransformer 作为骨干网络，完成端到端的训练和回测，与 LSTM-ResNet 形成对比。
-**Depends on**: Phase 2（需要干净的结构来集成）
-**Requirements**: TRANS-01, TRANS-02, TRANS-03, TRANS-04, TRANS-05
-**Success Criteria**:
-  1. `backend/models/model_registry.py` 包含 `"itransformer"` 注册项，可通过 `BaseBackbone.from_config()` 实例化
-  2. 传入 `ModelConfig(architecture="itransformer")` 后 PPO 训练可端到端完成（不报错）
-  3. 训练产出的 iTransformer 模型 `.pt` 文件可正确加载，权重维度匹配
-  4. iTransformer 的 `(batch, n_vars, seq_len)` 输入维度与 `SingleStockDayEnv` 状态空间对齐，无 shape 报错
-  5. 前端训练和回测页面的骨干网络下拉框包含 "iTransformer" 选项
-**Plans**: TBD
-**UI hint**: yes
+#### 关键设计
 
-### Phase 4: Visualization
-**Goal**: 答辩展示效果完整——多模型对比面板、买入持有基准、所有前端页面可用。
-**Depends on**: Phase 3（需要 iTransformer 回测结果来对比）
-**Requirements**: VIS-01, VIS-02, VIS-03
-**Success Criteria**:
-  1. 存在对比面板页面，同时展示 LSTM-ResNet 和 iTransformer 回测的资产曲线和关键指标
-  2. 回测结果资产曲线图中包含买入持有策略的虚线基准线
-  3. 访问前端所有路由（/training、/backtest、/models、/data、/portfolio、/validation、/tuning）均无 404
-**Plans**: TBD
-**UI hint**: yes
+```python
+# benchmark/strategies/base.py
+from abc import ABC, abstractmethod
+from typing import Dict, Any, Optional
 
-## Progress
+class BaseStrategy(ABC):
+    """所有回测策略的统一接口。"""
 
-**Execution Order:**
-Phases execute in numeric order: 1 -> 2 -> 3 -> 4
+    @property
+    @abstractmethod
+    def name(self) -> str: ...
 
-| Phase | Plans Complete | Status | Completed |
-|-------|----------------|--------|-----------|
-| 1. Security & Structure | 0/? | Not started | - |
-| 2. Code Quality | 0/? | Not started | - |
-| 3. iTransformer Integration | 0/? | Not started | - |
-| 4. Visualization | 0/? | Not started | - |
+    @property
+    @abstractmethod
+    def description(self) -> str: ...
+
+    @abstractmethod
+    def select_action(self, env_state: dict) -> float:
+        """根据当前环境状态返回动作 [-1, 1]。"""
+        ...
+
+    def reset(self, scenario_config: dict) -> None:
+        """每个场景开始前重置内部状态。"""
+        pass
+```
+
+#### API 变更
+
+```python
+# 扩展 BenchmarkRunRequest
+class BenchmarkRunRequest(BaseModel):
+    name: str
+    description: str = ""
+    # 策略选择（新增）
+    strategy: str = "llm"  # "llm" | "ppo" | "buy_and_hold" | "random" | "ma_cross" | "momentum"
+    model_path: Optional[str] = None  # PPO 模型路径
+    llm_profile_id: Optional[str] = None  # LLM profile
+    scenarios: List[ScenarioConfig]
+    # ... 现有字段
+```
+
+#### 验收标准
+- [x] 5 种策略可独立运行（LLM, PPO, 买入持有, 随机, 均线交叉, 动量）
+- [x] `GET /api/benchmark/strategies` 返回可用策略列表
+- [x] 每种策略可通过 `/api/benchmark/run` 的 `strategy` 参数选择
+- [x] 策略输出统一的动作值 [-1, 1]
+- [x] 单元测试覆盖所有策略
+
+---
+
+### Task 2: 多场景批量回测
+
+**目标**: 支持对一组股票 x 一组时间段进行笛卡尔展开批量回测。
+
+#### 子任务
+
+| # | 任务 | 产出文件 | 依赖 |
+|---|------|---------|------|
+| 2.1 | 实现 `ScenarioGenerator` — 股票列表 × 时间段自动展开 | `benchmark/scenario_generator.py` | - |
+| 2.2 | 实现并行执行器（asyncio.Semaphore 控制并发） | `benchmark/executor.py` | - |
+| 2.3 | 添加批量回测 API 端点 | 修改 `api/routes/benchmark.py` | 2.1, 2.2 |
+| 2.4 | 进度追踪：per-scenario 状态 + SSE 事件推送 | 修改 `benchmark/manager.py` | 2.2 |
+| 2.5 | 集成测试 | `tests/benchmark/test_batch_backtest.py` | 2.3 |
+
+#### 关键设计
+
+```python
+# benchmark/scenario_generator.py
+class ScenarioGenerator:
+    """自动展开股票 × 时间段为场景列表。"""
+
+    @staticmethod
+    def expand(
+        stock_codes: List[str],
+        time_windows: List[TimeWindow],
+        initial_balance: float = 100000,
+    ) -> List[ScenarioConfig]:
+        """
+        笛卡尔展开: 每只股票 × 每个时间窗口 = 一个场景。
+
+        Args:
+            stock_codes: ["600019", "601919", "000001"]
+            time_windows: [{"start": "2022-01-01", "end": "2022-12-31"},
+                           {"start": "2023-01-01", "end": "2023-12-31"}]
+
+        Returns:
+            3 × 2 = 6 个 ScenarioConfig
+        """
+        ...
+```
+
+#### 新增 API 端点
+
+```
+POST /api/benchmark/batch-run
+{
+    "name": "2022-2023 A股蓝筹股评测",
+    "strategy": "ppo",
+    "model_path": "./model/PPO_600019_100.pth",
+    "stock_codes": ["600019", "601919", "000001"],
+    "time_windows": [
+        {"start_date": "2022-01-01", "end_date": "2022-12-31"},
+        {"start_date": "2023-01-01", "end_date": "2023-12-31"}
+    ],
+    "initial_balance": 100000,
+    "max_concurrent": 2
+}
+```
+
+#### 验收标准
+- [x] 支持股票列表 × 时间窗口自动展开
+- [x] 并发控制（max_concurrent 参数）
+- [x] 每个场景独立运行，互不干扰
+- [x] SSE 实时推送每个场景的完成状态
+- [x] 单个场景失败不影响其他场景
+
+---
+
+### Task 3: 聚合统计报告
+
+**目标**: 汇总回测结果，生成多策略对比统计报告。
+
+#### 子任务
+
+| # | 任务 | 产出文件 | 依赖 |
+|---|------|---------|------|
+| 3.1 | 扩展 `ScenarioResult` 数据模型 | 修改 `benchmark/manager.py` | Task 1 |
+| 3.2 | 实现 `MetricsAggregator` — 聚合计算 | `benchmark/metrics_aggregator.py` | 3.1 |
+| 3.3 | 实现多策略对比排名表生成 | `benchmark/ranking.py` | 3.2 |
+| 3.4 | 添加报告 API 端点 | 修改 `api/routes/benchmark.py` | 3.3 |
+| 3.5 | 单元测试 | `tests/benchmark/test_metrics_aggregator.py` | 3.2 |
+
+#### 统计指标
+
+| 指标类别 | 具体指标 | 计算方式 |
+|---------|---------|---------|
+| **收益** | 总收益率 | (期末资产 - 初始资金) / 初始资金 × 100% |
+| | 年化收益率 | (1 + R)^{252/N} - 1 |
+| | 超额收益 | 策略收益 - 买入持有收益 |
+| **风险** | 最大回撤 | max((peak - trough) / peak) |
+| | 年化波动率 | daily_returns.std() × √252 |
+| | 下行偏差 | negative_returns.std() × √252 |
+| **风险调整** | 夏普比率 | (R_p - R_f) / σ_p |
+| | Sortino 比率 | (R_p - R_f) / σ_downside |
+| | Calmar 比率 | 年化收益 / 最大回撤 |
+| **交易质量** | 胜率 | 盈利交易日 / 总交易日 |
+| | 盈亏比 | 平均盈利 / 平均亏损 |
+| | 交易频率 | 交易次数 / 总交易日 |
+| | 换手率 | Σ|权重变化| / 总交易日 |
+| **对比** | 策略排名 | 按夏普比率降序 |
+| | 击败基准率 | 跑赢买入持有的场景比例 |
+
+#### 新增 API 端点
+
+```
+GET /api/benchmark/runs/{run_id}/report
+→ {
+    "run_id": "...",
+    "strategy": "ppo",
+    "scenario_count": 6,
+    "summary": {
+        "avg_annualized_return": 15.3,
+        "avg_sharpe_ratio": 1.2,
+        "avg_max_drawdown": -12.5,
+        "beat_benchmark_rate": 0.67
+    },
+    "per_scenario": [...],
+    "ranking": [
+        {"strategy": "ppo", "sharpe": 1.2, "annualized_return": 15.3, "rank": 1},
+        {"strategy": "buy_and_hold", "sharpe": 0.8, "annualized_return": 10.1, "rank": 2},
+        ...
+    ]
+}
+```
+
+#### 验收标准
+- [x] 报告包含完整指标（夏普、Sortino、Calmar、最大回撤、胜率、盈亏比）
+- [x] 多策略排名对比表
+- [x] 击败基准率统计
+- [x] 每个场景的独立指标 + 全局聚合
+- [x] 单元测试覆盖聚合计算
+
+---
+
+## Phase 1 执行顺序
+
+```
+Task 1 (策略注册器) ──→ Task 2 (批量回测) ──→ Task 3 (聚合统计)
+  │                       │
+  └── 1.1 BaseStrategy    └── 2.1 ScenarioGenerator
+  └── 1.2-1.5 策略实现     └── 2.2 Executor
+  └── 1.6 Registry         └── 2.3 API
+  └── 1.7 Manager适配      └── 2.4 进度追踪
+  └── 1.8 API更新          └── 2.5 集成测试
+  └── 1.9 单元测试
+```
+
+预计工作量: 2-3 天。

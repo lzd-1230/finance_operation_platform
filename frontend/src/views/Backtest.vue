@@ -179,8 +179,8 @@
           <!-- Agent Type Selection (TOP PRIORITY) -->
           <el-form-item label="Agent类型">
             <el-radio-group v-model="config.agent_type" size="small">
-              <el-radio-button label="ppo">PPO Agent</el-radio-button>
-              <el-radio-button label="llm">LLM Agent</el-radio-button>
+              <el-radio-button value="ppo">PPO Agent</el-radio-button>
+              <el-radio-button value="llm">LLM Agent</el-radio-button>
             </el-radio-group>
           </el-form-item>
 
@@ -358,6 +358,44 @@
                 <el-tooltip content="开启后将保存完整的prompt、reasoning和技术指标，用于优化提示词" placement="top">
                   <el-icon class="info-icon" style="margin-left: 8px; color: #94a3b8; cursor: pointer;"><InfoFilled /></el-icon>
                 </el-tooltip>
+              </div>
+            </el-form-item>
+
+            <!-- System Prompt 编辑区域 -->
+            <el-form-item label="System Prompt">
+              <div class="system-prompt-editor">
+                <el-input
+                  v-model="customSystemPrompt"
+                  type="textarea"
+                  :rows="6"
+                  placeholder="输入自定义 System Prompt，留空使用默认 Prompt"
+                  :disabled="isRunning"
+                  class="system-prompt-textarea"
+                />
+                <div class="system-prompt-actions">
+                  <el-button
+                    size="small"
+                    type="primary"
+                    :disabled="isRunning"
+                    @click="saveSystemPromptToStorage"
+                  >
+                    保存
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :disabled="isRunning || !customSystemPrompt"
+                    @click="applyCustomSystemPrompt"
+                  >
+                    应用
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :disabled="isRunning || !customSystemPrompt"
+                    @click="clearCustomSystemPrompt"
+                  >
+                    清除
+                  </el-button>
+                </div>
               </div>
             </el-form-item>
           </template>
@@ -562,7 +600,7 @@
         <h3>K线图 - 拖动选择回测范围</h3>
         <div class="header-controls">
           <el-checkbox-group v-model="selectedMAS" size="small">
-            <el-checkbox-button v-for="ma in availableMAs" :key="ma.value" :label="ma.value">
+            <el-checkbox-button v-for="ma in availableMAs" :key="ma.value" :value="ma.value">
               <span :style="{ color: ma.color }">{{ ma.label }}</span>
             </el-checkbox-button>
           </el-checkbox-group>
@@ -679,7 +717,7 @@
             effect="light"
           >
             <el-icon><Warning /></el-icon>
-            连接中断 ({{ getSessionStatusText() }})
+            {{ getSessionStatusText() }}
           </el-tag>
           <el-tag
             v-else-if="isPotentiallyUncertain()"
@@ -823,7 +861,8 @@
       </div>
 
       <template #footer>
-        <div class="progress-footer-left">
+        <div class="progress-footer-wrapper">
+          <div class="progress-footer-left">
           <el-tag
             v-if="isPotentiallyStale()"
             type="danger"
@@ -831,7 +870,7 @@
             effect="dark"
           >
             <el-icon><Warning /></el-icon>
-            连接中断 ({{ getSessionStatusText() }})
+            {{ getSessionStatusText() }}
           </el-tag>
           <el-tag
             v-else-if="isPotentiallyUncertain()"
@@ -873,6 +912,7 @@
           >
             取消回测
           </el-button>
+        </div>
         </div>
       </template>
     </el-dialog>
@@ -1083,11 +1123,16 @@ const runningCollapseActive = ref(['ppo', 'llm'])  // Default: both expanded
 // History backtests
 const backtestHistory = ref([])
 const loadingHistory = ref(false)
+let historyRequestSeq = 0
 
 // System Prompt查看相关
 const promptDialogVisible = ref(false)
 const currentPromptSession = ref(null)
 const currentSystemPrompt = ref('')
+
+// 自定义 System Prompt（用于覆盖默认 prompt）
+const customSystemPrompt = ref('')
+const CUSTOM_SYSTEM_PROMPT_KEY = 'backtest_custom_system_prompt'
 const actionDetailDialogVisible = ref(false)
 const actionDetailLoading = ref(false)
 const selectedActionDetail = ref(null)
@@ -1429,6 +1474,13 @@ const addStepLog = (type, content, stepId, actionType = '', options = {}) => {
   if (autoExpand) {
     ensureExpandedStep(stepId)
   }
+
+  // Auto-scroll to bottom when new content is added
+  nextTick(() => {
+    if (logContainerRef.value) {
+      logContainerRef.value.scrollTop = logContainerRef.value.scrollHeight
+    }
+  })
 }
 
 const yieldToBrowser = () => new Promise(resolve => {
@@ -2097,6 +2149,103 @@ const formatTime = (seconds) => {
   return `${mins}分${secs}秒`
 }
 
+const estimateRemaining = (elapsedTime, progressPercent) => {
+  const elapsed = Number(elapsedTime || 0)
+  const percent = Number(progressPercent || 0)
+  if (elapsed > 0 && percent > 0 && percent < 100) {
+    return elapsed * ((100 - percent) / percent)
+  }
+  return 0
+}
+
+const mergeProgressUpdate = (payload = {}) => {
+  const nextProgressPercent = payload.progress_percent ?? progress.value.progress_percent ?? 0
+  const nextElapsedTime = payload.elapsed_time ?? progress.value.elapsed_time ?? 0
+  const estimatedRemaining = payload.estimated_remaining ?? estimateRemaining(nextElapsedTime, nextProgressPercent)
+
+  progress.value = {
+    ...progress.value,
+    current_step: payload.current_step ?? progress.value.current_step,
+    total_steps: payload.total_steps ?? progress.value.total_steps,
+    progress_percent: nextProgressPercent,
+    current_date: payload.current_date ?? progress.value.current_date,
+    agent_type: payload.agent_type ?? progress.value.agent_type,
+    elapsed_time: nextElapsedTime,
+    estimated_remaining: estimatedRemaining,
+    step_time_ms: payload.step_time_ms ?? progress.value.step_time_ms,
+    avg_step_time_ms: payload.avg_step_time_ms ?? progress.value.avg_step_time_ms,
+    total_decision_time_ms: payload.total_decision_time_ms ?? progress.value.total_decision_time_ms,
+    llm_failure_total: payload.llm_failure_total ?? progress.value.llm_failure_total,
+    llm_failure_consecutive: payload.llm_failure_consecutive ?? progress.value.llm_failure_consecutive,
+    llm_fallback_hold_count: payload.llm_fallback_hold_count ?? progress.value.llm_fallback_hold_count,
+    llm_last_error: payload.llm_last_error ?? progress.value.llm_last_error
+  }
+}
+
+const applySessionProgressSnapshot = (sessionInfo = {}, fallbackAgentType = 'ppo') => {
+  mergeProgressUpdate({
+    current_step: sessionInfo.current_step ?? 0,
+    total_steps: sessionInfo.total_steps ?? 100,
+    progress_percent: sessionInfo.progress_percent ?? 0,
+    current_date: sessionInfo.current_date ?? '',
+    agent_type: sessionInfo.agent_type || fallbackAgentType,
+    elapsed_time: sessionInfo.elapsed_time ?? 0,
+    step_time_ms: sessionInfo.step_time_ms ?? 0,
+    avg_step_time_ms: sessionInfo.avg_step_time_ms ?? 0,
+    total_decision_time_ms: sessionInfo.total_decision_time_ms ?? 0,
+    llm_failure_total: sessionInfo.llm_failure_total ?? 0,
+    llm_failure_consecutive: sessionInfo.llm_failure_consecutive ?? 0,
+    llm_fallback_hold_count: sessionInfo.llm_fallback_hold_count ?? 0,
+    llm_last_error: sessionInfo.llm_last_error ?? ''
+  })
+}
+
+const handleBacktestProgressUpdate = (data = {}, context = {}) => {
+  if (sessionLifecycle.value === 'cancelled' || sessionLifecycle.value === 'cancelling') return
+
+  resetStaleDetection()
+  adjustPollingInterval()
+  mergeProgressUpdate(data)
+
+  const sessionId = context.sessionId || currentSessionId.value
+  if (sessionId && data.current_step !== undefined) {
+    saveCursorState(sessionId, data.current_step, data.timestamp || Date.now())
+  }
+
+  const stepId = data.current_step ?? progress.value.current_step
+  if (data.logs && data.logs.length > 0) {
+    const entries = data.logs.map(log => ({
+      type: log.type,
+      content: log.content,
+      stepId: log.step_id !== undefined ? log.step_id : stepId,
+      actionType: log.action_type || ''
+    }))
+    void addStepLogsBatch(entries, { autoExpand: true })
+  } else if (data.log) {
+    addStepLog(data.log.type, data.log.content, stepId, data.log.action_type, { autoExpand: true })
+  }
+
+  if (data.streaming_chunks && data.streaming_chunks.length > 0) {
+    const streamEntries = data.streaming_chunks.map(chunk => ({
+      type: 'streaming',
+      content: chunk.chunk,
+      stepId: chunk.step_id !== undefined ? chunk.step_id : stepId,
+      actionType: ''
+    }))
+    void addStepLogsBatch(streamEntries, { autoExpand: true })
+  }
+
+  if (data.latest_step_data) {
+    upsertLatestStepData(data.latest_step_data, {
+      status: 'running',
+      agentType: data.agent_type || progress.value.agent_type || 'ppo',
+      stockCode: context.stockCode || config.value.stock_code,
+      sessionId,
+      config: context.config || {}
+    })
+  }
+}
+
 const loadModels = async () => {
   loadingModels.value = true
   try {
@@ -2378,6 +2527,43 @@ const loadLlmConfig = async () => {
   }
 }
 
+// System Prompt 管理函数
+const loadSystemPromptFromStorage = () => {
+  try {
+    const saved = localStorage.getItem(CUSTOM_SYSTEM_PROMPT_KEY)
+    if (saved) {
+      customSystemPrompt.value = saved
+    }
+  } catch (e) {
+    console.error('Failed to load system prompt from storage:', e)
+  }
+}
+
+const saveSystemPromptToStorage = () => {
+  try {
+    localStorage.setItem(CUSTOM_SYSTEM_PROMPT_KEY, customSystemPrompt.value)
+    ElMessage.success('System Prompt 已保存')
+  } catch (e) {
+    console.error('Failed to save system prompt to storage:', e)
+    ElMessage.error('保存失败')
+  }
+}
+
+const applyCustomSystemPrompt = () => {
+  if (!customSystemPrompt.value) {
+    ElMessage.warning('请先输入 System Prompt')
+    return
+  }
+  // 应用后，对话框中会显示当前的 customSystemPrompt
+  ElMessage.success('System Prompt 已应用，回测时将使用此 Prompt')
+}
+
+const clearCustomSystemPrompt = () => {
+  customSystemPrompt.value = ''
+  localStorage.removeItem(CUSTOM_SYSTEM_PROMPT_KEY)
+  ElMessage.info('已清除自定义 System Prompt')
+}
+
 const onDataZoom = (params) => {
   // Update selected range based on dataZoom
   const totalLen = klineData.value.length
@@ -2479,6 +2665,10 @@ const runRangeBacktest = async () => {
       // LLM agent: use profile ID and debug mode
       requestData.llm_profile_id = config.value.llm_profile_id
       requestData.debug_mode = config.value.debug_mode
+      // 添加自定义 System Prompt
+      if (customSystemPrompt.value) {
+        requestData.system_prompt = customSystemPrompt.value
+      }
     }
 
     // Start async backtest
@@ -2493,6 +2683,13 @@ const runRangeBacktest = async () => {
     backtestWebSocket.value = createBacktestSSE(startResult.session_id, {
       onOpen: () => {
         console.log('[Backtest SSE] Connection established, session_id:', startResult.session_id)
+      },
+      onProgress: (data) => {
+        handleBacktestProgressUpdate(data, {
+          sessionId: startResult.session_id,
+          stockCode: requestData.stock_code,
+          config: requestData
+        })
       },
       onComplete: (data) => {
         console.log('[Backtest SSE] Complete:', { type: data.type, status: data.status, has_result: !!data.result })
@@ -2791,13 +2988,21 @@ const checkRunningBacktests = async () => {
 }
 
 // Load backtest history
-const loadBacktestHistory = async (force = false) => {
+const loadBacktestHistory = async (force = false, agentType = config.value.agent_type) => {
+  const requestedAgentType = agentType === 'llm' ? 'llm' : 'ppo'
+  const requestSeq = ++historyRequestSeq
   loadingHistory.value = true
   try {
     const [runningResult, historyResult] = await Promise.all([
       backtestApi.getRunning(),
-      backtestApi.listHistory({ limit: 20, terminal_only: true }, { force })
+      backtestApi.listHistory(
+        { limit: 20, terminal_only: true, agent_type: requestedAgentType },
+        { force }
+      )
     ])
+    if (requestSeq !== historyRequestSeq || requestedAgentType !== config.value.agent_type) {
+      return
+    }
     const runningList = runningResult.running || []
     runningBacktests.value = runningList
 
@@ -2810,7 +3015,9 @@ const loadBacktestHistory = async (force = false) => {
   } catch (e) {
     console.error('Failed to load backtest history:', e)
   } finally {
-    loadingHistory.value = false
+    if (requestSeq === historyRequestSeq) {
+      loadingHistory.value = false
+    }
   }
 }
 
@@ -3297,23 +3504,46 @@ const connectBacktestWebSocket = (sessionId) => {
       currentPollingInterval = POLLING_INTERVAL_FOREGROUND
     },
     onProgress: (data) => {
-      // 【关键修复】如果用户已取消，忽略进度更新
-      if (sessionLifecycle.value === 'cancelled' || sessionLifecycle.value === 'cancelling') {
-        return
-      }
-      resetStaleDetection()
-      adjustPollingInterval()
-      // Save cursor state
-      if (data.current_step !== undefined) {
-        saveCursorState(sessionId, data.current_step, data.timestamp || Date.now())
-      }
-      // ... rest of existing onProgress handler
+      handleBacktestProgressUpdate(data, {
+        sessionId,
+        stockCode: config.value.stock_code,
+        config: config.value
+      })
     },
     onComplete: (data) => {
       resetStaleDetection()
       clearCursorState()
       stopStaleDetection()
-      // ... rest of existing onComplete handler
+      running.value = false
+      stopBackgroundPolling()
+
+      const index = runningBacktests.value.findIndex(b => b.session_id === sessionId)
+      if (index !== -1) {
+        runningBacktests.value.splice(index, 1)
+      }
+      saveRunningSessions(runningBacktests.value)
+
+      if (data.status === 'completed' && data.result) {
+        sessionLifecycle.value = 'completed'
+        showProgressDialog.value = false
+        backtestResult.value = data.result
+        resetBacktestStepSet(data.result.results || [])
+        ElMessage.success(`回测完成! 收益率: ${data.result.metrics?.total_return}%`)
+      } else if (data.status === 'cancelled') {
+        sessionLifecycle.value = 'cancelled'
+        showProgressDialog.value = true
+        ElMessage.info('回测已取消')
+      } else if (data.status === 'failed') {
+        sessionLifecycle.value = 'failed'
+        showProgressDialog.value = false
+        ElMessage.error('回测失败: ' + (data.error || '未知错误'))
+      } else if (data.type === 'completed' && data.result) {
+        sessionLifecycle.value = 'completed'
+        showProgressDialog.value = false
+        backtestResult.value = data.result
+        resetBacktestStepSet(data.result.results || [])
+        ElMessage.success(`回测完成! 收益率: ${data.result.metrics?.total_return}%`)
+      }
     },
     onClose: () => {
       clearCursorState()
@@ -3377,22 +3607,11 @@ const startBackgroundPolling = () => {
           return
         }
         sessionLifecycle.value = 'running'
-        // Still running, update progress
-        progress.value = {
-          ...progress.value,
-          current_step: status.current_step,
-          total_steps: status.total_steps,
-          progress_percent: status.progress_percent,
-          current_date: status.current_date,
-          elapsed_time: status.elapsed_time,
-          llm_failure_total: status.llm_failure_total ?? progress.value.llm_failure_total,
-          llm_failure_consecutive: status.llm_failure_consecutive ?? progress.value.llm_failure_consecutive,
-          llm_fallback_hold_count: status.llm_fallback_hold_count ?? progress.value.llm_fallback_hold_count,
-          llm_last_error: status.llm_last_error ?? progress.value.llm_last_error
-        }
-
-        // Adjust polling interval based on session status
-        adjustPollingInterval()
+        handleBacktestProgressUpdate(status, {
+          sessionId: currentSessionId.value,
+          stockCode: config.value.stock_code,
+          config: config.value
+        })
       }
     } catch (e) {
       console.error('Failed to poll backtest status:', e)
@@ -3693,29 +3912,7 @@ const resumeBacktest = async (sessionId) => {
     showProgressDialog.value = true
 
     // Restore progress from backtest info
-    const elapsedTime = backtestInfo.elapsed_time || 0
-    const progressPercent = backtestInfo.progress_percent || 0
-    let estimatedRemaining = 0
-    if (elapsedTime > 0 && progressPercent > 0 && progressPercent < 100) {
-      estimatedRemaining = elapsedTime * ((100 - progressPercent) / progressPercent)
-    }
-
-    progress.value = {
-      current_step: backtestInfo.current_step || 0,
-      total_steps: backtestInfo.total_steps || 100,
-      progress_percent: progressPercent,
-      current_date: backtestInfo.current_date || '',
-      agent_type: backtestInfo.agent_type || 'llm',
-      elapsed_time: elapsedTime,
-      estimated_remaining: estimatedRemaining,
-      step_time_ms: backtestInfo.step_time_ms || 0,
-      avg_step_time_ms: backtestInfo.avg_step_time_ms || 0,
-      total_decision_time_ms: 0,
-      llm_failure_total: backtestInfo.llm_failure_total || 0,
-      llm_failure_consecutive: backtestInfo.llm_failure_consecutive || 0,
-      llm_fallback_hold_count: backtestInfo.llm_fallback_hold_count || 0,
-      llm_last_error: backtestInfo.llm_last_error || ''
-    }
+    applySessionProgressSnapshot(backtestInfo, 'llm')
 
     // Connect WebSocket
     if (backtestWebSocket.value) {
@@ -3738,29 +3935,7 @@ const restoreBacktest = async (backtestInfo) => {
   clearLogs()
   applyRestoredConfig(backtestInfo)
 
-  const elapsedTime = backtestInfo.elapsed_time || 0
-  const progressPercent = backtestInfo.progress_percent || 0
-  let estimatedRemaining = 0
-  if (elapsedTime > 0 && progressPercent > 0 && progressPercent < 100) {
-    estimatedRemaining = elapsedTime * ((100 - progressPercent) / progressPercent)
-  }
-
-  progress.value = {
-    current_step: backtestInfo.current_step || 0,
-    total_steps: backtestInfo.total_steps || 100,
-    progress_percent: progressPercent,
-    current_date: backtestInfo.current_date || '',
-    agent_type: backtestInfo.agent_type || 'ppo',
-    elapsed_time: elapsedTime,
-    estimated_remaining: estimatedRemaining,
-    step_time_ms: backtestInfo.step_time_ms || 0,
-    avg_step_time_ms: backtestInfo.avg_step_time_ms || 0,
-    total_decision_time_ms: 0,
-    llm_failure_total: backtestInfo.llm_failure_total || 0,
-    llm_failure_consecutive: backtestInfo.llm_failure_consecutive || 0,
-    llm_fallback_hold_count: backtestInfo.llm_fallback_hold_count || 0,
-    llm_last_error: backtestInfo.llm_last_error || ''
-  }
+  applySessionProgressSnapshot(backtestInfo, 'ppo')
 
   showProgressDialog.value = true
 
@@ -3788,56 +3963,11 @@ const restoreBacktest = async (backtestInfo) => {
         agent_type: data.agent_type,
         has_latest_step_data: !!data.latest_step_data
       })
-      progress.value = {
-        ...progress.value,
-        current_step: data.current_step,
-        total_steps: data.total_steps,
-        progress_percent: data.progress_percent,
-        current_date: data.current_date,
-        agent_type: data.agent_type,
-        elapsed_time: data.elapsed_time,
-        estimated_remaining: data.estimated_remaining,
-        step_time_ms: data.step_time_ms,
-        avg_step_time_ms: data.avg_step_time_ms,
-        total_decision_time_ms: data.total_decision_time_ms,
-        llm_failure_total: data.llm_failure_total ?? progress.value.llm_failure_total,
-        llm_failure_consecutive: data.llm_failure_consecutive ?? progress.value.llm_failure_consecutive,
-        llm_fallback_hold_count: data.llm_fallback_hold_count ?? progress.value.llm_fallback_hold_count,
-        llm_last_error: data.llm_last_error ?? progress.value.llm_last_error
-      }
-
-      const stepId = data.current_step
-      if (data.logs && data.logs.length > 0) {
-        const entries = data.logs.map(log => ({
-          type: log.type,
-          content: log.content,
-          stepId: log.step_id !== undefined ? log.step_id : stepId,
-          actionType: log.action_type || ''
-        }))
-        void addStepLogsBatch(entries, { autoExpand: true })
-      } else if (data.log) {
-        addStepLog(data.log.type, data.log.content, stepId, data.log.action_type, { autoExpand: true })
-      }
-
-      if (data.streaming_chunks && data.streaming_chunks.length > 0) {
-        const streamEntries = data.streaming_chunks.map(chunk => ({
-          type: 'streaming',
-          content: chunk.chunk,
-          stepId: chunk.step_id !== undefined ? chunk.step_id : stepId,
-          actionType: ''
-        }))
-        void addStepLogsBatch(streamEntries, { autoExpand: true })
-      }
-
-      if (data.latest_step_data) {
-        upsertLatestStepData(data.latest_step_data, {
-          status: 'running',
-          agentType: data.agent_type || 'llm',
-          stockCode: backtestInfo.config?.stock_code || config.value.stock_code,
-          sessionId: backtestInfo.session_id,
-          config: backtestInfo.config || {}
-        })
-      }
+      handleBacktestProgressUpdate(data, {
+        sessionId: backtestInfo.session_id,
+        stockCode: backtestInfo.config?.stock_code || config.value.stock_code,
+        config: backtestInfo.config || {}
+      })
     },
     onComplete: (data) => {
       console.log('[Backtest SSE] Complete (restore):', { type: data.type, status: data.status, has_result: !!data.result })
@@ -3950,20 +4080,21 @@ watch(() => config.value.agent_type, (newType) => {
   if (newType === 'llm' && llmProfiles.value.length === 0) {
     loadLlmProfiles()
   }
+  void loadBacktestHistory(false, newType)
 })
 
 onMounted(async () => {
   // 加载回测配置预设
   loadPresets()
 
+  // 加载自定义 System Prompt
+  loadSystemPromptFromStorage()
+
   const initTasks = [loadModels(), loadStocks()]
   if (config.value.agent_type === 'llm') {
     initTasks.push(loadLlmProfiles())
   }
   await Promise.all(initTasks)
-
-  // 加载正在运行的回测和历史回测
-  await loadBacktestHistory()
 
   // Handle query params from router (e.g. from Training page)
   if (route.query.stockCode) {
@@ -3995,7 +4126,7 @@ onMounted(async () => {
     }
   }
 
-  const lazyTasks = [loadBacktestHistory()]
+  const lazyTasks = [loadBacktestHistory(false, config.value.agent_type)]
   if (config.value.stock_code) {
     lazyTasks.push(loadKlineData())
   }
@@ -4370,21 +4501,34 @@ onUnmounted(() => {
 }
 
 // Progress dialog footer styles
-.progress-content {
-  .el-dialog__footer {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
+.progress-footer-wrapper {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+}
 
-  .progress-footer-left {
-    display: flex;
-    align-items: center;
-  }
+.progress-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 
-  .progress-footer-right {
-    display: flex;
-    gap: 8px;
+.progress-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+:deep(.el-tag) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+
+  .el-icon {
+    font-size: 14px;
   }
 }
 
@@ -4696,6 +4840,30 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* System Prompt 编辑器样式 */
+.system-prompt-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.system-prompt-textarea {
+  width: 100%;
+}
+
+.system-prompt-textarea :deep(textarea) {
+  font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.system-prompt-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
 }
 
 .prompt-header {

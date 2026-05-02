@@ -93,9 +93,19 @@ def _make_case(stock_code: str, score: float = 0.3):
     )
 
 
-def _patch_managers(monkeypatch, sessions):
-    mgr = _MgrStub(sessions)
-    state_mgr = _StateMgrStub(sessions)
+def _patch_managers(
+    monkeypatch,
+    sessions=None,
+    *,
+    manager_sessions=None,
+    state_sessions=None,
+):
+    if manager_sessions is None:
+        manager_sessions = sessions if sessions is not None else []
+    if state_sessions is None:
+        state_sessions = sessions if sessions is not None else []
+    mgr = _MgrStub(manager_sessions)
+    state_mgr = _StateMgrStub(state_sessions)
     monkeypatch.setattr(mcp_server, "get_tuning_session_manager", lambda: mgr)
     monkeypatch.setattr(mcp_server, "get_tuning_state_manager", lambda: state_mgr)
 
@@ -159,6 +169,8 @@ def test_get_step_details(monkeypatch):
     assert result["step"] == 1
     assert result["llm"]["reasoning"] == "r1"
     assert result["llm"]["prompt"] == "system prompt"
+    assert result["llm_input_full"]["source"] == "reconstructed"
+    assert "system prompt" in result["llm_input_full"]["text"]
 
 
 def test_compare_sessions_and_prompts(monkeypatch):
@@ -217,3 +229,129 @@ def test_step_detail_requires_existing_step(monkeypatch):
 
     with pytest.raises(ValueError):
         mcp_server.get_step_details("s1", round_num=0, stock_code="600019", step=99)
+
+
+def test_duplicate_stock_code_requires_case_index(monkeypatch):
+    case_a = _make_case("601919")
+    case_b = _make_case("601919")
+    case_b.test_case["label"] = "alt"
+    case_b.step_records[1]["output"]["reasoning"] = "r1-case-b"
+    session = TuningSession(
+        session_id="s1",
+        rounds=[
+            TuningRound(
+                round_number=0,
+                status="completed",
+                backtest_results=[case_a, case_b],
+            )
+        ],
+    )
+    _patch_managers(monkeypatch, [session])
+
+    with pytest.raises(ValueError, match="please provide case_index"):
+        mcp_server.get_step_details("s1", round_num=0, stock_code="601919", step=1)
+
+
+def test_duplicate_stock_code_can_select_by_case_index(monkeypatch):
+    case_a = _make_case("601919")
+    case_b = _make_case("601919")
+    case_b.test_case["label"] = "alt"
+    case_b.step_records[1]["output"]["reasoning"] = "r1-case-b"
+    session = TuningSession(
+        session_id="s1",
+        rounds=[
+            TuningRound(
+                round_number=0,
+                status="completed",
+                backtest_results=[case_a, case_b],
+            )
+        ],
+    )
+    _patch_managers(monkeypatch, [session])
+
+    result = mcp_server.get_step_details("s1", round_num=0, case_index=1, step=1)
+    assert result["case_index"] == 1
+    assert result["llm"]["reasoning"] == "r1-case-b"
+
+
+def test_case_index_out_of_range(monkeypatch):
+    session = TuningSession(
+        session_id="s1",
+        rounds=[
+            TuningRound(
+                round_number=0,
+                status="completed",
+                backtest_results=[_make_case("601919"), _make_case("601919")],
+            )
+        ],
+    )
+    _patch_managers(monkeypatch, [session])
+
+    with pytest.raises(ValueError, match="case_index out of range"):
+        mcp_server.get_step_details("s1", round_num=0, case_index=3, step=1)
+
+
+def test_round_resolution_uses_state_when_manager_is_stale(monkeypatch):
+    manager_session = TuningSession(
+        session_id="s1",
+        rounds=[
+            TuningRound(
+                round_number=0,
+                status="completed",
+                backtest_results=[_make_case("600019")],
+            )
+        ],
+        current_round=0,
+        updated_at="2026-02-24T20:49:59",
+    )
+    state_session = TuningSession(
+        session_id="s1",
+        rounds=[
+            TuningRound(
+                round_number=0,
+                status="completed",
+                backtest_results=[_make_case("600019")],
+            ),
+            TuningRound(
+                round_number=1,
+                status="completed",
+                backtest_results=[_make_case("600020")],
+            ),
+        ],
+        current_round=1,
+        updated_at="2026-02-24T20:50:01",
+    )
+    _patch_managers(
+        monkeypatch,
+        manager_sessions=[manager_session],
+        state_sessions=[state_session],
+    )
+
+    result = mcp_server.get_case_metrics("s1", round_num=1, stock_code="600020")
+    assert result["round_num"] == 1
+    assert result["case"]["stock_code"] == "600020"
+
+
+def test_round_out_of_range_error_contains_diagnostics(monkeypatch):
+    session = TuningSession(
+        session_id="s1",
+        rounds=[
+            TuningRound(
+                round_number=0,
+                status="completed",
+                backtest_results=[_make_case("600019")],
+            )
+        ],
+        current_round=0,
+        updated_at="2026-02-24T20:50:01",
+    )
+    _patch_managers(monkeypatch, [session])
+
+    with pytest.raises(ValueError) as exc:
+        mcp_server.get_case_metrics("s1", round_num=2, stock_code="600019")
+
+    message = str(exc.value)
+    assert "Round out of range: 2" in message
+    assert "available_rounds_count=" in message
+    assert "current_round=" in message
+    assert "source=" in message

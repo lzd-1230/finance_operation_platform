@@ -48,7 +48,7 @@ class TestJudgeLLMConfigResolution:
         assert resolved["api_key"] == "test-key-123"
         assert resolved["model"] == "gpt-4o"
         assert resolved["temperature"] == 0.3
-        assert resolved["max_tokens"] == 8192
+        assert resolved["max_tokens"] == 262144
         assert resolved["profile_id"] == "test-profile"
 
     def test_resolve_config_with_inline_params(self):
@@ -107,7 +107,7 @@ class TestJudgeLLMConfigResolution:
         assert resolved["api_key"] == ""
         assert resolved["model"] == "Qwen3-Coder-Next"
         assert resolved["temperature"] == 0.3
-        assert resolved["max_tokens"] == 8192
+        assert resolved["max_tokens"] == 262144
 
     def test_resolve_config_preserves_api_key(self):
         """Test that when profile_id is set, profile api_key is used (inline is ignored)."""

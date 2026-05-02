@@ -9,7 +9,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from typing import Dict, Set, Optional, Any
+from typing import Dict, Set, Optional, Any, List
 from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime
@@ -57,6 +57,20 @@ class PortfolioGatewaySession:
     portfolio_return: float = 0
     cash_ratio: float = 0
 
+    # Step-level information (for real-time display)
+    current_step: int = 0
+    step_reward: float = 0
+    cash: float = 0
+    current_holdings: Dict[str, int] = field(default_factory=dict)
+    current_weights: Dict[str, float] = field(default_factory=dict)
+    current_target_weights: Dict[str, float] = field(default_factory=dict)
+    current_weight_delta: Dict[str, float] = field(default_factory=dict)
+    current_uncertainty_exposure: float = 0.0
+    action_summary: str = ""
+
+    # Episode history (for chart updates)
+    episode_history: List[Dict[str, Any]] = field(default_factory=list)
+
     # Timing
     start_time: Optional[float] = None
     elapsed_time: float = 0
@@ -75,6 +89,11 @@ class PortfolioGatewaySession:
             True if significant update occurred (episode changed, etc.)
         """
         old_episode = self.current_episode
+        old_step = self.current_step
+        old_weights = self.current_weights.copy() if self.current_weights else {}
+        old_target_weights = self.current_target_weights.copy() if self.current_target_weights else {}
+        old_weight_delta = self.current_weight_delta.copy() if self.current_weight_delta else {}
+        old_holdings = self.current_holdings.copy() if self.current_holdings else {}
         self.status = PortfolioGatewayStatus(state.get('status', 'pending'))
         self.current_episode = state.get('episode', 0)
         self.total_episodes = state.get('total_episodes', 0)
@@ -85,6 +104,20 @@ class PortfolioGatewaySession:
         self.portfolio_return = state.get('portfolio_return', 0)
         self.cash_ratio = state.get('cash_ratio', 0)
         self.config = state.get('config', {})
+
+        # Update step-level information
+        self.current_step = state.get('current_step', 0)
+        self.step_reward = state.get('step_reward', 0)
+        self.cash = state.get('cash', 0)
+        self.current_holdings = state.get('current_holdings', {})
+        self.current_weights = state.get('current_weights', {})
+        self.current_target_weights = state.get('current_target_weights', {})
+        self.current_weight_delta = state.get('current_weight_delta', {})
+        self.current_uncertainty_exposure = float(state.get('current_uncertainty_exposure', 0.0))
+        self.action_summary = state.get('action_summary', '')
+
+        # Update episode history (for chart updates)
+        self.episode_history = state.get('episode_history', [])
 
         # Update timing
         start_time = state.get('start_time')
@@ -98,11 +131,22 @@ class PortfolioGatewaySession:
             except:
                 pass
 
-        # Check for update
+        # Check if weights or holdings changed (for real-time weight chart updates)
+        weights_changed = self.current_weights != old_weights
+        target_weights_changed = self.current_target_weights != old_target_weights
+        weight_delta_changed = self.current_weight_delta != old_weight_delta
+        holdings_changed = self.current_holdings != old_holdings
+
+        # Check for update (including weight/holdings changes for real-time chart updates)
         updated = (
             self.current_episode != old_episode or
+            self.current_step != old_step or
             self.total_reward != getattr(self, '_last_total_reward', 0) or
-            self.status != getattr(self, '_last_status', PortfolioGatewayStatus.PENDING)
+            self.status != getattr(self, '_last_status', PortfolioGatewayStatus.PENDING) or
+            weights_changed or
+            target_weights_changed or
+            weight_delta_changed or
+            holdings_changed
         )
 
         # Track last values for next comparison
@@ -142,8 +186,34 @@ class PortfolioGatewaySession:
             "progress_percent": round(self.current_episode / self.total_episodes * 100, 1) if self.total_episodes > 0 else 0.0,
             "elapsed_time": round(elapsed, 1),
             "estimated_remaining": round(estimated_remaining, 1) if estimated_remaining > 0 else None,
-            "timestamp": datetime.now().isoformat()
+            "timestamp": datetime.now().isoformat(),
+            # Step-level information
+            "current_step": self.current_step,
+            "step_reward": round(self.step_reward, 4) if self.step_reward else 0.0,
+            "cash": round(self.cash, 2) if self.cash else 0.0,
+            "current_holdings": self.current_holdings,
+            "current_weights": {k: round(v, 4) for k, v in self.current_weights.items()} if self.current_weights else {},
+            "current_target_weights": {k: round(v, 4) for k, v in self.current_target_weights.items()} if self.current_target_weights else {},
+            "current_weight_delta": {k: round(v, 4) for k, v in self.current_weight_delta.items()} if self.current_weight_delta else {},
+            "current_uncertainty_exposure": round(self.current_uncertainty_exposure, 4),
+            "action_summary": self.action_summary,
         }
+
+        # Add latest episode stats if available (for chart updates)
+        if self.episode_history and len(self.episode_history) > 0:
+            latest_episode = self.episode_history[-1]
+            progress["episode_stats"] = {
+                "episode": latest_episode.get("episode"),
+                "cash_ratio": latest_episode.get("cash_ratio"),
+                "max_drawdown": latest_episode.get("max_drawdown"),
+                "reward_breakdown": latest_episode.get("reward_breakdown"),
+                "reward_breakdown_mode": latest_episode.get("reward_breakdown_mode"),
+                "has_details": latest_episode.get("has_details"),
+                "trade_frequency": latest_episode.get("trade_frequency"),
+                "portfolio_value": latest_episode.get("portfolio_value"),
+                "portfolio_return": latest_episode.get("portfolio_return"),
+                "total_reward": latest_episode.get("total_reward"),
+            }
 
         # Include config if available
         if self.config:
@@ -357,21 +427,44 @@ class PortfolioTrainingGateway:
 
                         # Check if state has been updated (use last_updated timestamp)
                         state_last_updated = state.get('last_updated', 0)
-                        if state_last_updated > session.last_state_update:
-                            # State has been modified, update session
-                            updated = session.update_from_state(state)
+                        # Ensure both values are comparable (convert to float)
+                        try:
+                            # Convert state_last_updated to float
+                            if state_last_updated is None:
+                                state_last_updated = 0
+                            elif isinstance(state_last_updated, str):
+                                # Try to parse ISO datetime string
+                                try:
+                                    from datetime import datetime
+                                    state_last_updated = datetime.fromisoformat(state_last_updated).timestamp()
+                                except (ValueError, AttributeError):
+                                    # If parsing fails, try direct float conversion
+                                    state_last_updated = float(state_last_updated)
+                            else:
+                                state_last_updated = float(state_last_updated)
 
-                            # Broadcast if significant update
-                            if updated:
-                                await self._broadcast_progress(session_id)
+                            # Convert session_last_update to float
+                            session_last_update = session.last_state_update if session.last_state_update is not None else 0
+                            session_last_update = float(session_last_update)
 
-                            # Check for completion
-                            if session.status in (PortfolioGatewayStatus.COMPLETED,
-                                                  PortfolioGatewayStatus.FAILED,
-                                                  PortfolioGatewayStatus.CANCELLED):
-                                await self._broadcast_completion(session_id)
-                                # Remove from active sessions after a delay
-                                asyncio.create_task(self._cleanup_session_delay(session_id, delay=5))
+                            if state_last_updated > session_last_update:
+                                # State has been modified, update session
+                                updated = session.update_from_state(state)
+
+                                # Broadcast if significant update
+                                if updated:
+                                    await self._broadcast_progress(session_id)
+
+                                # Check for completion
+                                if session.status in (PortfolioGatewayStatus.COMPLETED,
+                                                      PortfolioGatewayStatus.FAILED,
+                                                      PortfolioGatewayStatus.CANCELLED):
+                                    await self._broadcast_completion(session_id)
+                                    # Remove from active sessions after a delay
+                                    asyncio.create_task(self._cleanup_session_delay(session_id, delay=5))
+                        except (TypeError, ValueError) as e:
+                            # Log type conversion errors but continue watching
+                            print(f"[PortfolioTrainingGateway] Warning: Type comparison error for session {session_id}: {e}")
                     except Exception as e:
                         # Log but continue watching other sessions
                         print(f"[PortfolioTrainingGateway] Error checking session {session_id}: {e}")

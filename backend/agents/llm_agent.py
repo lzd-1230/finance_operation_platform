@@ -559,6 +559,11 @@ class LLMAgent:
 
             # Get action from LLM
             action, reasoning = self.client.get_trading_action(prompt)
+            output_meta = (
+                self.client.get_last_output_meta()
+                if hasattr(self.client, "get_last_output_meta")
+                else {}
+            )
 
             # Log output action and reasoning
             self._log(
@@ -579,6 +584,11 @@ class LLMAgent:
                     "step": self.total_steps,
                     "action": action,
                     "reasoning": reasoning,
+                    "raw_output": output_meta.get("raw_text", reasoning),
+                    "parse_status": output_meta.get("parse_status", "unknown"),
+                    "parse_note": output_meta.get("parse_note", ""),
+                    "parsed_action": float(action) if isinstance(action, (int, float, np.floating, np.integer)) else None,
+                    "parsed_reasoning": reasoning,
                     "stock_code": self._stock_code,
                     "price": self._current_price,
                     "balance": self._balance,
@@ -787,6 +797,11 @@ class LLMAgent:
             action, client_reasoning = self.client.stream_trading_action(
                 prompt=prompt, on_chunk=on_chunk
             )
+            output_meta = (
+                self.client.get_last_output_meta()
+                if hasattr(self.client, "get_last_output_meta")
+                else {}
+            )
             streamed_reasoning = "".join(reasoning_parts)
             # Keep explicit client fallback message (e.g. "Error: ...") when no chunks were streamed.
             full_reasoning = (
@@ -823,6 +838,11 @@ class LLMAgent:
                     "step": self.total_steps,
                     "action": action,
                     "reasoning": full_reasoning,
+                    "raw_output": output_meta.get("raw_text", full_reasoning),
+                    "parse_status": output_meta.get("parse_status", "unknown"),
+                    "parse_note": output_meta.get("parse_note", ""),
+                    "parsed_action": float(action) if isinstance(action, (int, float, np.floating, np.integer)) else None,
+                    "parsed_reasoning": full_reasoning,
                     "stock_code": self._stock_code,
                     "price": self._current_price,
                     "balance": self._balance,
@@ -976,6 +996,12 @@ class LLMAgent:
             List of action records with reasoning
         """
         return self._action_history.copy()
+
+    def get_last_output_meta(self) -> Dict[str, Any]:
+        """Get metadata for the latest raw LLM output and parse attempt."""
+        if hasattr(self.client, "get_last_output_meta"):
+            return self.client.get_last_output_meta()
+        return {}
 
     def get_stats(self) -> Dict[str, Any]:
         """

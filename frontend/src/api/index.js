@@ -5,6 +5,9 @@ const api = axios.create({
     timeout: 300000  // 5 minutes default timeout
 })
 
+const SHORT_REQUEST_TIMEOUT = 10000
+const HEALTH_REQUEST_TIMEOUT = 3000
+
 // Lightweight in-memory cache for deduping frequent GET requests.
 const responseCache = new Map()
 const inflightRequests = new Map()
@@ -88,12 +91,12 @@ api.interceptors.response.use(
 )
 
 // Health check
-export const checkApiHealth = () => api.get('/health')
+export const checkApiHealth = () => api.get('/health', { timeout: HEALTH_REQUEST_TIMEOUT })
 
 // Data API
 export const dataApi = {
     listSources: () => api.get('/data/sources'),
-    listFiles: () => api.get('/data/files'),
+    listFiles: (options = {}) => api.get('/data/files', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
     switchSource: (sourceId) => api.post(`/data/sources/${sourceId}/switch`),
     listStocks: (params) => api.get('/data/stocks', { params }),
     searchStocks: (keyword) => api.get('/data/stocks/search', { params: { keyword } }),
@@ -109,10 +112,11 @@ export const dataApi = {
 // Training API
 export const trainingApi = {
     start: (config) => api.post('/training/start', config),
+    profileModel: (payload) => api.post('/training/model-profile', payload),
     stop: (sessionId) => api.post(`/training/${sessionId}/stop`),
     resume: (sessionId, config) => api.post(`/training/${sessionId}/resume`, config),
     getStatus: (sessionId) => api.get(`/training/${sessionId}/status`),
-    listSessions: () => api.get('/training/sessions'),
+    listSessions: (options = {}) => api.get('/training/sessions', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
     getMetrics: (sessionId) => api.get(`/training/${sessionId}/metrics`),
     getDetail: (sessionId) => api.get(`/training/${sessionId}/detail`),
     delete: (sessionId) => api.delete(`/training/${sessionId}`),
@@ -166,7 +170,7 @@ export const backtestApi = {
 
 // Models API
 export const modelsApi = {
-    list: () => api.get('/models'),
+    list: (options = {}) => api.get('/models', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
     get: (name) => api.get(`/models/${name}`),
     delete: (name) => api.delete(`/models/${name}`),
     copy: (name, newName) => api.post(`/models/${name}/copy`, null, { params: { new_name: newName } }),
@@ -192,6 +196,15 @@ export const llmApi = {
     getConfig: () => api.get('/llm/config'),
     saveConfig: (config) => api.post('/llm/config', config),
     testConnection: (config) => api.post('/llm/test', config),
+    // System prompt management
+    getSystemPrompt: (profileId = null) => {
+        const url = profileId ? `/llm/system-prompt?profile_id=${profileId}` : '/llm/system-prompt';
+        return api.get(url);
+    },
+    saveSystemPrompt: (systemPrompt, profileId = null) => {
+        const url = profileId ? `/llm/system-prompt?profile_id=${profileId}` : '/llm/system-prompt';
+        return api.post(url, { system_prompt: systemPrompt, profile_id: profileId });
+    },
     listModels: () => api.get('/llm/models'),
     // Profile management
     listProfiles: (options = {}) =>
@@ -228,8 +241,15 @@ export const portfolioApi = {
     getTrainingStatus: (sessionId) => api.get(`/portfolio/training/${sessionId}/status`),
     listSessions: () => api.get('/portfolio/training/sessions'),
     getMetrics: (sessionId) => api.get(`/portfolio/training/${sessionId}/metrics`),
+    getEpisode: (sessionId, episodeNum) => api.get(`/portfolio/training/${sessionId}/episode/${episodeNum}`),
     deleteSession: async (sessionId) => {
         const result = await api.delete(`/portfolio/training/${sessionId}`)
+        invalidateCache('portfolio-sessions:')
+        return result
+    },
+    // Delete all failed sessions
+    deleteFailedSessions: async () => {
+        const result = await api.delete('/portfolio/sessions/failed')
         invalidateCache('portfolio-sessions:')
         return result
     },
@@ -273,13 +293,30 @@ export const createBacktestSSE = (sessionId, callbacks = {}) => {
             try {
                 const data = JSON.parse(event.data)
                 lastEventId = data.event_id
-                if (callbacks.onProgress) {
+                // Fallback handler for unnamed/default events.
+                // Named "progress" events are handled by addEventListener below.
+                if (data.type === 'heartbeat') {
+                    return
+                }
+                if (callbacks.onProgress && data.payload) {
                     callbacks.onProgress(data.payload)
                 }
             } catch (e) {
                 console.error('[Backtest SSE] Failed to parse message:', e)
             }
         }
+
+        eventSource.addEventListener('progress', (event) => {
+            try {
+                const data = JSON.parse(event.data)
+                lastEventId = data.event_id
+                if (callbacks.onProgress && data.payload) {
+                    callbacks.onProgress(data.payload)
+                }
+            } catch (e) {
+                console.error('[Backtest SSE] Failed to parse progress:', e)
+            }
+        })
 
         eventSource.addEventListener('completed', (event) => {
             try {
@@ -450,6 +487,12 @@ export const createTrainingSSE = (sessionId, callbacks = {}) => {
     const reconnectDelay = 1000
 
     const connect = () => {
+        if (isManualClose) return
+        if (eventSource) {
+            eventSource.close()
+            eventSource = null
+        }
+
         const url = `/api/training/stream/${sessionId}` + (lastEventId ? `?since_event_id=${encodeURIComponent(lastEventId)}` : '')
 
         eventSource = new EventSource(url)
@@ -507,7 +550,18 @@ export const createTrainingSSE = (sessionId, callbacks = {}) => {
             if (!isManualClose && reconnectAttempts < maxReconnectAttempts) {
                 reconnectAttempts++
                 console.log(`[Training SSE] Reconnecting (${reconnectAttempts}/${maxReconnectAttempts})...`)
+                if (callbacks.onReconnecting) {
+                    callbacks.onReconnecting(reconnectAttempts, maxReconnectAttempts)
+                }
+                if (eventSource) {
+                    eventSource.close()
+                    eventSource = null
+                }
                 reconnectTimer = setTimeout(connect, reconnectDelay * reconnectAttempts)
+            } else if (!isManualClose && reconnectAttempts >= maxReconnectAttempts) {
+                if (callbacks.onReconnectFailed) {
+                    callbacks.onReconnectFailed()
+                }
             }
         }
     }

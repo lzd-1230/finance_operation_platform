@@ -24,6 +24,10 @@ from training.state_io import (
     read_json_with_retry,
     request_stop_signal,
     clear_stop_signal,
+    METRICS_KEYS,
+    read_metrics_jsonl,
+    delete_metrics_sidecars,
+    load_state_with_metrics,
 )
 
 
@@ -49,17 +53,23 @@ def get_state_file(session_id: str) -> Path:
     return STATE_DIR / f"{session_id}.json"
 
 
-def load_state_from_file(session_id: str) -> Optional[dict]:
-    """Load session state from file."""
-    state_file = get_state_file(session_id)
-    return read_json_with_retry(state_file, retries=5, delay_ms=40, context=session_id)
+def load_state_from_file(session_id: str, *, include_metrics: bool = True) -> Optional[dict]:
+    """Load session state from file.
+
+    When include_metrics=False, only metadata is loaded (fast, skips JSONL sidecars).
+    When include_metrics=True, metrics from JSONL sidecars are merged in.
+    """
+    return load_state_with_metrics(
+        STATE_DIR, session_id, include_metrics=include_metrics
+    )
 
 
 def save_state_to_file(session_id: str, state: dict):
-    """Save session state to file."""
+    """Save session state to file (metadata only; metrics are in JSONL sidecars)."""
     state_file = get_state_file(session_id)
     state['last_updated'] = datetime.now().isoformat()
-    atomic_write_json(state_file, state, indent=2)
+    metadata = {k: v for k, v in state.items() if k not in METRICS_KEYS}
+    atomic_write_json(state_file, metadata, indent=2)
 
 
 def is_process_running(pid: int) -> bool:
@@ -177,14 +187,13 @@ class TrainingSession:
 
     
     def update_from_state_file(self):
-        """Update session from state file."""
-        state = load_state_from_file(self.id)
+        """Update session from state file (metadata only, skips metrics)."""
+        state = load_state_from_file(self.id, include_metrics=False)
         if state:
             self.status = TrainingStatus(state.get('status', 'pending'))
             self.current_episode = state.get('current_episode', 0)
             self.current_step = state.get('current_step', 0)
             self.total_reward = state.get('total_reward', 0)
-            self.metrics_history = state.get('metrics_history', [])
             self.error_message = state.get('error_message')
             self.pid = state.get('pid')
             self.model_path = state.get('model_path')
@@ -231,8 +240,8 @@ class TrainingManager:
             
             try:
                 session_id = state_file.stem
-                state = load_state_from_file(session_id)
-                
+                state = load_state_from_file(session_id, include_metrics=False)
+
                 if state:
                     session = TrainingSession(
                         id=session_id,
@@ -278,7 +287,7 @@ class TrainingManager:
                 
             # Found a new/missing session file
             try:
-                state = load_state_from_file(session_id)
+                state = load_state_from_file(session_id, include_metrics=False)
                 if state:
                     print(f"[Scanner] Found orphaned session file: {session_id}")
                     session = TrainingSession(
@@ -387,11 +396,13 @@ class TrainingManager:
             if resume_from:
                 cmd.extend(['--resume-from', resume_from])
             
-            # Start subprocess
-            # Use CREATE_NEW_PROCESS_GROUP on Windows to allow the process to continue
+            # Start subprocess in its own process group so API server restarts
+            # or Ctrl+C in the server terminal do not interrupt training.
             kwargs = {}
             if sys.platform == 'win32':
                 kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            else:
+                kwargs['start_new_session'] = True
 
             # Create log directory and file for subprocess output
             log_dir = Path(os.path.dirname(script_path)) / "training_state" / "logs"
@@ -446,7 +457,7 @@ class TrainingManager:
 
         state = None
         try:
-            state = load_state_from_file(session_id)
+            state = load_state_from_file(session_id, include_metrics=False)
             if pid is None and state is not None:
                 pid = state.get('pid')
         except Exception as exc:
@@ -505,10 +516,13 @@ class TrainingManager:
             # Build command with --resume flag to indicate continuation
             cmd = [python_exe, script_path, '--session-id', session_id, '--config', config_json, '--resume']
             
-            # Start subprocess
+            # Start subprocess in its own process group so API server restarts
+            # or Ctrl+C in the server terminal do not interrupt training.
             kwargs = {}
             if sys.platform == 'win32':
                 kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            else:
+                kwargs['start_new_session'] = True
 
             # Create log directory and file for subprocess output
             log_dir = Path(os.path.dirname(script_path)) / "training_state" / "logs"
@@ -524,10 +538,13 @@ class TrainingManager:
                 stdin=subprocess.DEVNULL,
                 **kwargs
             )
-            
+
+            # Update session state from state file after resuming
+            session.update_from_state_file()
+
             session.pid = process.pid
             session.status = TrainingStatus.RUNNING
-            
+
             print(f"[TrainingManager] Resumed training for session {session_id} (PID: {process.pid})")
             
             return True
@@ -542,17 +559,29 @@ class TrainingManager:
         """Get current status of a session (reads from state file)."""
         if session_id not in self.sessions:
             return None
-        
+
         session = self.sessions[session_id]
-        
+
         # Update from state file to get latest info
         session.update_from_state_file()
-        
+
         # Check if process is still running
         if session.status == TrainingStatus.RUNNING:
-            if session.pid and not is_process_running(session.pid):
-                # Process may have finished, check state file
-                session.update_from_state_file()
+            # Check for .stop file (user requested stop)
+            stop_file = STATE_DIR / f"{session_id}.stop"
+            if stop_file.exists():
+                # Stop was requested, mark as cancelled
+                session.status = TrainingStatus.CANCELLED
+                session.end_time = datetime.now()
+                save_state_to_file(session_id, session.to_dict())
+
+            # Check if PID is still alive
+            elif session.pid and not is_process_running(session.pid):
+                # Process died without updating state, mark as failed
+                session.status = TrainingStatus.FAILED
+                session.error_message = "Process exited unexpectedly"
+                session.end_time = datetime.now()
+                save_state_to_file(session_id, session.to_dict())
         
         return session.to_dict()
     
@@ -571,14 +600,10 @@ class TrainingManager:
         return [session.to_dict() for session in self.sessions.values()]
     
     def get_metrics_history(self, session_id: str) -> List[Dict[str, float]]:
-        """Get metrics history for a session."""
+        """Get metrics history for a session (reads from JSONL sidecar)."""
         if session_id not in self.sessions:
             return []
-        
-        session = self.sessions[session_id]
-        session.update_from_state_file()
-        
-        return session.metrics_history
+        return read_metrics_jsonl(STATE_DIR, session_id, 'metrics_history')
 
 
 # Global training manager instance

@@ -14,8 +14,9 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning, sse_test, health
+from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning, sse_test, health, benchmark
 from backtest.manager import get_process_manager
+from prompt_tuning.session_manager import get_tuning_session_manager
 
 
 @asynccontextmanager
@@ -32,6 +33,15 @@ async def lifespan(app: FastAPI):
             print(f"[API] Restored {len(restored)} running backtest sessions")
     except Exception as e:
         print(f"[API] Warning: Failed to restore backtests: {e}")
+
+    # Restore running prompt tuning sessions
+    try:
+        session_mgr = get_tuning_session_manager()
+        recovered = await session_mgr.recover_running_sessions()
+        if recovered:
+            print(f"[API] Restored {len(recovered)} running prompt tuning sessions")
+    except Exception as e:
+        print(f"[API] Warning: Failed to restore prompt tuning sessions: {e}")
 
     yield
 
@@ -83,6 +93,7 @@ def create_app() -> FastAPI:
     app.include_router(llm_config.router, prefix="/api/llm", tags=["LLM Configuration"])
     app.include_router(portfolio.router, prefix="/api/portfolio", tags=["Portfolio Trading"])
     app.include_router(prompt_tuning.router, prefix="/api/tuning", tags=["Prompt Tuning"])
+    app.include_router(benchmark.router, prefix="/api/benchmark", tags=["Benchmark"])
     app.include_router(sse_test.router, prefix="/api/sse", tags=["SSE Test"])
     app.include_router(health.router, tags=["Health Check"])
 
@@ -119,10 +130,12 @@ if __name__ == "__main__":
     if project_root not in sys.path:
         sys.path.insert(0, project_root)
 
+    # Default to stable mode (no hot-reload) to avoid interrupting long-running tasks.
+    reload_enabled = str(os.getenv("API_RELOAD", "0")).lower() in ("1", "true", "yes")
     uvicorn.run(
         "api.main:app",
         host="0.0.0.0",
         port=8000,
-        reload=True,
-        reload_dirs=[project_root]
+        reload=reload_enabled,
+        reload_dirs=[project_root] if reload_enabled else None,
     )

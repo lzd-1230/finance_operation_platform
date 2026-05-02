@@ -131,6 +131,87 @@ class TestStatusEndpointHealth:
         assert data["is_zombie"] is True
 
 
+class TestRecoveryEndpoint:
+    """Tests for /sessions/recover endpoint behavior."""
+
+    def test_recover_endpoint_uses_pid_based_recovery(self):
+        """Recover endpoint should delegate to recover_running_sessions and summarize results."""
+        from fastapi import FastAPI
+        from backend.api.routes.prompt_tuning import router
+        from backend.prompt_tuning.models import TuningSession
+
+        app = FastAPI()
+        app.include_router(router, prefix="/tuning")
+        client = TestClient(app)
+
+        mock_mgr = MagicMock()
+        mock_mgr.recover_running_sessions = AsyncMock(return_value=["alive-session"])
+
+        running_alive = TuningSession(
+            session_id="alive-session",
+            status="running",
+            pid=1111,
+        )
+        running_dead_after_recover = TuningSession(
+            session_id="dead-session",
+            status="running",
+            pid=2222,
+        )
+        dead_failed = TuningSession(
+            session_id="dead-session",
+            status="failed",
+            pid=2222,
+            error_message="子进程已终止",
+        )
+
+        mock_state_mgr = MagicMock()
+        mock_state_mgr.list_sessions.return_value = [
+            running_alive,
+            running_dead_after_recover,
+        ]
+        mock_state_mgr.load_session.side_effect = (
+            lambda session_id: running_alive
+            if session_id == "alive-session"
+            else dead_failed
+        )
+
+        with patch(
+            "backend.api.routes.prompt_tuning.get_tuning_session_manager",
+            return_value=mock_mgr,
+        ), patch(
+            "backend.api.routes.prompt_tuning.get_db_tuning_state_manager",
+            return_value=mock_state_mgr,
+        ):
+            response = client.post("/tuning/sessions/recover")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["recovered_count"] == 1
+        assert data["failed_count"] == 1
+        assert data["skipped_count"] == 0
+        assert data["recovered_ids"] == ["alive-session"]
+        assert data["failed_ids"] == ["dead-session"]
+        mock_mgr.recover_running_sessions.assert_awaited_once()
+
+
+class TestSSEEventNormalization:
+    """Tests for EventBus -> SSE queue normalization helper."""
+
+    def test_normalize_event_for_sse_queue_uses_event_data_as_payload(self):
+        """When event.data is a dict, payload should preserve full dict by default."""
+        from types import SimpleNamespace
+        from backend.api.routes.prompt_tuning import _normalize_event_for_sse_queue
+
+        event = SimpleNamespace(
+            event_type="progress",
+            data={"type": "progress", "session_id": "abc", "round": 2},
+        )
+        item = _normalize_event_for_sse_queue(event)
+
+        assert item["type"] == "progress"
+        assert item["payload"]["session_id"] == "abc"
+        assert item["payload"]["round"] == 2
+
 class TestDiagnosticEndpointEnhanced:
     """Tests for enhanced diagnostic endpoint."""
 

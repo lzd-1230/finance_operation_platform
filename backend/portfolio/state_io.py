@@ -156,8 +156,11 @@ def is_stop_requested(state_dir: Path, session_id: str) -> bool:
     return stop_file.exists()
 
 
-def load_state(session_id: str) -> Optional[dict]:
-    """Load session state (优先数据库，回退到文件)."""
+def load_state(session_id: str, *, include_metrics: bool = True) -> Optional[dict]:
+    """Load session state (优先数据库，回退到文件).
+
+    When include_metrics=False, only metadata is loaded (fast, skips JSONL sidecars).
+    """
     if DB_STATE_MANAGER_AVAILABLE:
         try:
             manager = get_db_portfolio_state_manager()
@@ -167,13 +170,9 @@ def load_state(session_id: str) -> Optional[dict]:
         except Exception as e:
             print(f"[{session_id}] WARNING: Failed to load state from database: {e}")
 
-    # Fallback to JSON file
-    state_file = get_state_file(session_id)
-    return read_json_with_retry(
-        state_file,
-        retries=5,
-        delay_ms=40,
-        context=session_id
+    # Fallback to JSON file + JSONL sidecars
+    return load_state_with_metrics(
+        STATE_DIR, session_id, include_metrics=include_metrics
     )
 
 
@@ -189,13 +188,14 @@ def save_state(session_id: str, state: dict) -> None:
         except Exception as e:
             print(f"[{session_id}] WARNING: Failed to save state to database: {e}, falling back to JSON")
 
-    # Fallback to JSON file
+    # Fallback to JSON file — strip metrics, they live in JSONL sidecars
+    metadata = {k: v for k, v in state.items() if k not in METRICS_KEYS}
     state_file = get_state_file(session_id)
-    atomic_write_json(state_file, state, indent=2)
+    atomic_write_json(state_file, metadata, indent=2)
 
 
 def delete_state(session_id: str) -> bool:
-    """Delete session state (从数据库和文件同时删除)."""
+    """Delete session state (从数据库和文件同时删除，包括JSONL sidecars)."""
     success = True
 
     if DB_STATE_MANAGER_AVAILABLE:
@@ -215,6 +215,13 @@ def delete_state(session_id: str) -> bool:
     except Exception as e:
         print(f"[{session_id}] WARNING: Failed to delete state file: {e}")
         success = False
+
+    # Delete JSONL sidecar files
+    state_dir = get_state_dir()
+    try:
+        delete_metrics_sidecars(state_dir, session_id)
+    except Exception:
+        pass
 
     return success
 
@@ -242,4 +249,148 @@ def list_all_sessions() -> list:
     # Sort by last_updated descending
     sessions.sort(key=lambda s: s.get('last_updated', 0) or 0, reverse=True)
     return sessions
+
+
+# ==================== Metrics Sidecar (JSONL) ====================
+
+METRICS_KEYS = frozenset({
+    'metrics_history',
+    'episode_history',
+})
+
+
+def _metrics_file_path(state_dir: Path, session_id: str, key: str) -> Path:
+    """Return JSONL sidecar path for a metrics key."""
+    return state_dir / f"{session_id}_{key}.jsonl"
+
+
+def append_metrics_jsonl(
+    state_dir: Path, session_id: str, key: str, entries: list
+) -> None:
+    """Append entries to a metrics JSONL sidecar file."""
+    if not entries:
+        return
+    path = _metrics_file_path(state_dir, session_id, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        for entry in entries:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def read_metrics_jsonl(
+    state_dir: Path, session_id: str, key: str, *, limit: Optional[int] = None
+) -> list:
+    """Read entries from a metrics JSONL sidecar file.
+
+    Args:
+        state_dir: Portfolio state directory.
+        session_id: Session identifier.
+        key: Metrics key (e.g. 'metrics_history').
+        limit: If set, return only the last *limit* entries.
+    """
+    path = _metrics_file_path(state_dir, session_id, key)
+    if not path.exists():
+        return []
+    results: list = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if s:
+                try:
+                    results.append(json.loads(s))
+                except json.JSONDecodeError:
+                    pass
+    if limit is not None and limit > 0 and len(results) > limit:
+        return results[-limit:]
+    return results
+
+
+def write_metrics_jsonl(
+    state_dir: Path, session_id: str, key: str, entries: list
+) -> None:
+    """Overwrite a metrics JSONL sidecar with the full list."""
+    path = _metrics_file_path(state_dir, session_id, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for entry in entries:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def count_metrics_jsonl(state_dir: Path, session_id: str, key: str) -> int:
+    """Count lines in a metrics JSONL sidecar file (fast, no full parse)."""
+    path = _metrics_file_path(state_dir, session_id, key)
+    if not path.exists():
+        return 0
+    count = 0
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                count += 1
+    return count
+
+
+def delete_metrics_sidecars(state_dir: Path, session_id: str) -> list:
+    """Delete all metrics JSONL sidecar files for a session."""
+    deleted = []
+    for key in METRICS_KEYS:
+        path = _metrics_file_path(state_dir, session_id, key)
+        if path.exists():
+            try:
+                path.unlink()
+                deleted.append(str(path))
+            except Exception:
+                pass
+    return deleted
+
+
+def load_state_with_metrics(
+    state_dir: Path,
+    session_id: str,
+    *,
+    include_metrics: bool = True,
+) -> Optional[dict]:
+    """Load state from main JSON file, optionally merging metrics from JSONL sidecars.
+
+    On first call for an old-format session (metrics in main file), migrates
+    metrics to JSONL sidecars and rewrites the main file without them.
+    """
+    state_file = state_dir / f"{session_id}.json"
+    state = read_json_with_retry(
+        state_file, retries=5, delay_ms=40, context=session_id
+    )
+    if state is None:
+        return None
+
+    if not include_metrics:
+        for key in METRICS_KEYS:
+            state.pop(key, None)
+        return state
+
+    # Check if migration is needed (metrics in main file, no sidecars yet)
+    needs_migration = False
+    for key in METRICS_KEYS:
+        data = state.get(key)
+        if isinstance(data, list) and data:
+            sidecar_path = _metrics_file_path(state_dir, session_id, key)
+            if not sidecar_path.exists():
+                needs_migration = True
+                break
+
+    if needs_migration:
+        for key in METRICS_KEYS:
+            data = state.get(key)
+            if isinstance(data, list) and data:
+                write_metrics_jsonl(state_dir, session_id, key, data)
+        metadata = {k: v for k, v in state.items() if k not in METRICS_KEYS}
+        atomic_write_json(state_file, metadata, indent=2)
+
+    # Load metrics from sidecars
+    for key in METRICS_KEYS:
+        sidecar_data = read_metrics_jsonl(state_dir, session_id, key)
+        if sidecar_data:
+            state[key] = sidecar_data
+        else:
+            state.pop(key, None)
+
+    return state
 

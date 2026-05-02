@@ -26,7 +26,8 @@ BASE_STATE_DIR = _PROJECT_ROOT / "backtest_state"
 _AGENT_TYPES = ("ppo", "llm")
 
 # Lock file configuration
-LOCK_FILE_MAX_AGE_SECONDS = 3600.0  # 1 hour default max age
+LOCK_FILE_MAX_AGE_SECONDS = 60.0  # Aggressive cleanup for stale/orphan lock files
+LOCK_ACQUIRE_STALE_SECONDS = 30.0  # Reclaim stale lock while waiting in acquire path
 LOCK_FILE_CHECK_INTERVAL = 300.0  # Check every 5 minutes during cleanup
 LOCK_FILE_CLEANUP_INTERVAL = 600.0  # Periodic cleanup every 10 minutes (后台定期清理)
 
@@ -425,8 +426,15 @@ class BacktestStateManager:
             except Exception as e:
                 print(f"[BacktestStateManager] Periodic cleanup error: {e}")
 
-            # 等待下一次清理
-            self._cleanup_running.wait(timeout=LOCK_FILE_CLEANUP_INTERVAL)
+            # Wait for the next cleanup cycle.  Do not call wait() on
+            # _cleanup_running here: it is set while the worker is active, so
+            # Event.wait(timeout) would return immediately and spin forever.
+            sleep_until = time.time() + LOCK_FILE_CLEANUP_INTERVAL
+            while self._cleanup_running.is_set():
+                remaining = sleep_until - time.time()
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
 
     # ==================== Enhanced Recovery ====================
 
@@ -544,9 +552,11 @@ class BacktestStateManager:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         start_time = time.time()
         pid = os.getpid()
+        stale_seconds = max(1.0, float(LOCK_ACQUIRE_STALE_SECONDS))
 
         while True:
             try:
+                now = time.time()
                 # 尝试使用新格式创建锁文件（带时间戳）
                 lock_info = self._read_lock_info(lock_path)
                 if lock_info:
@@ -556,33 +566,92 @@ class BacktestStateManager:
                         self._write_lock_file(lock_path, session_id)
                         return True
 
-                    # 检查旧进程是否已死
-                    if not self._is_pid_alive(lock_info.get('pid', 0)):
-                        # 旧进程已死，清理并重试
+                    lock_pid = int(lock_info.get('pid', 0) or 0)
+                    lock_ts = float(lock_info.get('timestamp', 0) or 0)
+                    lock_age = (now - lock_ts) if lock_ts > 0 else 0.0
+
+                    # 检查旧锁是否可回收（死进程或超过抢占阈值）
+                    should_reclaim = False
+                    reclaim_reason = "unknown"
+                    if lock_pid <= 0:
+                        should_reclaim = True
+                        reclaim_reason = "invalid_pid"
+                    elif not self._is_pid_alive(lock_pid):
+                        should_reclaim = True
+                        reclaim_reason = f"dead_pid={lock_pid}"
+                    elif lock_ts > 0 and lock_age >= stale_seconds:
+                        should_reclaim = True
+                        reclaim_reason = f"stale_age={lock_age:.1f}s"
+
+                    if should_reclaim:
                         try:
                             lock_path.unlink()
-                        except:
-                            pass
+                            continue
+                        except FileNotFoundError:
+                            continue
+                        except PermissionError as e:
+                            elapsed = time.time() - start_time
+                            if elapsed > timeout:
+                                print(
+                                    f"[BacktestStateManager] Lock reclaim timeout for {session_id} ({reclaim_reason}): {e}"
+                                )
+                                return False
+                            time.sleep(0.05)
+                            continue
+                        except Exception as e:
+                            elapsed = time.time() - start_time
+                            if elapsed > timeout:
+                                print(
+                                    f"[BacktestStateManager] Lock reclaim failed for {session_id} ({reclaim_reason}): {e}"
+                                )
+                                return False
+                            time.sleep(0.05)
+                            continue
+                elif lock_path.exists():
+                    # 锁文件内容异常，尝试清理后重试
+                    try:
+                        lock_path.unlink()
                         continue
+                    except Exception:
+                        pass
 
                 # 尝试排他性创建
                 try:
                     with open(lock_path, 'x') as f:
                         f.write(f"{pid}:{time.time()}")
-                    # 仅首次获取时打印，避免刷屏
-                    if start_time == 0 or time.time() - start_time < 0.1:
-                        pass  # 静默成功获取锁
                     return True
                 except FileExistsError:
                     # 锁被其他进程创建了，重试检查
                     pass
+                except PermissionError as e:
+                    elapsed = time.time() - start_time
+                    if elapsed > timeout:
+                        print(f"[BacktestStateManager] Lock permission error for {session_id}: {e}")
+                        return False
+                    time.sleep(0.05)
+                    continue
+                except OSError as e:
+                    elapsed = time.time() - start_time
+                    if elapsed > timeout:
+                        print(f"[BacktestStateManager] Lock OS error for {session_id}: {e}")
+                        return False
+                    time.sleep(0.05)
+                    continue
 
                 # 检查超时
                 elapsed = time.time() - start_time
                 if elapsed > timeout:
-                    print(f"[BacktestStateManager] Lock timeout for {session_id} after {timeout}s")
+                    current_lock = self._read_lock_info(lock_path)
+                    if current_lock:
+                        print(
+                            f"[BacktestStateManager] Lock timeout for {session_id} after {timeout}s "
+                            f"(owner_pid={current_lock.get('pid')}, lock_ts={current_lock.get('timestamp')})"
+                        )
+                    else:
+                        print(f"[BacktestStateManager] Lock timeout for {session_id} after {timeout}s")
                     return False
                 time.sleep(0.1)  # 等待 100ms 后重试
+                continue
 
             except PermissionError as e:
                 elapsed = time.time() - start_time
@@ -1114,9 +1183,13 @@ class BacktestStateManager:
             traceback.print_exc()
             return False
 
-    def list_running_states(self) -> List[BacktestStateInfo]:
+    def list_running_states(self, verify_process: bool = False) -> List[BacktestStateInfo]:
         """
         List all running backtest states.
+
+        Args:
+            verify_process: If True, verify that the process is actually running by PID.
+                          States with dead processes are marked as 'stale' and excluded.
 
         Returns:
             List of BacktestStateInfo for running sessions
@@ -1128,6 +1201,24 @@ class BacktestStateManager:
                 # 启用auto_cleanup自动清理损坏文件
                 data = self._load_from_file(file_path, auto_cleanup=True)
                 if data and data.get("status") == "running":
+                    # If verify_process is enabled, check if process is alive
+                    if verify_process:
+                        process_info = data.get("process_info", {})
+                        pid = process_info.get("pid") if isinstance(process_info, dict) else None
+                        if pid and not self._is_pid_alive(pid):
+                            # Process is dead but status is still "running" - mark as stale
+                            data["status"] = "stale"
+                            data["error_message"] = f"Process {pid} is no longer running"
+                            # Atomically update the state file
+                            try:
+                                temp_file = file_path.with_suffix('.tmp')
+                                with open(temp_file, 'w', encoding='utf-8') as f:
+                                    json.dump(data, f, ensure_ascii=False, indent=2)
+                                temp_file.replace(file_path)
+                            except Exception:
+                                pass
+                            continue  # Skip this state
+
                     state = BacktestStateInfo.from_dict(data)
                     running_states.append(state)
 

@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional, List, Tuple, Dict, Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
@@ -172,6 +172,8 @@ def _get_confidence_info(uncertainty: Optional[float], action_type: str) -> tupl
 
 class PredictionRequest(BaseModel):
     """Prediction request configuration."""
+    model_config = ConfigDict(protected_namespaces=())
+
     model_path: str
     stock_code: str
     seq_length: int = 10
@@ -185,6 +187,8 @@ class PredictionRequest(BaseModel):
 
 class TomorrowPredictionRequest(BaseModel):
     """Tomorrow prediction request."""
+    model_config = ConfigDict(protected_namespaces=())
+
     model_path: str
     stock_code: str
     seq_length: int = 10
@@ -816,6 +820,8 @@ from core.config import LLMConfig
 
 class ValidationRequest(BaseModel):
     """LLM validation configuration request."""
+    model_config = ConfigDict(protected_namespaces=())
+
     stock_code: str
     start_date: Optional[str] = None
     end_date: Optional[str] = None

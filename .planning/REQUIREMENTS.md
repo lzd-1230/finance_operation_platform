@@ -1,105 +1,375 @@
-# Requirements: RL Finance Trading System (强化学习金融交易系统)
+# REQUIREMENTS.md — Phase 1: 基准评测集与多场景批量回测
 
-**Defined:** 2026-04-23
-**Core Value:** PPO 强化学习交易策略训练和回测完整运行，Web 界面直观展示训练过程和回测结果
-
-## v1 Requirements
-
-### Security (安全修复 — Phase 1)
-
-- [ ] **SEC-01**: `backend/config/llm_profiles/` 目录从 git 追踪中移除，添加到 `.gitignore`
-- [ ] **SEC-02**: `backend/.env` 从 git 追踪中移除，添加到 `.gitignore`，轮换已泄露密码
-- [ ] **SEC-03**: 所有 `torch.load()` 调用添加 `weights_only=True`（涉及 `backend/agents/ppo.py:1467,1480` 及测试文件）
-- [ ] **SEC-04**: `backend/streaming/ipc.py:62` 的 `pickle.loads()` 替换为 JSON 反序列化（`IPCMessage.to_json()` 已存在）
-
-### Project Structure (项目结构 — Phase 1)
-
-- [ ] **STR-01**: 创建 `pyproject.toml`，配置 `[project]` 和 `[tool.pytest.ini_options]`，支持 `pip install -e .`
-- [ ] **STR-02**: 移除全部 `sys.path.insert()` 调用（30+ 文件），改用包内相对导入
-- [ ] **STR-03**: 修复 `backend/requirements.txt` 第 27 行 ` akshare` 前导空格；移除未使用的 `stable-baselines3` 依赖
-
-### Code Quality — Dedup (代码去重 — Phase 2)
-
-- [ ] **QUAL-01**: 提取 `backend/core/state_management/` 共享模块，统一替代 5 个重复的 `db_state_manager.py`（training/backtest/portfolio/validation/prompt_tuning 各一份）
-- [ ] **QUAL-02**: 拆分 `backend/api/routes/backtest.py`（4489 行）为 `routes/backtest/` 子包：`ppo.py`、`llm.py`、`session.py`、`results.py`
-- [ ] **QUAL-03**: 拆分 `backend/api/routes/prompt_tuning.py`（1813 行）为 `routes/tuning/` 子包：`session.py`、`judge.py`、`prompts.py`
-
-### Code Quality — Cleanup (代码清理 — Phase 2)
-
-- [ ] **QUAL-04**: 核心模块（training/、backtest/、agents/）的 `print()` 替换为 `logging`，保留子进程 stdout 输出兼容
-- [ ] **QUAL-05**: 修复裸 `except:` / `except Exception:` 子句（`backend/training/trainer.py:203,208`、`gateway.py:119`、`db_state_manager.py:333` 等），改为捕获具体异常类型
-
-### iTransformer Integration (模型集成 — Phase 3)
-
-- [ ] **TRANS-01**: 确认 `backend/models/itransformer.py` 已正确继承 `BaseBackbone`，在 `model_registry.py` 中注册
-- [ ] **TRANS-02**: `backend/core/config.py` 的 `ModelConfig.architecture` 支持 `"itransformer"` 值，训练流程端到端可用
-- [ ] **TRANS-03**: iTransformer 模型可正确保存（`torch.save`）和加载（`torch.load` + `weights_only`），维度匹配
-- [ ] **TRANS-04**: 验证 iTransformer 的 variate-as-token 张量维度与 `stock_day_env.py` 状态空间对齐
-- [ ] **TRANS-05**: 前端训练/回测表单增加 iTransformer 骨干网络选项（`frontend/src/views/Training.vue`、`Backtest.vue`）
-
-### Visualization (可视化 — Phase 4)
-
-- [ ] **VIS-01**: 新增多模型对比面板，支持 LSTM-ResNet vs iTransformer 回测结果并排展示
-- [ ] **VIS-02**: 回测资产曲线图添加买入持有基准线（利用已有 `backend/core/benchmark.py`）
-- [ ] **VIS-03**: 检查并修复前端所有路由对应页面（确保无 404 或空白页）
-
-## v2 Requirements
-
-### Enhanced Visualization
-
-- **EVS-01**: iTransformer 注意力权重热图可视化
-- **EVS-02**: 技术指标叠加（MA/RSI/MACD）在 K 线图上
-- **EVS-03**: LLM 交易决策自然语言解释面板
-
-### Deeper Code Quality
-
-- **EQU-01**: 全局 singleton（`_training_manager`、`_gateway`、`_global_aggregator` 等）改为 FastAPI 依赖注入
-- **EQU-02**: 统一 MySQL 连接池管理，所有模块走 `backend/core/db_pool.py`
-- **EQU-03**: API 路由集成测试（FastAPI TestClient）
-
-## Out of Scope
-
-| Feature | Reason |
-|---------|--------|
-| 用户认证/授权 | 毕业设计单用户场景 |
-| 实盘交易接口 | 仅模拟回测 |
-| 生产部署/CI/CD | 本地开发足够 |
-| 移动端适配 | Web 前端足够 |
-| API 速率限制 | 单用户无需 |
-| 高频交易支持 | 日线级别满足需求 |
-| 任务队列（Celery/RQ） | 子进程模型足够 |
-| 数据库迁移工具（Alembic） | MySQL 为可选后端 |
-
-## Traceability
-
-| Requirement | Phase | Status |
-|-------------|-------|--------|
-| SEC-01 | Phase 1 | Pending |
-| SEC-02 | Phase 1 | Pending |
-| SEC-03 | Phase 1 | Pending |
-| SEC-04 | Phase 1 | Pending |
-| STR-01 | Phase 1 | Pending |
-| STR-02 | Phase 1 | Pending |
-| STR-03 | Phase 1 | Pending |
-| QUAL-01 | Phase 2 | Pending |
-| QUAL-02 | Phase 2 | Pending |
-| QUAL-03 | Phase 2 | Pending |
-| QUAL-04 | Phase 2 | Pending |
-| QUAL-05 | Phase 2 | Pending |
-| TRANS-01 | Phase 3 | Pending |
-| TRANS-02 | Phase 3 | Pending |
-| TRANS-03 | Phase 3 | Pending |
-| TRANS-04 | Phase 3 | Pending |
-| TRANS-05 | Phase 3 | Pending |
-| VIS-01 | Phase 4 | Pending |
-| VIS-02 | Phase 4 | Pending |
-| VIS-03 | Phase 4 | Pending |
-
-**Coverage:**
-- v1 requirements: 20 total
-- Mapped to phases: 20
-- Unmapped: 0 ✓
+> 基于 STATE.md 中记录的项目现状，补充 Phase 1 的详细需求规格。
 
 ---
-*Requirements defined: 2026-04-23*
-*Last updated: 2026-04-23 after codebase map analysis*
+
+## 1. 策略抽象层与基准策略
+
+### REQ-1.1: BaseStrategy 抽象基类
+
+**描述**: 定义所有回测策略（RL、LLM、经典策略）的统一接口。
+
+**需求**:
+- 所有策略实现 `select_action(env_state: dict) -> float` 方法
+- 返回值范围 [-1, 1]，负值卖出、正值买入、0 持有
+- `env_state` 字典包含: `prices` (最近N天收盘价)、`volumes` (成交量)、`current_position` (当前持仓)、`balance` (现金余额)、`step` (当前步数)、`total_steps` (总步数)、`date` (当前日期)、`indicators` (技术指标字典)
+- 策略可配置: 构造函数接受 `config: dict` 参数
+- `reset()` 方法在每个场景开始前调用，用于重置内部状态
+
+**约束**:
+- 策略不直接修改环境状态，只返回动作
+- 策略可访问完整历史数据（通过 env_state），但不能"偷看"未来数据
+- 策略初始化时不能阻塞（API 调用等放在 select_action 中）
+
+### REQ-1.2: BuyAndHoldStrategy（买入持有）
+
+**描述**: 第一步全仓买入，之后一直持有。作为最基础的基准。
+
+**需求**:
+- Episode 开始时返回 action=1.0（全仓买入）
+- 之后所有 step 返回 action=0.0（持有不动）
+- `config` 无特殊参数
+
+**验收**: 在上涨市场中收益应等于标的涨幅，无交易成本（仅有第一次买入手续费）。
+
+### REQ-1.3: RandomStrategy（随机交易）
+
+**描述**: 每步随机生成 [-1, 1] 动作。
+
+**需求**:
+- 每步 `action = random.uniform(-1, 1)`
+- 支持 `seed` 参数（config.seed）确保可复现
+- 默认 seed=None（不可复现）
+
+**验收**: 多次运行统计上应接近零收益（扣除交易成本后为负）。
+
+### REQ-1.4: MAStrategy（均线交叉策略）
+
+**描述**: 短期均线上穿长期均线时买入，下穿时卖出。
+
+**需求**:
+- 可配置参数: `short_window` (默认 5), `long_window` (默认 20)
+- 使用 env_state.prices 计算移动平均
+- 短均线 > 长均线 → action=0.8 (买入)
+- 短均线 < 长均线 → action=-0.8 (卖出)
+- 金叉/死叉边界 → action=0 (观望)
+- 前长期窗口天数返回 action=0（数据不足）
+
+**验收**: 在趋势明显的标的上应优于随机策略。
+
+### REQ-1.5: MomentumStrategy（动量策略）
+
+**描述**: 基于过去N天收益率决定交易方向。
+
+**需求**:
+- 可配置参数: `lookback` (默认 20, 回看天数), `threshold` (默认 0.02, 2%阈值)
+- 计算过去 lookback 天收益率: `(price_now / price_n_days_ago) - 1`
+- 收益率 > threshold → action = 0.6 (追涨)
+- 收益率 < -threshold → action = -0.6 (止损)
+- 中间 → action = 0 (观望)
+- 动作幅度与收益率绝对值成正比（在阈值以上时线性缩放）
+
+**验收**: 在趋势市场中应产生比均值回归更好的收益。
+
+### REQ-1.6: StrategyRegistry（策略注册器）
+
+**描述**: 策略名到策略类的映射，支持动态注册。
+
+**需求**:
+- 内置注册: `"buy_and_hold"`, `"random"`, `"ma_cross"`, `"momentum"`, `"llm"`, `"ppo"`
+- `StrategyRegistry.get(name: str) -> Type[BaseStrategy]`
+- `StrategyRegistry.list() -> List[StrategyInfo]`（名称、描述、默认配置）
+- `StrategyRegistry.register(name, cls)` 装饰器
+- 未知策略名时抛出 `ValueError`
+
+**API 端点**:
+```
+GET /api/benchmark/strategies
+→ {
+    "strategies": [
+        {"name": "buy_and_hold", "description": "买入持有", "config_schema": {}},
+        {"name": "ma_cross", "description": "均线交叉", "config_schema": {"short_window": 5, "long_window": 20}},
+        ...
+    ]
+}
+```
+
+### REQ-1.7: BenchmarkManager 适配
+
+**描述**: 修改现有 BenchmarkManager 以支持策略参数。
+
+**需求**:
+- `create_run()` 新增 `strategy` 字段（默认 "llm"，保持向后兼容）
+- `_run_single_scenario()` 根据策略类型分发:
+  - `"llm"` → 现有 LLMAgent 逻辑（不变）
+  - `"ppo"` → 加载模型 + PPOAgent 推理
+  - 其他 → 从 StrategyRegistry 获取策略类 + BaseStrategy 接口
+- PPO 策略需要 `model_path` 参数
+- LLM 策略需要 `llm_profile_id` 或内联配置
+
+**向后兼容**: 不传 strategy 参数时，默认行为与现有完全一致。
+
+---
+
+## 2. 多场景批量回测
+
+### REQ-2.1: ScenarioGenerator（场景生成器）
+
+**描述**: 将股票列表 × 时间窗口自动展开为场景列表。
+
+**需求**:
+- 输入: `stock_codes: List[str]`, `time_windows: List[TimeWindow]`
+- 输出: 笛卡尔积 `List[ScenarioConfig]`，自动命名如 `"600019_2022-01-01~2022-12-31"`
+- 场景命名格式: `{stock_code}_{start}_{end}`
+- 时间窗口验证: start_date < end_date，格式 YYYY-MM-DD
+- 空列表时抛出 ValueError
+
+**TimeWindow 结构**:
+```python
+class TimeWindow(BaseModel):
+    start_date: str  # YYYY-MM-DD
+    end_date: str    # YYYY-MM-DD
+    label: Optional[str] = None  # 可选标签，如 "2022全年"
+```
+
+### REQ-2.2: 并行执行器
+
+**描述**: 控制场景并行度，避免资源耗尽。
+
+**需求**:
+- 使用 `asyncio.Semaphore` 控制最大并发数
+- 默认 `max_concurrent=1`（串行），最大限制 5
+- 每个场景在 executor 线程中同步执行
+- 场景间无共享状态
+- 单个场景失败时记录错误，不中断其他场景
+
+### REQ-2.3: 批量回测 API
+
+**描述**: 新增 `/api/benchmark/batch-run` 端点。
+
+**请求模型**:
+```python
+class BatchBenchmarkRequest(BaseModel):
+    name: str
+    description: str = ""
+    strategy: str = "buy_and_hold"        # 策略名
+    strategy_config: dict = {}             # 策略参数
+    model_path: Optional[str] = None       # PPO 模型路径
+    llm_profile_id: Optional[str] = None   # LLM profile
+    stock_codes: List[str]                 # 股票代码列表
+    time_windows: List[TimeWindow]          # 时间窗口列表
+    initial_balance: float = 100000
+    max_concurrent: int = 1                # 最大并发数 (1-5)
+```
+
+**响应**:
+```json
+{
+    "run_id": "abc12345",
+    "status": "running",
+    "scenario_count": 6,
+    "scenarios": [
+        {"name": "600019_2022-01-01~2022-12-31", "status": "pending"},
+        {"name": "600019_2023-01-01~2023-12-31", "status": "pending"},
+        ...
+    ],
+    "message": "Batch benchmark 'xxx' started"
+}
+```
+
+**约束**:
+- `stock_codes` 最多 20 只股票
+- `time_windows` 最多 10 个窗口
+- 总场景数上限 100（20 × 10 足够，超出拒绝）
+- `max_concurrent` 范围 [1, 5]
+
+### REQ-2.4: 进度追踪
+
+**描述**: 批量回测过程中实时推送进度。
+
+**需求**:
+- 每个场景完成时通过 EventBus 发布 `benchmark_scenario_completed` 事件
+- SSE 端点: `GET /api/benchmark/runs/{run_id}/stream`
+- 事件包含: `completed_count`, `total_count`, `current_scenario`, `scenario_result`
+- `GET /api/benchmark/runs/{run_id}` 实时返回当前进度（无需 SSE）
+
+---
+
+## 3. 聚合统计报告
+
+### REQ-3.1: 扩展指标模型
+
+**描述**: 在现有 `ScenarioResult` 基础上增加风险调整指标。
+
+**新增字段**:
+```python
+@dataclass
+class ScenarioResult:
+    # ... 现有字段 ...
+
+    # 新增风险调整指标
+    sharpe_ratio: Optional[float] = None       # 夏普比率
+    sortino_ratio: Optional[float] = None      # Sortino 比率
+    calmar_ratio: Optional[float] = None       # Calmar 比率
+    annualized_volatility: Optional[float] = None  # 年化波动率
+    downside_deviation: Optional[float] = None     # 下行偏差
+    turnover_rate: Optional[float] = None          # 换手率
+```
+
+### REQ-3.2: MetricsAggregator（指标聚合器）
+
+**描述**: 从回测原始结果计算完整统计指标。
+
+**需求**:
+- 输入: 回测 `results` 列表（每日资产、动作等）+ 场景配置
+- 输出: 完整的 `ScenarioResult`（含所有指标）
+
+**计算公式**:
+| 指标 | 公式 | 备注 |
+|------|------|------|
+| 夏普比率 | (mean(daily_return) - risk_free_rate) / std(daily_return) × √252 | risk_free_rate = 0.03 (3% 年化) |
+| Sortino 比率 | (mean(daily_return) - risk_free_rate) / downside_dev × √252 | downside_dev = std(negative_returns) |
+| Calmar 比率 | annualized_return / abs(max_drawdown) | max_drawdown 必须非零 |
+| 年化波动率 | std(daily_return) × √252 | |
+| 下行偏差 | std(returns[returns < 0]) × √252 | |
+| 换手率 | sum(abs(action_diff)) / N | action_diff = 当前动作 - 上次动作 |
+
+**边界处理**:
+- 交易日 < 10 天: 夏普/Sortino/Calmar 返回 None
+- 无正收益日: Sortino 返回 None
+- 最大回撤 = 0: Calmar 返回 None
+- 日收益全为 0: 所有比率指标返回 None
+
+### REQ-3.3: 多策略对比排名
+
+**描述**: 生成策略间的横向对比表。
+
+**需求**:
+- 按夏普比率降序排名
+- 每个策略显示: 平均年化收益、平均夏普比率、平均最大回撤、平均胜率、击败基准率
+- 击败基准率 = 策略收益 > 买入持有收益的场景数 / 总场景数
+
+**跨 run 对比**: 支持 `GET /api/benchmark/compare?run_ids=id1,id2,id3`，将不同 run（不同策略）的结果合并排名。
+
+### REQ-3.4: 报告 API 端点
+
+**端点 1 — 单 run 报告**:
+```
+GET /api/benchmark/runs/{run_id}/report
+→ {
+    "run_id": "abc12345",
+    "name": "...",
+    "strategy": "ppo",
+    "created_at": "...",
+    "completed_at": "...",
+    "summary": {
+        "scenario_count": 6,
+        "completed_count": 6,
+        "avg_annualized_return": 15.3,
+        "avg_sharpe_ratio": 1.2,
+        "avg_max_drawdown": -12.5,
+        "avg_win_rate": 0.55,
+        "avg_profit_loss_ratio": 1.8,
+        "beat_benchmark_rate": 0.67
+    },
+    "per_scenario": [
+        {
+            "name": "600019_2022-01-01~2022-12-31",
+            "status": "completed",
+            "total_return": 12.5,
+            "annualized_return": 12.5,
+            "sharpe_ratio": 1.1,
+            "sortino_ratio": 1.5,
+            "max_drawdown": -8.3,
+            "win_rate": 0.52,
+            ...
+        },
+        ...
+    ]
+}
+```
+
+**端点 2 — 跨 run 对比**:
+```
+GET /api/benchmark/compare?run_ids=id1,id2,id3
+→ {
+    "strategies": [
+        {
+            "strategy": "ppo",
+            "run_id": "id1",
+            "rank": 1,
+            "avg_sharpe_ratio": 1.2,
+            "avg_annualized_return": 15.3,
+            "avg_max_drawdown": -12.5,
+            "avg_win_rate": 0.55,
+            "scenario_count": 6
+        },
+        {
+            "strategy": "buy_and_hold",
+            "run_id": "id2",
+            "rank": 2,
+            ...
+        },
+        ...
+    ],
+    "comparison": {
+        "best_sharpe": {"strategy": "ppo", "value": 1.2},
+        "best_return": {"strategy": "ppo", "value": 15.3},
+        "lowest_drawdown": {"strategy": "buy_and_hold", "value": -8.1},
+        "highest_win_rate": {"strategy": "ppo", "value": 0.55}
+    }
+}
+```
+
+---
+
+## 4. 非功能需求
+
+### NFR-1: 性能
+- 基准策略（非 LLM）单场景执行 < 5 秒
+- 100 个场景的批量回测在 10 分钟内完成（max_concurrent=2）
+- API 响应时间 < 200ms（不含回测执行时间）
+
+### NFR-2: 可靠性
+- 单个场景失败不影响其他场景
+- 所有 run 结果持久化到 `backend/benchmark_state/`
+- 服务器重启后可查看历史 run（不需要恢复运行中的 run）
+
+### NFR-3: 向后兼容
+- 现有 `/api/benchmark/run` API 不破坏（新增字段有默认值）
+- 现有 `BenchmarkManager` 的 `create_run`/`start_run`/`get_run`/`list_runs` 保持兼容
+- `storage.py` 格式不变（JSON 文件）
+
+### NFR-4: 可测试性
+- 每种策略有独立单元测试
+- ScenarioGenerator 有独立测试
+- MetricsAggregator 有独立测试（使用已知数据的期望值）
+- API 端点有集成测试（使用 mock 环境）
+
+---
+
+## 5. 新增文件清单
+
+| 文件 | 用途 |
+|------|------|
+| `benchmark/strategies/__init__.py` | 策略包 |
+| `benchmark/strategies/base.py` | BaseStrategy 抽象基类 |
+| `benchmark/strategies/buy_and_hold.py` | 买入持有策略 |
+| `benchmark/strategies/random.py` | 随机交易策略 |
+| `benchmark/strategies/moving_average.py` | 均线交叉策略 |
+| `benchmark/strategies/momentum.py` | 动量策略 |
+| `benchmark/strategies/registry.py` | 策略注册器 |
+| `benchmark/scenario_generator.py` | 场景自动展开 |
+| `benchmark/executor.py` | 并行执行器 |
+| `benchmark/metrics_aggregator.py` | 指标聚合计算 |
+| `benchmark/ranking.py` | 多策略排名 |
+| `tests/benchmark/test_strategies.py` | 策略单元测试 |
+| `tests/benchmark/test_batch_backtest.py` | 批量回测集成测试 |
+| `tests/benchmark/test_metrics_aggregator.py` | 聚合器单元测试 |
+
+**修改文件**:
+| 文件 | 修改内容 |
+|------|---------|
+| `benchmark/manager.py` | 适配策略分发、并行执行、扩展指标 |
+| `api/routes/benchmark.py` | 新增 batch-run、report、compare、strategies 端点 |

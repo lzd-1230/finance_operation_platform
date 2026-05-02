@@ -806,3 +806,149 @@ body {
 .el-timeline-item__timestamp {
     color: darken($text-secondary, 20%) !important;
 }
+
+/* ========================================
+   Element Plus Table Dark Theme
+   ======================================== */
+.el-table {
+  background-color: $bg-card !important;
+  color: $text-primary !important;
+  border-color: $border-color !important;
+
+  --el-table-bg-color: #{$bg-card};
+  --el-table-tr-bg-color: #{$bg-card};
+  --el-table-header-bg-color: #{$bg-dark};
+  --el-table-row-hover-bg-color: #{$bg-hover};
+  --el-table-border-color: #{$border-color};
+  --el-table-text-color: #{$text-primary};
+  --el-table-header-text-color: #{$text-primary};
+
+  th.el-table__cell {
+    background-color: $bg-dark !important;
+    color: $text-primary !important;
+    border-bottom-color: $border-color !important;
+  }
+
+  td.el-table__cell {
+    background-color: $bg-card !important;
+    color: $text-primary !important;
+    border-bottom-color: $border-color !important;
+  }
+
+  .el-table__header-wrapper {
+    background-color: $bg-dark !important;
+  }
+
+  .el-table__body-wrapper {
+    background-color: $bg-card !important;
+  }
+
+  .el-table__row {
+    background-color: $bg-card !important;
+
+    &:hover > td {
+      background-color: $bg-hover !important;
+    }
+  }
+
+  // Stripes support
+  &--striped .el-table__body tr.el-table__row--striped {
+    background-color: rgba(0, 0, 0, 0.1) !important;
+
+    &:hover > td {
+      background-color: $bg-hover !important;
+    }
+  }
+
+  // Border support
+  &--border::before,
+  &--border::after,
+  &--border .el-table__border-left-gap,
+  &--border .el-table__border-right-gap {
+    border-color: $border-color !important;
+  }
+
+  &--border td.el-table__cell,
+  &--border th.el-table__cell {
+    border-right-color: $border-color !important;
+    border-bottom-color: $border-color !important;
+  }
+
+  // Empty state
+  .el-table__empty-block {
+    background-color: $bg-card !important;
+  }
+
+  .el-table__empty-text {
+    color: $text-secondary !important;
+  }
+}
+
+// Dialog/Modal dark theme
+.el-dialog {
+  background-color: $bg-card !important;
+  border: 1px solid $border-color !important;
+
+  .el-dialog__header {
+    border-bottom-color: $border-color !important;
+  }
+
+  .el-dialog__title {
+    color: $text-primary !important;
+  }
+
+  .el-dialog__body {
+    color: $text-primary !important;
+  }
+}
+
+// Message box dark theme
+.el-message-box {
+  background-color: $bg-card !important;
+  border: 1px solid $border-color !important;
+
+  .el-message-box__title {
+    color: $text-primary !important;
+  }
+
+  .el-message-box__content {
+    color: $text-secondary !important;
+  }
+}
+
+// Input dark theme
+.el-input__wrapper {
+  background-color: $bg-dark !important;
+  box-shadow: 0 0 0 1px $border-color inset !important;
+
+  .el-input__inner {
+    color: $text-primary !important;
+  }
+}
+
+// Select dark theme
+.el-select-dropdown {
+  background-color: $bg-card !important;
+  border: 1px solid $border-color !important;
+
+  .el-select-dropdown__item {
+    color: $text-primary !important;
+
+    &.hover,
+    &:hover {
+      background-color: $bg-hover !important;
+    }
+
+    &.selected {
+      color: $primary !important;
+    }
+  }
+}
+
+// Pagination dark theme
+.el-pagination {
+  --el-pagination-bg-color: #{$bg-card};
+  --el-pagination-text-color: #{$text-secondary};
+  --el-pagination-button-bg-color: #{$bg-card};
+  --el-pagination-hover-color: #{$primary};
+}

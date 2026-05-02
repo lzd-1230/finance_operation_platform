@@ -8,6 +8,8 @@ training progress updates to all connected clients in real-time.
 import asyncio
 import json
 import time
+import platform
+import subprocess
 from pathlib import Path
 from typing import Dict, Set, Optional, Any
 from dataclasses import dataclass, field
@@ -18,14 +20,46 @@ import asyncio
 
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from training.state_io import read_json_with_retry
+from training.state_io import read_json_with_retry, atomic_write_json
 from streaming.event_bus import get_event_bus
+
+
+def is_process_alive(pid: int) -> bool:
+    """Check if a process with given PID is still alive.
+
+    Works on Windows, Linux, and macOS.
+    """
+    if pid is None or pid <= 0:
+        return False
+
+    try:
+        system = platform.system()
+        if system == "Windows":
+            # Use tasklist on Windows
+            result = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            # If process exists, output contains the PID
+            return str(pid) in result.stdout
+        else:
+            # Use ps on Unix-like systems
+            result = subprocess.run(
+                ["ps", "-p", str(pid)], capture_output=True, timeout=2
+            )
+            return result.returncode == 0
+    except Exception:
+        return False
 
 
 class TrainingGatewayStatus(Enum):
     """Training session status."""
+
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
@@ -36,6 +70,7 @@ class TrainingGatewayStatus(Enum):
 @dataclass
 class TrainingGatewaySession:
     """Represents a training session for WebSocket gateway."""
+
     session_id: str
     status: TrainingGatewayStatus = TrainingGatewayStatus.PENDING
 
@@ -63,20 +98,20 @@ class TrainingGatewaySession:
         Returns:
             True if significant update occurred (step changed, val metrics updated, etc.)
         """
-        self.status = TrainingGatewayStatus(state.get('status', 'pending'))
+        self.status = TrainingGatewayStatus(state.get("status", "pending"))
         old_step = self.current_step
-        self.current_episode = state.get('current_episode', 0)
-        self.current_step = state.get('current_step', 0)
-        self.total_steps = state.get('total_steps', 0)
-        self.total_reward = state.get('total_reward', 0)
-        self.config = state.get('config', {})
-        sampling = state.get('stage1_sampling', {})
+        self.current_episode = state.get("current_episode", 0)
+        self.current_step = state.get("current_step", 0)
+        self.total_steps = state.get("total_steps", 0)
+        self.total_reward = state.get("total_reward", 0)
+        self.config = state.get("config", {})
+        sampling = state.get("stage1_sampling", {})
         if not isinstance(sampling, dict):
             sampling = {}
         self.stage1_sampling = sampling
 
         # Update timing
-        start_time = state.get('start_time')
+        start_time = state.get("start_time")
         if start_time:
             try:
                 self.start_time = datetime.fromisoformat(start_time).timestamp()
@@ -85,28 +120,31 @@ class TrainingGatewaySession:
                 pass
 
         sampling_signature = (
-            sampling.get('phase'),
-            sampling.get('round'),
-            sampling.get('collected_batches'),
-            sampling.get('target_batches'),
-            sampling.get('collect_steps'),
-            sampling.get('progress_percent'),
-            sampling.get('last_message')
+            sampling.get("phase"),
+            sampling.get("round"),
+            sampling.get("collected_batches"),
+            sampling.get("target_batches"),
+            sampling.get("collect_steps"),
+            sampling.get("progress_percent"),
+            sampling.get("last_message"),
         )
 
         # Check for update - also check stage1_train_steps_done and val metrics
         updated = (
-            self.current_step != old_step or
-            state.get('stage1_train_steps_done', 0) != getattr(self, '_last_stage1_steps', 0) or
-            state.get('stage1_val_last_step', 0) != getattr(self, '_last_val_step', 0) or
-            len(state.get('stage1_val_metrics_history', [])) != getattr(self, '_last_val_count', 0) or
-            sampling_signature != getattr(self, '_last_sampling_signature', None)
+            self.current_step != old_step
+            or state.get("stage1_train_steps_done", 0)
+            != getattr(self, "_last_stage1_steps", 0)
+            or state.get("stage1_val_last_step", 0)
+            != getattr(self, "_last_val_step", 0)
+            or len(state.get("stage1_val_metrics_history", []))
+            != getattr(self, "_last_val_count", 0)
+            or sampling_signature != getattr(self, "_last_sampling_signature", None)
         )
 
         # Track last values for next comparison
-        self._last_stage1_steps = state.get('stage1_train_steps_done', 0)
-        self._last_val_step = state.get('stage1_val_last_step', 0)
-        self._last_val_count = len(state.get('stage1_val_metrics_history', []))
+        self._last_stage1_steps = state.get("stage1_train_steps_done", 0)
+        self._last_val_step = state.get("stage1_val_last_step", 0)
+        self._last_val_count = len(state.get("stage1_val_metrics_history", []))
         self._last_sampling_signature = sampling_signature
 
         self.last_step = self.current_step
@@ -136,10 +174,14 @@ class TrainingGatewaySession:
             "current_step": self.current_step,
             "total_steps": self.total_steps,
             "total_reward": round(self.total_reward, 4) if self.total_reward else 0.0,
-            "progress_percent": round(self.current_step / self.total_steps * 100, 1) if self.total_steps > 0 else 0.0,
+            "progress_percent": round(self.current_step / self.total_steps * 100, 1)
+            if self.total_steps > 0
+            else 0.0,
             "elapsed_time": round(elapsed, 1),
-            "estimated_remaining": round(estimated_remaining, 1) if estimated_remaining > 0 else None,
-            "timestamp": datetime.now().isoformat()
+            "estimated_remaining": round(estimated_remaining, 1)
+            if estimated_remaining > 0
+            else None,
+            "timestamp": datetime.now().isoformat(),
         }
 
         # Include config if available
@@ -147,15 +189,17 @@ class TrainingGatewaySession:
             progress["config"] = self.config
 
         # Include Stage1 training progress if available
-        if hasattr(self, '_last_stage1_steps') and self._last_stage1_steps > 0:
+        if hasattr(self, "_last_stage1_steps") and self._last_stage1_steps > 0:
             progress["stage1_train_steps_done"] = self._last_stage1_steps
-            progress["stage1_val_last_step"] = getattr(self, '_last_val_step', 0)
+            progress["stage1_val_last_step"] = getattr(self, "_last_val_step", 0)
 
         if self.stage1_sampling:
             progress["stage1_sampling"] = self.stage1_sampling
 
         # Include metrics history reference
-        if self.current_step > 0 or (hasattr(self, '_last_val_count') and self._last_val_count > 0):
+        if self.current_step > 0 or (
+            hasattr(self, "_last_val_count") and self._last_val_count > 0
+        ):
             progress["has_updates"] = True
 
         return progress
@@ -175,7 +219,7 @@ class TrainingGatewaySession:
             "total_steps": self.total_steps,
             "total_reward": self.total_reward,
             "elapsed_time": round(elapsed, 1),
-            "error_message": None  # Will be filled if failed
+            "error_message": None,  # Will be filled if failed
         }
 
 
@@ -257,12 +301,151 @@ class TrainingGateway:
                 pass
         print("[TrainingGateway] File watcher stopped")
 
+    async def _check_and_mark_dead_process(self, session_id: str, state: dict) -> bool:
+        """Check if process is dead and mark session as failed if so.
+
+        Returns:
+            True if session was marked as failed (process is dead)
+        """
+        if state.get("status") != "running":
+            return False
+
+        pid = state.get("pid")
+        if not pid:
+            return False
+
+        if not is_process_alive(pid):
+            print(
+                f"[TrainingGateway] Process {pid} for session {session_id} is dead, marking as failed"
+            )
+
+            # 收集诊断信息
+            diagnosis_info = self._diagnose_dead_process(pid, session_id)
+
+            # 更新状态文件
+            state["status"] = "failed"
+            state["error_message"] = diagnosis_info["error_message"]
+            state["error_type"] = diagnosis_info["error_type"]
+            if diagnosis_info.get("exit_code") is not None:
+                state["exit_code"] = diagnosis_info["exit_code"]
+            state["diagnostics"] = diagnosis_info.get("diagnostics", {})
+            state["end_time"] = datetime.now().isoformat()
+
+            state_file = self._state_dir / f"{session_id}.json"
+            try:
+                atomic_write_json(state_file, state, indent=2)
+                print(
+                    f"[TrainingGateway] Updated session {session_id} status to failed"
+                )
+                return True
+            except Exception as e:
+                print(
+                    f"[TrainingGateway] Failed to update state for dead session {session_id}: {e}"
+                )
+                return False
+
+        return False
+
+    async def _check_stop_file(self, session_id: str, state: dict) -> bool:
+        """Check if .stop file exists and mark session as cancelled if so.
+
+        Returns:
+            True if session was marked as cancelled
+        """
+        if state.get("status") != "running":
+            return False
+
+        stop_file = self._state_dir / f"{session_id}.stop"
+        if stop_file.exists():
+            print(
+                f"[TrainingGateway] .stop file found for session {session_id}, marking as cancelled"
+            )
+            state["status"] = "cancelled"
+            state["end_time"] = datetime.now().isoformat()
+
+            state_file = self._state_dir / f"{session_id}.json"
+            try:
+                atomic_write_json(state_file, state, indent=2)
+                print(
+                    f"[TrainingGateway] Updated session {session_id} status to cancelled"
+                )
+                return True
+            except Exception as e:
+                print(
+                    f"[TrainingGateway] Failed to update state for stopped session {session_id}: {e}"
+                )
+                return False
+
+        return False
+
+    def _diagnose_dead_process(self, pid: int, session_id: str) -> dict:
+        """诊断死亡进程的详细信息
+
+        Args:
+            pid: 进程 ID
+            session_id: Session ID
+
+        Returns:
+            包含 error_type, error_message, exit_code, diagnostics 的字典
+        """
+        import platform
+        import subprocess
+
+        diagnosis = {
+            "error_type": "process_terminated",
+            "error_message": "",
+            "exit_code": None,
+            "diagnostics": {},
+        }
+
+        system = platform.system()
+
+        # 尝试获取进程退出信息 (Windows 下尝试使用 PowerShell)
+        if system == "Windows":
+            try:
+                # Windows 下使用 PowerShell 获取退出码 (如果可用)
+                result = subprocess.run(
+                    [
+                        "powershell",
+                        "-Command",
+                        f"Get-WinEvent -FilterHashtable @{{LogName='Application'; Id=1000}} -MaxEvents 10 2>$null | "
+                        f"Where-Object {{$_.Message -like '*{pid}*'}} | Select-Object -First 1",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+
+        # 如果无法获取退出码，使用默认信息
+        if not diagnosis["error_message"]:
+            diagnosis["error_message"] = (
+                f"Training process (PID: {pid}) terminated unexpectedly. "
+                f"Process is no longer running. "
+                f"This may be due to: 1) External termination (kill/signal), "
+                f"2) System crash or restart, 3) Out of memory, 4) Unhandled exception. "
+                f"Please check system logs or training output for more details."
+            )
+
+        # 添加诊断元数据
+        diagnosis["diagnostics"] = {
+            "pid": pid,
+            "detection_time": datetime.now().isoformat(),
+            "session_id": session_id,
+            "system": system,
+            "suggestion": "Check system logs, training output, or run dmesg for crash information",
+        }
+
+        return diagnosis
+
     async def _file_watcher(self):
         """Background task that watches for state file changes."""
         print("[TrainingGateway] File watcher loop started")
 
-        # First pass: register any existing running sessions
+        # First pass: scan all existing sessions and fix zombie/cancelled ones
         print("[TrainingGateway] Scanning for existing training sessions...")
+        zombie_sessions = []  # Track zombie sessions to cleanup
         try:
             for state_file in self._state_dir.glob("*.json"):
                 if state_file.name.endswith("_checkpoint.pth"):
@@ -270,33 +453,72 @@ class TrainingGateway:
                 try:
                     session_id = state_file.stem
                     state = read_json_with_retry(
-                        state_file,
-                        retries=3,
-                        delay_ms=20,
-                        context=session_id
+                        state_file, retries=3, delay_ms=20, context=session_id
                     )
-                    if state and state.get('status') == 'running':
-                        # This is a running session
-                        session = TrainingGatewaySession(
-                            session_id=session_id,
-                            config=state.get('config', {})
+                    if not state:
+                        continue
+
+                    # Check for .stop file first (cancelled sessions)
+                    if state.get("status") == "running":
+                        await self._check_stop_file(session_id, state)
+
+                        # Re-read state after potential update
+                        state = read_json_with_retry(
+                            state_file, retries=3, delay_ms=20, context=session_id
                         )
-                        session.update_from_state(state)
 
-                        async with (await self._get_lock()):
-                            self._sessions[session_id] = session
-                            self._websockets[session_id] = set()
+                    # Check if process is actually alive (for running sessions)
+                    if state and state.get("status") == "running":
+                        is_dead = await self._check_and_mark_dead_process(
+                            session_id, state
+                        )
+                        if is_dead:
+                            zombie_sessions.append(session_id)
+                            # Re-read state after potential update
+                            state = read_json_with_retry(
+                                state_file, retries=3, delay_ms=20, context=session_id
+                            )
 
-                        print(f"[TrainingGateway] Found running session: {session_id}, step={session.current_step}")
+                    # Only track sessions that are actually still running with alive processes
+                    if state and state.get("status") == "running":
+                        pid = state.get("pid")
+                        if pid and is_process_alive(pid):
+                            session = TrainingGatewaySession(
+                                session_id=session_id, config=state.get("config", {})
+                            )
+                            session.update_from_state(state)
+
+                            async with await self._get_lock():
+                                self._sessions[session_id] = session
+                                self._websockets[session_id] = set()
+
+                            print(
+                                f"[TrainingGateway] Found active session: {session_id}, step={session.current_step}, pid={pid}"
+                            )
+                        else:
+                            print(
+                                f"[TrainingGateway] Zombie session detected (process dead): {session_id}"
+                            )
                 except Exception as e:
-                    print(f"[TrainingGateway] Error scanning session {state_file.stem}: {e}")
+                    print(
+                        f"[TrainingGateway] Error scanning session {state_file.stem}: {e}"
+                    )
+
+            # Report zombie sessions found
+            if zombie_sessions:
+                print(
+                    f"[TrainingGateway] Found {len(zombie_sessions)} zombie sessions: {zombie_sessions}"
+                )
         except Exception as e:
             print(f"[TrainingGateway] Error scanning state directory: {e}")
+
+        # Track how many consecutive polls show no file modification
+        stale_poll_count: Dict[str, int] = {}
 
         while self._watcher_running:
             try:
                 # Check each active session for updates
-                async with (await self._get_lock()):
+                async with await self._get_lock():
                     session_ids = list(self._sessions.keys())
 
                 for session_id in session_ids:
@@ -308,14 +530,41 @@ class TrainingGateway:
 
                             session = self._sessions.get(session_id)
                             if session and mtime > session.last_state_update:
+                                # Reset stale counter on file modification
+                                stale_poll_count[session_id] = 0
+
                                 # File has been modified, read new state
                                 state = read_json_with_retry(
                                     state_file,
                                     retries=3,
                                     delay_ms=20,
-                                    context=session_id
+                                    context=session_id,
                                 )
                                 if state:
+                                    # Check for .stop file first (cancelled sessions)
+                                    if state.get("status") == "running":
+                                        await self._check_stop_file(session_id, state)
+                                        # Re-read state after potential update
+                                        state = read_json_with_retry(
+                                            state_file,
+                                            retries=3,
+                                            delay_ms=20,
+                                            context=session_id,
+                                        )
+
+                                    # Check if process is still alive for running sessions
+                                    if state.get("status") == "running":
+                                        if await self._check_and_mark_dead_process(
+                                            session_id, state
+                                        ):
+                                            # Process is dead, re-read updated state
+                                            state = read_json_with_retry(
+                                                state_file,
+                                                retries=3,
+                                                delay_ms=20,
+                                                context=session_id,
+                                            )
+
                                     updated = session.update_from_state(state)
 
                                     # Broadcast if significant update
@@ -323,15 +572,51 @@ class TrainingGateway:
                                         await self._broadcast_progress(session_id)
 
                                     # Check for completion
-                                    if session.status in (TrainingGatewayStatus.COMPLETED,
-                                                          TrainingGatewayStatus.FAILED,
-                                                          TrainingGatewayStatus.CANCELLED):
+                                    if session.status in (
+                                        TrainingGatewayStatus.COMPLETED,
+                                        TrainingGatewayStatus.FAILED,
+                                        TrainingGatewayStatus.CANCELLED,
+                                    ):
                                         await self._broadcast_completion(session_id)
                                         # Remove from active sessions after a delay
-                                        asyncio.create_task(self._cleanup_session_delay(session_id, delay=5))
+                                        asyncio.create_task(
+                                            self._cleanup_session_delay(
+                                                session_id, delay=5
+                                            )
+                                        )
+                            else:
+                                # File not modified, check if process is dead or .stop file exists after several polls
+                                if (
+                                    session
+                                    and session.status == TrainingGatewayStatus.RUNNING
+                                ):
+                                    stale_poll_count[session_id] = (
+                                        stale_poll_count.get(session_id, 0) + 1
+                                    )
+                                    # Check every 10 polls (about 3 seconds with 0.3s interval)
+                                    if stale_poll_count[session_id] >= 10:
+                                        # Read state to get PID
+                                        state = read_json_with_retry(
+                                            state_file,
+                                            retries=3,
+                                            delay_ms=20,
+                                            context=session_id,
+                                        )
+                                        if state:
+                                            # Check for .stop file first
+                                            await self._check_stop_file(
+                                                session_id, state
+                                            )
+                                            # Then check process aliveness
+                                            await self._check_and_mark_dead_process(
+                                                session_id, state
+                                            )
+                                        stale_poll_count[session_id] = 0
                     except Exception as e:
                         # Log but continue watching other sessions
-                        print(f"[TrainingGateway] Error checking session {session_id}: {e}")
+                        print(
+                            f"[TrainingGateway] Error checking session {session_id}: {e}"
+                        )
 
             except asyncio.CancelledError:
                 break
@@ -346,24 +631,26 @@ class TrainingGateway:
     async def _cleanup_session_delay(self, session_id: str, delay: float = 5):
         """Cleanup session after delay (to allow final WebSocket messages to be received)."""
         await asyncio.sleep(delay)
-        async with (await self._get_lock()):
+        async with await self._get_lock():
             if session_id in self._sessions:
                 # Only cleanup if status is terminal
                 session = self._sessions[session_id]
-                if session.status in (TrainingGatewayStatus.COMPLETED,
-                                      TrainingGatewayStatus.FAILED,
-                                      TrainingGatewayStatus.CANCELLED):
+                if session.status in (
+                    TrainingGatewayStatus.COMPLETED,
+                    TrainingGatewayStatus.FAILED,
+                    TrainingGatewayStatus.CANCELLED,
+                ):
                     # Keep session but remove from active tracking
                     pass  # Keep session data for now
 
     def register_session(self, session_id: str, config: Dict[str, Any] = None):
         """Register a new session for WebSocket tracking."""
+
         async def _register():
-            async with (await self._get_lock()):
+            async with await self._get_lock():
                 if session_id not in self._sessions:
                     self._sessions[session_id] = TrainingGatewaySession(
-                        session_id=session_id,
-                        config=config or {}
+                        session_id=session_id, config=config or {}
                     )
                     self._websockets[session_id] = set()
                     print(f"[TrainingGateway] Registered session: {session_id}")
@@ -372,8 +659,9 @@ class TrainingGateway:
 
     def unregister_session(self, session_id: str):
         """Unregister a session."""
+
         async def _unregister():
-            async with (await self._get_lock()):
+            async with await self._get_lock():
                 if session_id in self._sessions:
                     del self._sessions[session_id]
                 if session_id in self._websockets:
@@ -384,18 +672,24 @@ class TrainingGateway:
 
     async def add_websocket(self, session_id: str, websocket: WebSocket) -> bool:
         """Add a WebSocket connection for a session."""
-        async with (await self._get_lock()):
+        async with await self._get_lock():
             # Ensure session exists
             if session_id not in self._sessions:
                 # Try to load from state file
                 state_file = self._state_dir / f"{session_id}.json"
                 if state_file.exists():
-                    state = read_json_with_retry(state_file, retries=3, delay_ms=20, context=session_id)
+                    state = read_json_with_retry(
+                        state_file, retries=3, delay_ms=20, context=session_id
+                    )
                     if state:
-                        session = TrainingGatewaySession(session_id=session_id, config=state.get('config', {}))
+                        session = TrainingGatewaySession(
+                            session_id=session_id, config=state.get("config", {})
+                        )
                         session.update_from_state(state)
                         self._sessions[session_id] = session
-                        print(f"[TrainingGateway] Loaded existing session: {session_id}")
+                        print(
+                            f"[TrainingGateway] Loaded existing session: {session_id}"
+                        )
                     else:
                         return False
                 else:
@@ -409,15 +703,19 @@ class TrainingGateway:
             if len(self._websockets[session_id]) == 1:
                 await self.start_watcher()
 
-            print(f"[TrainingGateway] WebSocket added for session {session_id}, total connections: {len(self._websockets[session_id])}")
+            print(
+                f"[TrainingGateway] WebSocket added for session {session_id}, total connections: {len(self._websockets[session_id])}"
+            )
             return True
 
     async def remove_websocket(self, session_id: str, websocket: WebSocket):
         """Remove a WebSocket connection."""
-        async with (await self._get_lock()):
+        async with await self._get_lock():
             if session_id in self._websockets:
                 self._websockets[session_id].discard(websocket)
-                print(f"[TrainingGateway] WebSocket removed for session {session_id}, remaining: {len(self._websockets[session_id])}")
+                print(
+                    f"[TrainingGateway] WebSocket removed for session {session_id}, remaining: {len(self._websockets[session_id])}"
+                )
 
     async def _broadcast_progress(self, session_id: str):
         """Broadcast progress update to all connected WebSockets and SSE."""
@@ -497,7 +795,7 @@ class TrainingGateway:
             session_id: The training session ID
             event_queue: Queue to receive event notifications
         """
-        async with (await self._get_lock()):
+        async with await self._get_lock():
             self._event_queues[session_id] = event_queue
             # Start watcher if not running
             await self.start_watcher()
@@ -505,12 +803,16 @@ class TrainingGateway:
 
     async def unsubscribe_from_events(self, session_id: str):
         """Unsubscribe from training events for SSE."""
-        async with (await self._get_lock()):
+        async with await self._get_lock():
             if session_id in self._event_queues:
                 del self._event_queues[session_id]
-                print(f"[TrainingGateway] Unsubscribed from events for session {session_id}")
+                print(
+                    f"[TrainingGateway] Unsubscribed from events for session {session_id}"
+                )
 
-    def _publish_event_to_bus(self, session_id: str, event_type: str, data: Dict[str, Any]):
+    def _publish_event_to_bus(
+        self, session_id: str, event_type: str, data: Dict[str, Any]
+    ):
         """Publish training event to Event Bus for SSE."""
         try:
             # Publish to event bus
@@ -536,7 +838,15 @@ class TrainingGateway:
 
     def get_session(self, session_id: str) -> Optional[TrainingGatewaySession]:
         """Get session info."""
-        return self._sessions.get(session_id)
+        session = self._sessions.get(session_id)
+
+        # Check for .stop file - mark as cancelled if exists
+        if session and session.status == TrainingGatewayStatus.RUNNING:
+            stop_file = self._state_dir / f"{session_id}.stop"
+            if stop_file.exists():
+                session.status = TrainingGatewayStatus.CANCELLED
+
+        return session
 
     def get_connection_count(self, session_id: str) -> int:
         """Get number of WebSocket connections for a session."""
@@ -550,7 +860,7 @@ class TrainingGateway:
                 "status": session.status.value,
                 "current_step": session.current_step,
                 "total_steps": session.total_steps,
-                "connections": self.get_connection_count(session_id)
+                "connections": self.get_connection_count(session_id),
             }
             for session_id, session in self._sessions.items()
         ]

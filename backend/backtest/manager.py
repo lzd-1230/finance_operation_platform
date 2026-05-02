@@ -22,6 +22,7 @@ _PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
 from backtest.state_manager import get_state_manager, BacktestStateInfo
+from backtest.session import get_session_manager
 
 
 @dataclass
@@ -63,13 +64,14 @@ class BacktestProcessManager:
 
         print("[BacktestProcessManager] Initialized")
 
-    def start_backtest(self, session_id: str, config: dict) -> bool:
+    def start_backtest(self, session_id: str, config: dict, resume: bool = False) -> bool:
         """
         Start a new backtest process.
 
         Args:
             session_id: Session identifier
             config: Backtest configuration
+            resume: If True, resume from existing checkpoint
 
         Returns:
             True if started successfully, False otherwise
@@ -87,6 +89,10 @@ class BacktestProcessManager:
                 "--session-id", session_id,
                 "--config", json.dumps(config, ensure_ascii=False)
             ]
+
+            # Add resume flag if needed
+            if resume:
+                cmd.append("--resume")
 
             # Start process
             process = subprocess.Popen(
@@ -111,6 +117,92 @@ class BacktestProcessManager:
 
         except Exception as e:
             print(f"[BacktestProcessManager] Error starting backtest {session_id}: {e}")
+            return False
+
+    def resume_backtest(self, session_id: str) -> bool:
+        """
+        Resume a backtest from checkpoint.
+
+        Args:
+            session_id: Session identifier to resume
+
+        Returns:
+            True if resumed successfully, False otherwise
+        """
+        try:
+            # Load state from file to get checkpoint info
+            state = self._state_manager.load_state(session_id)
+            if not state:
+                print(f"[BacktestProcessManager] No state found for session {session_id}")
+                return False
+
+            # Get config from state
+            config = state.config if hasattr(state, 'config') else {}
+            if not config:
+                print(f"[BacktestProcessManager] No config found for session {session_id}")
+                return False
+
+            # Add resume info to config
+            account_state = state.account_state if hasattr(state, 'account_state') else {}
+            config['resume_mode'] = True
+            config['resume_step'] = state.current_step if hasattr(state, 'current_step') else 0
+            config['resume_balance'] = account_state.get('balance', config.get('initial_balance', 100000))
+            config['resume_stock_owned'] = account_state.get('stock_owned', 0)
+
+            # Get data checkpoint info
+            data_checkpoint = state.data_checkpoint if hasattr(state, 'data_checkpoint') else {}
+            if data_checkpoint:
+                config['resume_data_index'] = data_checkpoint.get('last_data_index')
+
+            print(f"[BacktestProcessManager] Resuming backtest {session_id} from step {config['resume_step']}")
+
+            # Start with resume flag
+            return self.start_backtest(session_id, config, resume=True)
+
+        except Exception as e:
+            print(f"[BacktestProcessManager] Error resuming backtest {session_id}: {e}")
+            return False
+
+    def attach_process(self, session_id: str, pid: int, config: dict) -> bool:
+        """
+        Attach to an already running backtest process.
+
+        Args:
+            session_id: Session identifier
+            pid: Process ID to attach to
+            config: Backtest configuration
+
+        Returns:
+            True if attached successfully, False otherwise
+        """
+        try:
+            # Check if already managed
+            if session_id in self._processes:
+                print(f"[BacktestProcessManager] Session {session_id} already managed")
+                return False
+
+            # Try to get the process object (may not work on Windows)
+            try:
+                process = subprocess.Popen(None)
+                process.pid = pid
+                process.poll = lambda: None  # Pretend it's running
+            except Exception:
+                process = None
+
+            # Track the process
+            self._processes[session_id] = ManagedBacktest(
+                session_id=session_id,
+                config=config,
+                process=process,
+                start_time=time.time(),
+                status="running"
+            )
+
+            print(f"[BacktestProcessManager] Attached to process {pid} for session {session_id}")
+            return True
+
+        except Exception as e:
+            print(f"[BacktestProcessManager] Error attaching to process {pid}: {e}")
             return False
 
     def stop_backtest(self, session_id: str, timeout: float = 30.0) -> bool:
@@ -235,7 +327,7 @@ class BacktestProcessManager:
                 })
 
         # Check state files
-        state_list = self._state_manager.list_running_states()
+        state_list = self._state_manager.list_running_states(verify_process=True)
         for state in state_list:
             if state.session_id not in self._processes:
                 running.append({
@@ -261,7 +353,10 @@ class BacktestProcessManager:
         restored = []
 
         # Get running states from persistence
-        running_states = self._state_manager.list_running_states()
+        running_states = self._state_manager.list_running_states(verify_process=True)
+
+        # Get session manager for restoring sessions to memory
+        session_manager = get_session_manager()
 
         for state in running_states:
             session_id = state.session_id
@@ -273,20 +368,49 @@ class BacktestProcessManager:
             # Check if process is still running (by PID)
             process_info = state.process_info if hasattr(state, 'process_info') else {}
             pid = process_info.get('pid') if process_info else None
-
-            if pid and self._is_process_running(pid):
-                print(f"[BacktestProcessManager] Process {pid} for {session_id} is still running, will be managed")
-                # TODO: Attach to existing process (complex, skip for now)
-                continue
-
-            # Restart the backtest from checkpoint
-            print(f"[BacktestProcessManager] Restoring backtest: {session_id} from checkpoint")
-
-            # Get config
             config = state.config if hasattr(state, 'config') else {}
 
-            # Start new process
-            if self.start_backtest(session_id, config):
+            if pid and self._is_process_running(pid):
+                # Process is still running - attach to it
+                print(f"[BacktestProcessManager] Process {pid} for {session_id} is still running, attaching...")
+                if self.attach_process(session_id, pid, config):
+                    # CRITICAL: Restore session to SessionManager memory for WebSocket access
+                    session = session_manager.restore_session_from_file(session_id)
+                    if session:
+                        print(f"[BacktestProcessManager] Restored session to memory: {session_id}")
+                    restored.append({
+                        'session_id': session_id,
+                        'status': 'running',
+                        'managed': True,
+                        'agent_type': state.agent_type,
+                        'current_step': state.current_step,
+                        'total_steps': state.total_steps,
+                        'progress_percent': state.progress_percent,
+                        'current_date': state.current_date,
+                        'resumed': False,  # Process was already running
+                        'message': f'Attached to running process (PID: {pid})'
+                    })
+                else:
+                    # If attach failed, try to resume from checkpoint
+                    print(f"[BacktestProcessManager] Failed to attach, trying to resume from checkpoint...")
+                    if self.resume_backtest(session_id):
+                        restored.append({
+                            'session_id': session_id,
+                            'status': 'running',
+                            'agent_type': state.agent_type,
+                            'current_step': state.current_step,
+                            'total_steps': state.total_steps,
+                            'progress_percent': state.progress_percent,
+                            'current_date': state.current_date,
+                            'resumed': True,
+                            'message': 'Resumed from checkpoint'
+                        })
+                continue
+
+            # Process is not running - resume from checkpoint
+            print(f"[BacktestProcessManager] Process not running, resuming backtest: {session_id} from checkpoint")
+
+            if self.resume_backtest(session_id):
                 restored.append({
                     'session_id': session_id,
                     'status': 'running',
@@ -294,7 +418,9 @@ class BacktestProcessManager:
                     'current_step': state.current_step,
                     'total_steps': state.total_steps,
                     'progress_percent': state.progress_percent,
-                    'current_date': state.current_date
+                    'current_date': state.current_date,
+                    'resumed': True,
+                    'message': 'Resumed from checkpoint'
                 })
 
         if restored:
@@ -303,17 +429,50 @@ class BacktestProcessManager:
         return restored
 
     def _is_process_running(self, pid: int) -> bool:
-        """Check if a process is still running."""
+        """Check if a process is still running.
+
+        Uses multiple methods for reliability:
+        1. Try psutil.pid_exists() first (most reliable)
+        2. Fall back to os.kill(pid, 0) signal check
+        3. On Windows, also try tasklist command as fallback
+        """
+        if not pid or pid <= 0:
+            return False
+
+        # Method 1: Use psutil if available (most reliable)
         try:
             import psutil
             return psutil.pid_exists(pid)
         except ImportError:
-            # Fallback: try to kill with signal 0 (checks if process exists)
+            pass
+
+        # Method 2: Use os.kill with signal 0 (checks if process exists)
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            # Process doesn't exist
+            return False
+        except PermissionError:
+            # Process exists but we don't have permission (common on Windows)
+            return True
+
+        # Method 3: Windows-specific check using tasklist
+        if sys.platform == "win32":
             try:
-                os.kill(pid, 0)
-                return True
-            except OSError:
-                return False
+                import subprocess
+                result = subprocess.run(
+                    ["tasklist", "/FI", f"PID eq {pid}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2
+                )
+                # If the PID is in the output, process is running
+                return str(pid) in result.stdout
+            except Exception:
+                pass
+
+        return False
 
     def cleanup(self) -> int:
         """

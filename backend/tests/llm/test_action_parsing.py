@@ -91,6 +91,7 @@ MACD金叉，RSI超卖，建议买入
 
         assert action == 0.0, "解析失败应返回默认值0.0"
         assert reasoning == content, "应保存完整content而非截断"
+        assert client.get_last_output_meta()["parse_status"] == "fallback_default"
 
     def test_action_clamping(self, client):
         """测试action值裁剪到[-1, 1]范围"""
@@ -149,6 +150,16 @@ MACD金叉，RSI超卖，建议买入
         # action=0且reasoning=原始content，表示解析失败
         parse_success = not (action == 0.0 and reasoning == invalid_content)
         assert not parse_success, "无效文本应标记为解析失败"
+
+    def test_action_only_parse_status_is_marked(self, client):
+        """测试非完整JSON的action提取会被标记为降级解析"""
+        content = '模型输出不完整，但包含 "action": 0.8'
+
+        action, reasoning = client._parse_action_response(content)
+
+        assert action == 0.8
+        assert reasoning == content
+        assert client.get_last_output_meta()["parse_status"] == "action_only_regex"
 
 
 class TestReasoningPreservation:

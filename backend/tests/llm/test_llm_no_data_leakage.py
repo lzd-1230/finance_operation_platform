@@ -309,6 +309,41 @@ class TestLLMNoDataLeakage:
         print(f"✓ AccountState.today_open_price = {account.today_open_price:.4f}")
         print(f"✓ AccountState.yesterday_close_price = {account.yesterday_close_price:.4f}")
 
+    def test_trade_day_only_exposes_open_price(self, sample_market_data):
+        """测试T日只有开盘价进入prompt，收高低量不泄漏"""
+        trade_idx = 36
+        ctx_idx = trade_idx - 1
+
+        sample_market_data.loc[trade_idx, "open"] = 1111.1111
+        sample_market_data.loc[trade_idx, "high"] = 2222.2222
+        sample_market_data.loc[trade_idx, "low"] = 3333.3333
+        sample_market_data.loc[trade_idx, "close"] = 4444.4444
+        sample_market_data.loc[trade_idx, "volume"] = 555555555
+
+        account = AccountState(
+            stock_code="000001",
+            stock_owned=1000,
+            balance=50000.0,
+            cost_price=12.5,
+            current_price=1111.1111,
+            today_open_price=1111.1111,
+            yesterday_close_price=float(sample_market_data.iloc[ctx_idx]["close"]),
+        )
+
+        prompt = PromptBuilder(history_days=30).build_prompt(
+            account=account,
+            market_data=sample_market_data,
+            current_idx=ctx_idx,
+            indicators=None,
+            dates=sample_market_data["date"].tolist(),
+        )
+
+        assert "1111.1111" in prompt, "T日开盘价应该允许进入prompt"
+        assert "2222.2222" not in prompt, "T日最高价不应进入prompt"
+        assert "3333.3333" not in prompt, "T日最低价不应进入prompt"
+        assert "4444.4444" not in prompt, "T日收盘价不应进入prompt"
+        assert "555555555" not in prompt, "T日成交量不应进入prompt"
+
     def test_index_market_data_no_leakage(self, sample_market_data):
         """测试大盘指数数据无泄漏"""
         current_idx = 35

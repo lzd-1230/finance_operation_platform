@@ -46,7 +46,10 @@ class AKShareDataSource(DataSourceBase):
         '涨跌额': 'change',
         '换手率': 'turnover'
     }
-    
+
+    # Standard column order for all output DataFrames
+    STANDARD_COLUMNS = ['日期', '股票代码', '开盘', '收盘', '最高', '最低', '成交量', '成交额', '振幅', '涨跌幅', '涨跌额', '换手率']
+
     def get_source_name(self) -> str:
         return "AKShare (中国A股)"
     
@@ -59,6 +62,101 @@ class AKShareDataSource(DataSourceBase):
         if len(symbol) == 6:
             return symbol.startswith(('51', '52', '15', '16', '11', '56'))
         return False
+
+    def _standardize_columns(self, df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+        """统一DataFrame列顺序，确保包含股票代码列"""
+        if df is None or df.empty:
+            return df
+        df = df.copy()
+        if '股票代码' not in df.columns:
+            df['股票代码'] = symbol
+        existing = [c for c in self.STANDARD_COLUMNS if c in df.columns]
+        extra = [c for c in df.columns if c not in self.STANDARD_COLUMNS]
+        return df[existing + extra]
+
+    def _fetch_sina_etf(self, symbol: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+        """
+        从新浪财经获取ETF K线数据，包含真实OHLC和成交量。
+
+        接口: https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData
+
+        Args:
+            symbol: ETF代码 (e.g., '510300')
+            start_date: Start date YYYYMMDD
+            end_date: End date YYYYMMDD
+
+        Returns:
+            DataFrame with standard columns, or None if failed
+        """
+        # 根据ETF代码判断交易所前缀
+        if symbol.startswith(('51', '52', '56')):
+            prefix = 'sh'
+        else:
+            prefix = 'sz'
+
+        url = 'https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData'
+        params = {
+            'symbol': f'{prefix}{symbol}',
+            'scale': '240',
+            'ma': 'no',
+            'datalen': '1500',
+        }
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Referer': 'https://finance.sina.com.cn/',
+        }
+
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=30)
+            if resp.status_code != 200:
+                print(f"[SINA-ETF] HTTP {resp.status_code} for {symbol}")
+                return None
+
+            data = resp.json()
+            if not data or not isinstance(data, list) or len(data) == 0:
+                print(f"[SINA-ETF] No data returned for {symbol}")
+                return None
+
+            records = []
+            for item in data:
+                open_val = float(item.get('open', 0))
+                close_val = float(item.get('close', 0))
+                high_val = float(item.get('high', 0))
+                low_val = float(item.get('low', 0))
+                volume_val = float(item.get('volume', 0))
+
+                pct_change = (close_val - open_val) / open_val * 100 if open_val != 0 else 0
+                change = close_val - open_val
+
+                records.append({
+                    '日期': item.get('day', ''),
+                    '开盘': round(open_val, 4),
+                    '收盘': round(close_val, 4),
+                    '最高': round(high_val, 4),
+                    '最低': round(low_val, 4),
+                    '成交量': round(volume_val, 0),
+                    '成交额': 0,
+                    '振幅': round(abs(pct_change), 4),
+                    '涨跌幅': round(pct_change, 4),
+                    '涨跌额': round(change, 4),
+                    '换手率': 0,
+                })
+
+            df = pd.DataFrame(records)
+            df['日期'] = pd.to_datetime(df['日期']).dt.strftime('%Y-%m-%d')
+            df = df.sort_values('日期')
+
+            start_str = datetime.strptime(start_date, '%Y%m%d').strftime('%Y-%m-%d')
+            end_str = datetime.strptime(end_date, '%Y%m%d').strftime('%Y-%m-%d')
+            df = df[(df['日期'] >= start_str) & (df['日期'] <= end_str)]
+            df = df.reset_index(drop=True)
+
+            print(f"[SINA-ETF] Got {len(df)} rows for {symbol}")
+            return df
+
+        except Exception as e:
+            print(f"[SINA-ETF] Error fetching {symbol}: {e}")
+            return None
 
     def fetch_etf_nav_direct(self, symbol: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
         """
@@ -373,25 +471,43 @@ class AKShareDataSource(DataSourceBase):
             print(f"Fetching {'ETF' if is_etf else 'stock'} data for {symbol} from {start_date} to {end_date}...")
 
             if is_etf:
-                # 优先使用直接接口获取 ETF 数据
+                # 优先使用 akshare fund_etf_hist_em 获取真实OHLC和成交量数据
                 try:
-                    df = self.fetch_etf_nav_direct(symbol, start_date, end_date)
+                    df = self._fetch_with_retry(
+                        ak.fund_etf_hist_em,
+                        symbol=symbol,
+                        period=period,
+                        start_date=start_date,
+                        end_date=end_date,
+                        adjust=adjust
+                    )
                     if df is not None and not df.empty:
-                        print(f"[ETF] 使用直接接口成功获取 {len(df)} 条数据")
-                        return df
+                        print(f"[ETF] akshare fund_etf_hist_em 成功获取 {len(df)} 条数据（含真实OHLC）")
                 except Exception as e:
-                    print(f"[ETF] 直接接口失败，尝试 akshare: {e}")
+                    print(f"[ETF] akshare接口失败: {e}")
+                    df = None
 
-                # 回退到 akshare
-                print(f"[ETF] 回退到 akshare 接口...")
-                df = self._fetch_with_retry(
-                    ak.fund_etf_hist_em,
-                    symbol=symbol,
-                    period=period,
-                    start_date=start_date,
-                    end_date=end_date,
-                    adjust=adjust
-                )
+                # 第二fallback: 新浪ETF接口（含真实OHLC和成交量）
+                if df is None or df.empty:
+                    print(f"[ETF] 回退到新浪ETF接口...")
+                    try:
+                        df = self._fetch_sina_etf(symbol, start_date, end_date)
+                        if df is not None and not df.empty:
+                            print(f"[ETF] 新浪接口获取 {len(df)} 条数据（含真实成交量）")
+                    except Exception as e:
+                        print(f"[ETF] 新浪接口失败: {e}")
+                        df = None
+
+                # 最终fallback: 东方财富净值接口（无真实成交量）
+                if df is None or df.empty:
+                    print(f"[ETF] 回退到东方财富净值接口...")
+                    try:
+                        df = self.fetch_etf_nav_direct(symbol, start_date, end_date)
+                        if df is not None and not df.empty:
+                            print(f"[ETF] 净值接口获取 {len(df)} 条数据（注意：无真实成交量）")
+                    except Exception as e:
+                        print(f"[ETF] 净值接口也失败: {e}")
+                        df = None
             else:
                 # Use stock API with retry
                 df = self._fetch_with_retry(
@@ -404,6 +520,7 @@ class AKShareDataSource(DataSourceBase):
                 )
 
             if df is not None and not df.empty:
+                df = self._standardize_columns(df, symbol)
                 print(f"Successfully fetched {len(df)} rows")
                 print(f"Columns: {df.columns.tolist()}")
                 return df
@@ -411,23 +528,30 @@ class AKShareDataSource(DataSourceBase):
                 print(f"No data returned for {symbol}")
                 return pd.DataFrame()
 
-        except ConnectionError as e:
-            error_msg = f"下载失败: 连接错误 (多次重试后): {e}"
-            print(f"[ERROR] {error_msg}")
-            import traceback
-            traceback.print_exc()
-            raise RuntimeError(error_msg) from e
-        except Timeout as e:
-            error_msg = f"下载失败: 请求超时: {e}"
-            print(f"[ERROR] {error_msg}")
-            import traceback
-            traceback.print_exc()
-            raise RuntimeError(error_msg) from e
-        except Exception as e:
+        except (ConnectionError, Timeout, RuntimeError, Exception) as e:
             error_msg = f"下载失败: {type(e).__name__}: {e}"
             print(f"[ERROR] {error_msg}")
-            import traceback
-            traceback.print_exc()
+
+            # Fallback to Sina Finance API
+            print(f"[FALLBACK] 尝试使用新浪财经数据源...")
+            try:
+                from data_sources.sina_source import get_sina_source
+                sina = get_sina_source()
+                df = sina.fetch_stock_data(
+                    symbol=symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                )
+                if df is not None and not df.empty:
+                    df = self._standardize_columns(df, symbol)
+                    print(f"[FALLBACK] 新浪财经获取成功: {len(df)} 条")
+                    return df
+                else:
+                    print(f"[FALLBACK] 新浪财经也未返回数据")
+            except Exception as sina_e:
+                print(f"[FALLBACK] 新浪财经也失败: {sina_e}")
+
             raise RuntimeError(error_msg) from e
     
     def normalize_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:

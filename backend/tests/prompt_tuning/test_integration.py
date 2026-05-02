@@ -288,7 +288,7 @@ class TestSessionManagementAPI:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["status"] == "cancelling"
+        assert data["status"] == "cancelled"
         mock_mgr.request_cancel.assert_called_once_with("test-1")
 
     @patch("backend.api.routes.prompt_tuning.get_tuning_session_manager")

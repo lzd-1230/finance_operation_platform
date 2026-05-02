@@ -30,7 +30,7 @@ def _make_minimal_env(
 
 
 def test_action_space_threshold_constants():
-    assert ActionSpaceConfig.HOLD_THRESHOLD == 0.20
+    assert ActionSpaceConfig.HOLD_THRESHOLD == 0.05
     assert ActionSpaceConfig.MIN_EFFECTIVE_DELTA == 0.10
     assert ActionSpaceConfig.MIN_REVERSAL_ACTION == 0.30
 
@@ -61,7 +61,7 @@ def test_filter_allows_strong_reversal():
 
 def test_execute_continuous_dead_zone_holds():
     env = _make_minimal_env(balance=1000.0, stock_owned=10, last_action=0.0)
-    punishment, trade_cost = env._execute_continuous_action(0.18, current_price=10.0)
+    punishment, trade_cost = env._execute_continuous_action(0.03, current_price=10.0)
 
     assert punishment == 0.0
     assert trade_cost == 0.0

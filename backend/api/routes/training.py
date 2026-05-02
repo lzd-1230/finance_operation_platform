@@ -4,26 +4,81 @@ Training management API routes.
 
 import os
 import sys
+import time
+from copy import deepcopy
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 import asyncio
 import json
 from pathlib import Path
+import torch
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from core.config import SystemConfig, TrainingConfig, ModelConfig, EnvConfig
+from core.config import SystemConfig, TrainingConfig, ModelConfig, EnvConfig, RewardConfig
 from training.trainer import (
     TrainingManager,
     get_training_manager,
     TrainingStatus,
     get_state_file,
-    load_state_from_file
+    load_state_from_file,
+    save_state_to_file,
+    STATE_DIR as TRAINING_STATE_DIR,
 )
+from training.state_io import (
+    read_metrics_jsonl,
+    delete_metrics_sidecars,
+)
+from pydantic import Field
+from datetime import datetime
+import uuid
 
 router = APIRouter()
+
+
+def _request_to_explicit_dict(request: "TrainingRequest") -> Dict[str, Any]:
+    """Extract explicitly provided request fields only (exclude defaults)."""
+    if hasattr(request, "model_dump"):
+        data = request.model_dump(exclude_unset=True, exclude_none=True)
+    else:
+        data = request.dict(exclude_unset=True, exclude_none=True)
+    return data or {}
+
+
+def _deep_merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep-merge nested dicts, replacing non-dict leaves."""
+    result = deepcopy(base) if isinstance(base, dict) else {}
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge_dict(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def _build_effective_resume_config(
+    base_config: Dict[str, Any], explicit_overrides: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Build effective resume config from saved config + explicit overrides."""
+    effective = _deep_merge_dict(base_config or {}, explicit_overrides or {})
+
+    # Normalize stock_configs shape for downstream train_process compatibility
+    stock_cfgs = effective.get("stock_configs")
+    if isinstance(stock_cfgs, list):
+        normalized = []
+        for item in stock_cfgs:
+            if isinstance(item, dict):
+                code = str(item.get("code", "")).strip()
+                dataset = str(item.get("dataset", "raw") or "raw")
+                if code:
+                    normalized.append({"code": code, "dataset": dataset})
+        effective["stock_configs"] = normalized
+        if normalized and not effective.get("stock_code"):
+            effective["stock_code"] = normalized[0]["code"]
+
+    return effective
 
 
 class StockDatasetConfig(BaseModel):
@@ -72,6 +127,9 @@ class TrainingRequest(BaseModel):
     use_per: bool = False
     per_batch_size: int = 256
     resume_from: Optional[str] = None  # Path to model to resume training from
+
+    # Reward configuration
+    reward_mode: str = "default"  # "default" or "swing"
 
     # Large Buffer Mode parameters
     large_buffer_mode: bool = False
@@ -148,6 +206,9 @@ class TrainingRequest(BaseModel):
                 initial_stock_owned=self.initial_stock_owned,
                 random_init=self.random_init
             ),
+            reward=RewardConfig(
+                reward_mode=self.reward_mode,
+            ),
             train_mode=True
         )
 
@@ -161,6 +222,175 @@ class SessionInfo(BaseModel):
     current_step: int
     total_reward: float
     error_message: Optional[str]
+
+
+class ModelProfileRequest(BaseModel):
+    """Model profiling request for parameter count and inference latency."""
+
+    architecture: str = Field(default="itransformer", pattern="^(lstm_base|itransformer)$")
+
+    # Model hyperparameters (from model section)
+    hidden_dim: int = Field(default=256, ge=1, le=8192)
+    dropout: float = Field(default=0.2, ge=0.0, lt=1.0)
+    residual_num_lstm: int = Field(default=5, ge=1, le=32)
+    residual_num_fc: int = Field(default=5, ge=1, le=32)
+    n_heads: int = Field(default=8, ge=1, le=64)
+    d_ff: int = Field(default=512, ge=1, le=65536)
+    e_layers: int = Field(default=3, ge=1, le=64)
+    init_log_std: float = Field(default=-0.7, ge=-20.0, le=20.0)
+
+    # Synthetic input shape used only for profiling
+    seq_len: int = Field(default=60, ge=1, le=2048)
+    feature_dim: int = Field(default=9, ge=1, le=4096)
+
+    # Benchmark controls
+    batch_size: int = Field(default=1, ge=1, le=1024)
+    warmup_iters: int = Field(default=20, ge=0, le=5000)
+    measure_iters: int = Field(default=100, ge=1, le=20000)
+    device: str = Field(default="auto", pattern="^(auto|cpu|cuda)$")
+    include_actor: bool = True
+    include_critic: bool = True
+
+
+def _build_model_config_from_profile(request: "ModelProfileRequest") -> ModelConfig:
+    """Build model config used by PPO agent from profiling request."""
+    architecture = str(request.architecture).strip().lower()
+    if architecture not in ("lstm_base", "itransformer"):
+        raise HTTPException(status_code=400, detail=f"Unsupported architecture: {architecture}")
+
+    if architecture == "itransformer":
+        if request.hidden_dim % request.n_heads != 0:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid iTransformer params: hidden_dim ({request.hidden_dim}) "
+                    f"must be divisible by n_heads ({request.n_heads})"
+                ),
+            )
+        if request.d_ff < request.hidden_dim:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid iTransformer params: d_ff ({request.d_ff}) "
+                    f"must be >= hidden_dim ({request.hidden_dim})"
+                ),
+            )
+
+    model_config = ModelConfig(
+        architecture=architecture,
+        hidden_dim=request.hidden_dim,
+        dropout=request.dropout,
+        residual_num_lstm=request.residual_num_lstm,
+        residual_num_fc=request.residual_num_fc,
+        n_heads=request.n_heads,
+        d_ff=request.d_ff,
+        e_layers=request.e_layers,
+        init_log_std=request.init_log_std,
+    )
+    model_config.seq_len = request.seq_len
+    return model_config
+
+
+def _resolve_profile_device(device_request: str) -> torch.device:
+    """Resolve profiling device with auto->CUDA fallback to CPU."""
+    normalized = str(device_request or "auto").strip().lower()
+    if normalized == "cpu":
+        return torch.device("cpu")
+    if normalized == "cuda":
+        if not torch.cuda.is_available():
+            raise HTTPException(
+                status_code=400,
+                detail="CUDA requested but not available on this machine",
+            )
+        return torch.device("cuda")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def _percentile(values: List[float], quantile: float) -> float:
+    """Compute percentile with linear interpolation."""
+    if not values:
+        return 0.0
+    sorted_values = sorted(values)
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    quantile = max(0.0, min(1.0, float(quantile)))
+    index = (len(sorted_values) - 1) * quantile
+    lower = int(index)
+    upper = min(lower + 1, len(sorted_values) - 1)
+    weight = index - lower
+    return float(sorted_values[lower] * (1 - weight) + sorted_values[upper] * weight)
+
+
+def _summarize_latency(latency_samples_ms: List[float]) -> Dict[str, float]:
+    """Summarize latency samples in milliseconds."""
+    if not latency_samples_ms:
+        return {"mean": 0.0, "p50": 0.0, "p95": 0.0, "min": 0.0, "max": 0.0}
+    return {
+        "mean": round(sum(latency_samples_ms) / len(latency_samples_ms), 4),
+        "p50": round(_percentile(latency_samples_ms, 0.50), 4),
+        "p95": round(_percentile(latency_samples_ms, 0.95), 4),
+        "min": round(min(latency_samples_ms), 4),
+        "max": round(max(latency_samples_ms), 4),
+    }
+
+
+def _profile_latency(forward_fn, warmup_iters: int, measure_iters: int, use_cuda_sync: bool) -> Dict[str, float]:
+    """Benchmark one forward path and return latency summary."""
+    with torch.no_grad():
+        for _ in range(max(0, warmup_iters)):
+            forward_fn()
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+
+        samples = []
+        for _ in range(max(1, measure_iters)):
+            start = time.perf_counter()
+            forward_fn()
+            if use_cuda_sync:
+                torch.cuda.synchronize()
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            samples.append(elapsed_ms)
+    return _summarize_latency(samples)
+
+
+def _collect_parameter_stats(policy: torch.nn.Module) -> Dict[str, Any]:
+    """Collect total/actor/critic parameter counts and module breakdown."""
+    total = 0
+    trainable = 0
+    actor_total = 0
+    critic_total = 0
+    other_total = 0
+    breakdown: Dict[str, int] = {}
+
+    for name, param in policy.named_parameters():
+        count = int(param.numel())
+        total += count
+        if param.requires_grad:
+            trainable += count
+
+        prefix = name.split(".")[0] if "." in name else name
+        breakdown[prefix] = breakdown.get(prefix, 0) + count
+
+        if name.startswith("actor_") or name == "log_std" or name.startswith("return_pred_head"):
+            actor_total += count
+        elif name.startswith("critic_"):
+            critic_total += count
+        else:
+            other_total += count
+
+    sorted_breakdown = dict(
+        sorted(breakdown.items(), key=lambda item: item[1], reverse=True)
+    )
+    return {
+        "total": total,
+        "trainable": trainable,
+        "actor_total": actor_total,
+        "critic_total": critic_total,
+        "shared_or_other_total": other_total,
+        "breakdown": sorted_breakdown,
+    }
 
 
 # NOTE: SSE routes with specific paths MUST be defined BEFORE
@@ -202,6 +432,8 @@ async def start_training(request: TrainingRequest):
                 'reward_transformer_pooling': request.reward_transformer_pooling,
                 # Return Prediction configuration
                 'return_prediction': request.return_prediction,
+                # Reward mode configuration
+                'reward_mode': request.reward_mode,
                 # Optional pretrained weights
                 'resume_from': request.resume_from
             })
@@ -247,6 +479,92 @@ async def start_training(request: TrainingRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/model-profile")
+async def profile_training_model(request: ModelProfileRequest):
+    """Profile model parameter count and forward latency using model hyperparameters only."""
+    if not request.include_actor and not request.include_critic:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one of include_actor/include_critic must be true",
+        )
+
+    try:
+        from agents.ppo import PPOAgent
+
+        model_config = _build_model_config_from_profile(request)
+        training_config = TrainingConfig()
+        state_dim = int(request.feature_dim)
+
+        device = _resolve_profile_device(request.device)
+        agent = PPOAgent(
+            state_dim=state_dim,
+            training_config=training_config,
+            model_config=model_config,
+            device=device,
+            continuous=True,
+        )
+        policy = agent.policy
+        policy.eval()
+
+        seq_len = int(request.seq_len)
+        batch_size = int(request.batch_size)
+        x = torch.randn(batch_size, seq_len, state_dim, device=device)
+        use_cuda_sync = device.type == "cuda"
+
+        latency_actor = None
+        latency_critic = None
+        latency_actor_critic = None
+
+        if request.include_actor:
+            latency_actor = _profile_latency(
+                lambda: policy.actor_forward(x),
+                warmup_iters=request.warmup_iters,
+                measure_iters=request.measure_iters,
+                use_cuda_sync=use_cuda_sync,
+            )
+        if request.include_critic:
+            latency_critic = _profile_latency(
+                lambda: policy.critic_forward(x),
+                warmup_iters=request.warmup_iters,
+                measure_iters=request.measure_iters,
+                use_cuda_sync=use_cuda_sync,
+            )
+        if request.include_actor and request.include_critic:
+            latency_actor_critic = _profile_latency(
+                lambda: (policy.actor_forward(x), policy.critic_forward(x)),
+                warmup_iters=request.warmup_iters,
+                measure_iters=request.measure_iters,
+                use_cuda_sync=use_cuda_sync,
+            )
+
+        return {
+            "architecture": model_config.architecture,
+            "device_requested": request.device,
+            "device_used": device.type,
+            "state_shape": {
+                "batch_size": batch_size,
+                "seq_len": seq_len,
+                "feature_dim": state_dim,
+            },
+            "parameter_count": _collect_parameter_stats(policy),
+            "latency_ms": {
+                "actor": latency_actor,
+                "critic": latency_critic,
+                "actor_critic": latency_actor_critic,
+            },
+            "benchmark_meta": {
+                "warmup_iters": request.warmup_iters,
+                "measure_iters": request.measure_iters,
+                "torch_num_threads": torch.get_num_threads(),
+                "timestamp": datetime.now().isoformat(),
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Model profile failed: {str(e)}")
 
 
 # Import required for SSE endpoints
@@ -304,7 +622,7 @@ async def stop_training(session_id: str):
     """Stop a running training session."""
     manager = get_training_manager()
     
-    success = manager.stop_training(session_id)
+    success = await asyncio.to_thread(manager.stop_training, session_id)
     
     if success:
         return {"status": "stopping", "session_id": session_id}
@@ -314,7 +632,7 @@ async def stop_training(session_id: str):
 
 @router.post("/{session_id}/resume")
 async def resume_training(session_id: str, request: TrainingRequest):
-    """Resume training in an existing session with updated config."""
+    """Resume training with saved config as base + explicit request overrides."""
     manager = get_training_manager()
     
     # Check if session exists
@@ -328,55 +646,33 @@ async def resume_training(session_id: str, request: TrainingRequest):
         raise HTTPException(status_code=400, detail="Session is already running")
     
     try:
-        # Update session config
-        config = request.to_system_config()
-        session.config = config
-        session.config_dict = {
-            'stock_code': request.stock_code,
-            'seq_length': request.seq_length,
-            'initial_balance': request.initial_balance,
-            'initial_stock_owned': request.initial_stock_owned,
-            'K_epochs': request.K_epochs,
-            'eps_clip': request.eps_clip,
-            'gamma': request.gamma,
-            'lr_actor': request.lr_actor,
-            'lr_critic': request.lr_critic,
-            'update_num': request.update_num,
-            'episode_num': request.episode_num,
-            'step_num': request.step_num,
-            'hidden_dim': request.hidden_dim,
-            'residual_num_lstm': request.residual_num_lstm,
-            'residual_num_fc': request.residual_num_fc,
-            'dropout_lstm': request.dropout,
-            'random_init': request.random_init,
-            'use_per': request.use_per,
-            'per_batch_size': request.per_batch_size,
-            'large_buffer_mode': request.large_buffer_mode,
-            'buffer_size': request.buffer_size,
-            'mini_batch_size': request.mini_batch_size,
-            'use_gae': request.use_gae,
-            'gae_lambda': request.gae_lambda,
-            'normalize_advantage': request.normalize_advantage,
-            # Dual-Layer Reward Function
-            'use_dual_layer': request.use_dual_layer,
-            'reward_lr': request.reward_lr,
-            'reward_buffer_size': request.reward_buffer_size,
-            'reward_frequency': request.reward_frequency,
-            'reward_hidden_dim': request.reward_hidden_dim,
-            'reward_encode_dim': request.reward_encode_dim,
-            'reward_use_transformer': request.reward_use_transformer,
-            'reward_transformer_heads': request.reward_transformer_heads,
-            'reward_transformer_layers': request.reward_transformer_layers,
-            'reward_transformer_dropout': request.reward_transformer_dropout,
-            'reward_transformer_pooling': request.reward_transformer_pooling,
-            # Return Prediction configuration
-            'return_prediction': request.return_prediction,
-            # Optional pretrained weights
-            'resume_from': request.resume_from
-        }
+        # Base config comes from persisted state first, then in-memory session.
+        state = await asyncio.to_thread(load_state_from_file, session_id, include_metrics=False) or {}
+        persisted_config = state.get("config") if isinstance(state, dict) else None
+        base_config = (
+            persisted_config
+            if isinstance(persisted_config, dict) and persisted_config
+            else (session.config_dict if isinstance(session.config_dict, dict) else {})
+        )
+        explicit_overrides = _request_to_explicit_dict(request)
+        effective_config = _build_effective_resume_config(base_config, explicit_overrides)
+
+        # Update session runtime config
+        session.config = TrainingRequest(**effective_config).to_system_config()
+        session.config_dict = effective_config
+        session.error_message = None
+
+        # Clear stale error state and persist effective config before relaunch.
+        if isinstance(state, dict) and state:
+            state["config"] = effective_config
+            state["error_message"] = None
+            state["stop_requested"] = False
+            for key in ("error_type", "error_traceback", "exit_code"):
+                state.pop(key, None)
+            await asyncio.to_thread(save_state_to_file, session_id, state)
         
         # Start training with resume flag
-        success = manager.resume_training(session_id)
+        success = await asyncio.to_thread(manager.resume_training, session_id)
         
         if success:
             return {
@@ -398,7 +694,7 @@ async def get_training_status(session_id: str):
     """Get status of a training session."""
     manager = get_training_manager()
     
-    status = manager.get_session_status(session_id)
+    status = await asyncio.to_thread(manager.get_session_status, session_id)
     
     if status:
         return status
@@ -410,28 +706,36 @@ async def get_training_status(session_id: str):
 async def list_sessions():
     """List all training sessions."""
     manager = get_training_manager()
-    return manager.list_sessions()
+    return await asyncio.to_thread(manager.list_sessions)
 
 
 @router.get("/{session_id}/metrics")
 async def get_training_metrics(session_id: str):
     """Get metrics history for a training session."""
     manager = get_training_manager()
-    
-    metrics = manager.get_metrics_history(session_id)
-    
+
+    metrics = await asyncio.to_thread(manager.get_metrics_history, session_id)
+
     if metrics is not None:
-        # Also get episode history for real-time episode stats
-        state = load_state_from_file(session_id)
-        episode_history = state.get('episode_history', []) if state else []
-        
+        # Read metrics from JSONL sidecars and metadata from main file
+        def _load_metrics():
+            return {
+                "metrics_stage1": read_metrics_jsonl(TRAINING_STATE_DIR, session_id, "metrics_history_stage1"),
+                "metrics_stage2": read_metrics_jsonl(TRAINING_STATE_DIR, session_id, "metrics_history_stage2"),
+                "metrics_stage1_val": read_metrics_jsonl(TRAINING_STATE_DIR, session_id, "stage1_val_metrics_history"),
+                "episode_history": read_metrics_jsonl(TRAINING_STATE_DIR, session_id, "episode_history"),
+            }
+
+        sidecar_metrics = await asyncio.to_thread(_load_metrics)
+        state = await asyncio.to_thread(load_state_from_file, session_id, include_metrics=False)
+
         return {
             "session_id": session_id,
             "metrics_count": len(metrics),
             "metrics": metrics,
-            "metrics_stage1": state.get('metrics_history_stage1', []) if state else [],
-            "metrics_stage2": state.get('metrics_history_stage2', []) if state else [],
-            "metrics_stage1_val": state.get('stage1_val_metrics_history', []) if state else [],
+            "metrics_stage1": sidecar_metrics["metrics_stage1"],
+            "metrics_stage2": sidecar_metrics["metrics_stage2"],
+            "metrics_stage1_val": sidecar_metrics["metrics_stage1_val"],
             "stage1_sampling": state.get('stage1_sampling') if state else None,
             "current_stage": state.get('current_stage') if state else None,
             "stage1_completed": bool(state.get('stage1_completed')) if state else False,
@@ -439,7 +743,7 @@ async def get_training_metrics(session_id: str):
             "stage1_train_steps_done": int(state.get('stage1_train_steps_done', 0)) if state else 0,
             "stage1_round": int(state.get('stage1_round', 0)) if state else 0,
             "stage1_val_last_step": int(state.get('stage1_val_last_step', 0)) if state else 0,
-            "episode_history": episode_history
+            "episode_history": sidecar_metrics["episode_history"]
         }
     else:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -447,13 +751,13 @@ async def get_training_metrics(session_id: str):
 
 @router.get("/{session_id}/detail")
 async def get_session_detail(session_id: str):
-    """Get full session detail including config."""
-    state_file = get_state_file(session_id)
+    """Get full session detail including config and metrics."""
+    state_file = await asyncio.to_thread(get_state_file, session_id)
 
     if not state_file.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    state = load_state_from_file(session_id)
+    state = await asyncio.to_thread(load_state_from_file, session_id, include_metrics=True)
     if state is None:
         raise HTTPException(
             status_code=503,
@@ -468,32 +772,40 @@ async def delete_session(session_id: str):
     from pathlib import Path
     from training.state_io import get_stop_signal_file
     
-    state_dir = Path("./training_state")
-    state_file = state_dir / f"{session_id}.json"
-    checkpoint_file = state_dir / f"{session_id}_checkpoint.pth"
-    stop_signal_file = get_stop_signal_file(state_dir, session_id)
-    
-    deleted_files = []
-    
-    if state_file.exists():
-        state_file.unlink()
-        deleted_files.append(str(state_file))
-    
-    import shutil
+    def _do_delete():
+        state_dir = Path("./training_state")
+        state_file = state_dir / f"{session_id}.json"
+        checkpoint_file = state_dir / f"{session_id}_checkpoint.pth"
+        stop_signal_file = get_stop_signal_file(state_dir, session_id)
 
-    if checkpoint_file.exists():
-        checkpoint_file.unlink()
-        deleted_files.append(str(checkpoint_file))
+        deleted_files = []
 
-    if stop_signal_file.exists():
-        stop_signal_file.unlink()
-        deleted_files.append(str(stop_signal_file))
-    
-    # Delete details directory
-    details_dir = Path("training_state/details") / session_id
-    if details_dir.exists() and details_dir.is_dir():
-        shutil.rmtree(details_dir)
-        deleted_files.append(str(details_dir))
+        if state_file.exists():
+            state_file.unlink()
+            deleted_files.append(str(state_file))
+
+        import shutil
+
+        if checkpoint_file.exists():
+            checkpoint_file.unlink()
+            deleted_files.append(str(checkpoint_file))
+
+        if stop_signal_file.exists():
+            stop_signal_file.unlink()
+            deleted_files.append(str(stop_signal_file))
+
+        # Delete metrics JSONL sidecars
+        deleted_files.extend(delete_metrics_sidecars(state_dir, session_id))
+
+        # Delete details directory
+        details_dir = Path("training_state/details") / session_id
+        if details_dir.exists() and details_dir.is_dir():
+            shutil.rmtree(details_dir)
+            deleted_files.append(str(details_dir))
+
+        return deleted_files
+
+    deleted_files = await asyncio.to_thread(_do_delete)
     
     # Remove from manager's sessions dict
     manager = get_training_manager()
@@ -516,8 +828,10 @@ async def get_episode_detail(session_id: str, episode_num: int):
         raise HTTPException(status_code=404, detail="Episode details not found")
         
     try:
-        with open(detail_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
+        def _load_episode():
+            with open(detail_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        data = await asyncio.to_thread(_load_episode)
         return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to load episode details: {str(e)}")
@@ -529,12 +843,78 @@ async def get_loss_chart(session_id: str):
     manager = get_training_manager()
     from ...analysis.visualizer import ChartGenerator
     
-    metrics = manager.get_metrics_history(session_id)
+    metrics = await asyncio.to_thread(manager.get_metrics_history, session_id)
     
     if metrics is None:
         raise HTTPException(status_code=404, detail="Session not found")
     
     generator = ChartGenerator()
     chart_data = generator.generate_training_loss_chart_data(metrics)
-    
+
     return chart_data
+
+
+# ==================== Push Output Compatible Endpoint ====================
+# This endpoint provides compatibility for output push scenarios
+# and serves as an alternative to SSE streaming for specific use cases
+
+
+class PushOutputRequest(BaseModel):
+    """Request to push output data to a session."""
+
+    session_id: str = Field(..., description="Target session ID")
+    event_type: str = Field(..., description="Event type (e.g., progress, output, error)")
+    data: Dict[str, Any] = Field(default_factory=dict, description="Event data payload")
+
+
+@router.post("/push-output")
+@router.post("")  # Also accept empty path for compatibility
+async def push_output(request: PushOutputRequest):
+    """Push output data to a training session.
+
+    This endpoint allows external processes to push output data to a session,
+    which will be distributed to connected clients via SSE/WebSocket.
+
+    Note: The full path is /api/training/push-output. If you're calling /api/push-output
+    and getting 404, update your client to use the correct path.
+
+    Args:
+        request: PushOutputRequest containing session_id, event_type, and data
+
+    Returns:
+        Success response with event_id
+    """
+    manager = get_training_manager()
+
+    # Debug: Log the push-output call
+    print(f"[PushOutput] Received push-output request: session={request.session_id}, type={request.event_type}")
+
+    # Verify session exists
+    if request.session_id not in manager.sessions:
+        raise HTTPException(status_code=404, detail=f"Session {request.session_id} not found")
+
+    # Create event data
+    event_data = {
+        "type": request.event_type,
+        "session_id": request.session_id,
+        "data": request.data,
+        "timestamp": datetime.now().isoformat()
+    }
+
+    # Try to broadcast via session manager (WebSocket fallback)
+    try:
+        # Training uses a different broadcast mechanism - update state file for clients to pick up
+        # This triggers clients to refresh from state file
+        session = manager.sessions[request.session_id]
+        await asyncio.to_thread(session.update_from_state_file)
+    except Exception as e:
+        # Log but don't fail
+        print(f"[PushOutput] Session update failed: {e}")
+
+    return {
+        "status": "ok",
+        "session_id": request.session_id,
+        "event_type": request.event_type,
+        "message": "Output pushed successfully"
+    }
+

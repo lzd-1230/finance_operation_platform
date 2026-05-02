@@ -292,7 +292,11 @@ class PortfolioTrainer:
         state_dim = self.env._get_num_features() + 5
         self.policy = PortfolioActorCritic(
             state_dim=state_dim,
-            max_stocks=self.portfolio_config.max_stocks,
+            max_stocks=(
+                self.portfolio_config.max_stocks_upper_bound
+                if getattr(self.portfolio_config, 'max_stocks_upper_bound', 0) > 0
+                else self.portfolio_config.max_stocks
+            ),
             hidden_dim=config.model.hidden_dim,
             n_attention_heads=self.portfolio_config.n_attention_heads,
             n_attention_layers=self.portfolio_config.n_attention_layers,
@@ -376,12 +380,13 @@ class PortfolioTrainer:
 
         print(f"[PortfolioTrainer] Curriculum Phase B: Backbone unfrozen with reduced LR")
 
-    def collect_episode(self, max_steps: int = 1000) -> Dict:
+    def collect_episode(self, max_steps: int = 1000, collect_details: bool = False) -> Dict:
         """
         收集一个 episode 的数据
 
         Args:
             max_steps: 最大步数
+            collect_details: 是否收集每一步的详细信息（用于详情面板展示）
 
         Returns:
             Episode 数据字典
@@ -394,6 +399,9 @@ class PortfolioTrainer:
         values = []
         dones = []
 
+        # 详细信息收集（用于详情面板）
+        step_details = [] if collect_details else None
+
         state, info = self.env.reset()
         episode_reward = 0
         episode_length = 0
@@ -404,12 +412,11 @@ class PortfolioTrainer:
 
             # 获取动作
             with torch.no_grad():
-                actor_logits, critic_values, cash_logits, action_std = self.policy(state_tensor)
-                value = critic_values.mean()
+                weight_logits, value, _, _ = self.policy(state_tensor)
 
             # 直接使用 softmax 权重（确定性策略）
             # 方案 A：直接权重分配，支持细粒度组合权重
-            weights = F.softmax(actor_logits, dim=-1)
+            weights = F.softmax(weight_logits, dim=-1)
             action = weights
 
             # 计算对数概率（用于 PPO 更新）
@@ -426,6 +433,26 @@ class PortfolioTrainer:
 
             # Step
             next_state, reward, terminated, truncated, info = self.env.step(action.detach().cpu().numpy()[0])
+
+            # 收集详细信息（用于详情面板）
+            if collect_details:
+                step_details.append({
+                    'step': step,
+                    'portfolio_value': info.get('total_value', 0),
+                    'cash': info.get('cash', 0),
+                    'cash_ratio': info.get('cash_ratio', 0),
+                    'weights': info.get('weights', {}),
+                    'target_weights': info.get('target_weights', {}),
+                    'weight_delta': info.get('weight_delta', {}),
+                    'uncertainty_exposure': info.get('uncertainty_exposure', 0.0),
+                    'is_trade_step': bool(
+                        sum(abs(v) for v in (info.get('weight_delta', {}) or {}).values())
+                        > getattr(self.portfolio_config, 'rebalance_threshold', 0.05)
+                    ),
+                    'positions': info.get('positions', {}),
+                    'reward': reward,
+                    'action': action.detach().cpu().numpy()[0].tolist() if hasattr(action, 'detach') else action[0].tolist(),
+                })
 
             rewards.append(reward)
             reward_vec = info.get('reward_vector', np.zeros(5))
@@ -444,7 +471,7 @@ class PortfolioTrainer:
             if terminated or truncated:
                 break
 
-        return {
+        result = {
             'states': np.array(states),
             'actions': np.array(actions),
             'rewards': np.array(rewards),
@@ -457,6 +484,12 @@ class PortfolioTrainer:
             'final_value': info.get('total_value', 0),
             'final_return': info.get('portfolio_return', 0)
         }
+
+        # 添加详细信息
+        if collect_details and step_details:
+            result['step_details'] = step_details
+
+        return result
 
     def compute_gae(self, rewards: np.ndarray, values: np.ndarray, dones: np.ndarray,
                     gamma: float = 0.99, gae_lambda: float = 0.95) -> np.ndarray:
@@ -551,11 +584,10 @@ class PortfolioTrainer:
 
         for epoch in range(update_epochs):
             # Forward pass
-            actor_logits, critic_values, cash_logits, action_std = self.policy(states)
-            state_values = critic_values.mean(dim=-1)
+            weight_logits, state_values, _, head_values = self.policy(states)
 
             # 计算当前策略的 softmax 权重和对数概率
-            current_weights = F.softmax(actor_logits, dim=-1)
+            current_weights = F.softmax(weight_logits, dim=-1)
             current_log_probs = torch.log(current_weights + 1e-8)
 
             # Policy loss: 使用确定性权重的 KL 散度近似
@@ -566,8 +598,22 @@ class PortfolioTrainer:
             # Entropy bonus（基于 softmax 权重的熵）
             entropy = -(current_weights * current_log_probs).sum(dim=-1).mean()
 
-            # Value loss: critic_values 来自 ReturnPredictionHead，mean 作为标量价值估计
-            value_loss = nn.MSELoss()(state_values, returns)
+            # Value loss: 使用MHV多头价值估计
+            if self.config.training.use_mhv and head_values is not None:
+                # MHV loss: 每个头独立计算与对应奖励组件的TD误差
+                mhv_loss = 0
+                head_weights = [1.0, 0.5, 5.0, 0.3, 1.0]  # Head权重对应奖励权重
+
+                for i in range(5):
+                    head_value = head_values[:, i]
+                    head_target = self._get_head_target(i, episode_data)
+                    mhv_loss += head_weights[i] * nn.MSELoss()(head_value, head_target)
+
+                # 归一化loss
+                value_loss = mhv_loss / sum(head_weights)
+            else:
+                # 单头loss（兼容模式）
+                value_loss = nn.MSELoss()(state_values.squeeze(), returns)
 
             # Entropy bonus
             entropy_loss = -entropy.mean()
@@ -626,8 +672,30 @@ class PortfolioTrainer:
                 episode >= self.portfolio_config.curriculum_phase_a_episodes):
                 self._start_curriculum_phase_b()
 
-            # Collect episode
-            episode_data = self.collect_episode()
+            # Collect episode - 收集详情数据用于最佳/最差/每10个episode
+            # 判断是否需要收集详细信息
+            is_best_reward = (episode == 0) or (episode_data['episode_reward'] >= self.best_reward and episode > 0)
+            # 收集episode数据（先不收集详情）
+            episode_data = self.collect_episode(collect_details=False)
+
+            # 判断是否需要保存详情数据（最佳/最差/每10个episode）
+            # 需要先收集episode数据后才能判断
+            is_best_reward = (episode == 0) or (episode > 0 and episode_data['episode_reward'] >= self.best_reward)
+            # 最差奖励
+            if not hasattr(self, '_worst_reward') or self._worst_reward is None:
+                self._worst_reward = episode_data['episode_reward']
+            is_worst_reward = episode_data['episode_reward'] <= self._worst_reward
+            if is_worst_reward:
+                self._worst_reward = episode_data['episode_reward']
+            # 每10个episode保存一次
+            should_save_details = (episode % 10 == 0) or is_best_reward or is_worst_reward
+
+            # 如果需要保存详情，重新收集一次（带详情）
+            if should_save_details:
+                episode_data = self.collect_episode(collect_details=True)
+
+                # 保存详情到文件
+                self._save_episode_details(episode, episode_data)
 
             # Update policy
             if len(episode_data['states']) > 0:
@@ -733,6 +801,64 @@ class PortfolioTrainer:
         # 触发检查点保存回调
         self._trigger_callbacks('checkpoint_saved', episode=self.episode, path=path)
 
+    def _save_episode_details(self, episode: int, episode_data: Dict) -> None:
+        """保存episode详情到文件（用于前端详情面板）"""
+        try:
+            from pathlib import Path
+
+            # 获取session_id（从checkpoint_dir中提取）
+            session_id = os.path.basename(self.checkpoint_dir)
+
+            # 详情保存目录：portfolio_state/details/{session_id}/
+            details_dir = Path("portfolio_state") / "details" / session_id
+            details_dir.mkdir(parents=True, exist_ok=True)
+
+            details_file = details_dir / f"ep_{episode}.json"
+
+            # 格式化step_details
+            steps = []
+            if 'step_details' in episode_data and episode_data['step_details']:
+                for step_detail in episode_data['step_details']:
+                    # 将numpy数组转换为可序列化的列表
+                    action = step_detail.get('action', [])
+                    if hasattr(action, 'tolist'):
+                        action = action.tolist()
+
+                    steps.append({
+                        'step': step_detail.get('step', 0),
+                        'portfolio_value': float(step_detail.get('portfolio_value', 0)),
+                        'cash': float(step_detail.get('cash', 0)),
+                        'cash_ratio': float(step_detail.get('cash_ratio', 0)),
+                        'weights': {k: float(v) for k, v in step_detail.get('weights', {}).items()},
+                        'target_weights': {k: float(v) for k, v in step_detail.get('target_weights', {}).items()},
+                        'weight_delta': {k: float(v) for k, v in step_detail.get('weight_delta', {}).items()},
+                        'uncertainty_exposure': float(step_detail.get('uncertainty_exposure', 0.0)),
+                        'is_trade_step': bool(step_detail.get('is_trade_step', False)),
+                        'positions': {k: int(v) for k, v in step_detail.get('positions', {}).items()},
+                        'reward': float(step_detail.get('reward', 0)),
+                        'action': action,
+                    })
+
+            # 保存详情数据
+            detail_data = {
+                'episode': episode,
+                'total_reward': float(episode_data['episode_reward']),
+                'episode_length': int(episode_data['episode_length']),
+                'final_value': float(episode_data['final_value']),
+                'final_return': float(episode_data['final_return']),
+                'curriculum_phase': self.curriculum_phase,
+                'steps': steps,
+            }
+
+            with open(details_file, "w", encoding="utf-8") as f:
+                json.dump(detail_data, f, ensure_ascii=False, indent=2)
+
+            detail_type = '最佳' if episode_data['episode_reward'] >= self.best_reward else '最差' if episode_data['episode_reward'] == getattr(self, '_worst_reward', float('inf')) else '定期'
+            print(f"[PortfolioTrainer] Episode details saved: {details_file} (type: {detail_type})")
+
+        except Exception as e:
+            print(f"[PortfolioTrainer] Failed to save episode details: {e}")
+
     def load_checkpoint(self, filename: str) -> None:
         """加载检查点"""
         path = os.path.join(self.checkpoint_dir, filename)
@@ -740,7 +866,7 @@ class PortfolioTrainer:
             print(f"[PortfolioTrainer] Checkpoint not found: {path}")
             return
 
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         self.policy.load_state_dict(checkpoint['policy_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         self.episode = checkpoint.get('episode', 0)
@@ -780,5 +906,4 @@ if __name__ == "__main__":
     ]
 
     trainer = PortfolioTrainer(config)
-    trainable = sum(p.numel() for p in trainer.policy.parameters() if p.requires_grad)
-    print(f"Trainable parameters: {trainable}")
+    print(f"Trainable parameters: {trainer.policy.get_trainable_params()}")

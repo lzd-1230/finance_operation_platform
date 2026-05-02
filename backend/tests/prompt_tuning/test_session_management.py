@@ -333,7 +333,7 @@ class TestStopSessionEndpoint:
         response = client.post("/api/tuning/sessions/test-1/stop")
 
         assert response.status_code == 200
-        assert response.json()["status"] == "cancelling"
+        assert response.json()["status"] == "cancelled"
 
     @patch("backend.api.routes.prompt_tuning.get_tuning_session_manager")
     def test_stop_completed_session(self, mock_get_mgr, app):
@@ -350,6 +350,91 @@ class TestStopSessionEndpoint:
 
         assert response.status_code == 200
         assert response.json()["status"] == "not_running"
+
+
+class TestListSessionsEndpoint:
+    """Tests for GET /api/tuning/sessions endpoint."""
+
+    @pytest.fixture
+    def app(self):
+        from fastapi import FastAPI
+        from backend.api.routes import prompt_tuning
+
+        app = FastAPI()
+        app.include_router(prompt_tuning.router, prefix="/api/tuning")
+        return app
+
+    @patch("backend.api.routes.prompt_tuning._load_session_with_refresh")
+    @patch("backend.api.routes.prompt_tuning.get_tuning_session_manager")
+    def test_list_sessions_refreshes_running_session(
+        self, mock_get_mgr, mock_refresh, app
+    ):
+        """Running session summary should use refreshed state before returning."""
+        from fastapi.testclient import TestClient
+
+        stale = TuningSession(
+            session_id="test-1",
+            status="running",
+            current_round=0,
+            overall_progress_percent=0.7,
+            config={"max_rounds": 100},
+            created_at="2026-02-23T13:45:31",
+            updated_at="2026-02-23T13:45:31",
+        )
+        refreshed = TuningSession(
+            session_id="test-1",
+            status="running",
+            current_round=11,
+            overall_progress_percent=12.3,
+            config={"max_rounds": 100},
+            created_at="2026-02-23T13:45:31",
+            updated_at="2026-02-23T13:55:31",
+        )
+
+        mock_mgr = MagicMock()
+        mock_mgr.list_all_sessions.return_value = [stale]
+        mock_get_mgr.return_value = mock_mgr
+        mock_refresh.return_value = refreshed
+
+        client = TestClient(app)
+        response = client.get("/api/tuning/sessions")
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["sessions"][0]["session_id"] == "test-1"
+        assert payload["sessions"][0]["current_round"] == 11
+        assert payload["sessions"][0]["overall_progress_percent"] == 12.3
+        mock_refresh.assert_called_once_with("test-1")
+
+    @patch("backend.api.routes.prompt_tuning._load_session_with_refresh")
+    @patch("backend.api.routes.prompt_tuning.get_tuning_session_manager")
+    def test_list_sessions_skips_refresh_for_completed(
+        self, mock_get_mgr, mock_refresh, app
+    ):
+        """Completed sessions should not trigger running-state refresh."""
+        from fastapi.testclient import TestClient
+
+        completed = TuningSession(
+            session_id="done-1",
+            status="completed",
+            current_round=9,
+            overall_progress_percent=100.0,
+            config={"max_rounds": 10},
+            created_at="2026-02-23T13:45:31",
+            updated_at="2026-02-23T13:57:31",
+        )
+        mock_mgr = MagicMock()
+        mock_mgr.list_all_sessions.return_value = [completed]
+        mock_get_mgr.return_value = mock_mgr
+
+        client = TestClient(app)
+        response = client.get("/api/tuning/sessions")
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["sessions"][0]["session_id"] == "done-1"
+        assert payload["sessions"][0]["current_round"] == 9
+        mock_refresh.assert_not_called()
 
 
 class TestHeartbeat:

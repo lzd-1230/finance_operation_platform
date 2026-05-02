@@ -144,6 +144,7 @@ const logs = ref([])
 
 const statusMap = {
   running: '运行中',
+  running_backtests: '运行中',
   completed: '已完成',
   failed: '失败',
   pending: '等待中',

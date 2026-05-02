@@ -14,7 +14,7 @@ import asyncio
 from typing import List, Dict, Optional
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import numpy as np
 import torch
 
@@ -97,20 +97,28 @@ class PortfolioTrainingRequest(BaseModel):
     # Portfolio settings: 0 = auto (min_stocks allows empty position, max_stocks = pool size)
     min_stocks: int = 0
     max_stocks: int = 0
+    max_stocks_upper_bound: int = 64
     initial_cash: float = 1000000.0
     num_episodes: int = 1000
+    num_steps_per_episode: int = 1000  # 每个 episode 的 step 数量
     pretrained_model_path: Optional[str] = None
     use_curriculum: bool = True
     variable_context: bool = False
+    weight_uncertainty: float = 0.1
+    uncertainty_threshold: float = 0.5
 
 
 class PortfolioScoringRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
     stock_codes: List[str]
     model_path: str
     seq_length: int = 10
 
 
 class PortfolioRecommendationRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
     stock_codes: List[str]
     model_path: str
     initial_cash: float = 1000000.0
@@ -118,6 +126,8 @@ class PortfolioRecommendationRequest(BaseModel):
 
 
 class PortfolioBacktestRequest(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
     stock_pool: List[StockPoolItem]
     model_path: str
     start_date: Optional[str] = None
@@ -155,6 +165,10 @@ class PortfolioScoreResponse(BaseModel):
     uncertainty: float
     composite_score: float
     rank: int
+    interpretation: str = ""
+    action_suggestion: str = ""
+    risk_level: str = "medium"
+    risk_note: str = ""
 
 
 class PortfolioRecommendationResponse(BaseModel):
@@ -163,6 +177,7 @@ class PortfolioRecommendationResponse(BaseModel):
     cash_weight: float
     confidence: float
     reasoning: str
+    detailed_reasoning: str = ""
 
 
 # ============ API Endpoints ============
@@ -194,13 +209,18 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
         if pool_size == 0:
             raise HTTPException(status_code=400, detail="股票池不能为空，请先添加股票")
 
-        config.portfolio.max_stocks = (
-            request.max_stocks if request.max_stocks > 0 else pool_size
+        # Full-universe portfolio policy: each step decides over the full stock pool.
+        config.portfolio.max_stocks = pool_size
+        config.portfolio.max_stocks_upper_bound = max(
+            request.max_stocks_upper_bound if request.max_stocks_upper_bound > 0 else 64,
+            pool_size
         )
         config.portfolio.min_stocks = request.min_stocks
         config.portfolio.initial_cash = request.initial_cash
         config.portfolio.use_curriculum = request.use_curriculum
         config.portfolio.variable_context = request.variable_context
+        config.portfolio.weight_uncertainty = request.weight_uncertainty
+        config.portfolio.uncertainty_threshold = request.uncertainty_threshold
 
         # Validate environment by creating a test instance
         try:
@@ -216,7 +236,17 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
         # Create session
         request_dict = {
             "num_episodes": request.num_episodes,
+            "num_steps_per_episode": request.num_steps_per_episode,
             "pretrained_model_path": request.pretrained_model_path,
+            # Explicitly pass portfolio config parameters
+            "initial_cash": request.initial_cash,
+            "min_stocks": request.min_stocks,
+            "max_stocks": config.portfolio.max_stocks,  # Use computed value
+            "max_stocks_upper_bound": config.portfolio.max_stocks_upper_bound,
+            "use_curriculum": request.use_curriculum,
+            "variable_context": request.variable_context,
+            "weight_uncertainty": request.weight_uncertainty,
+            "uncertainty_threshold": request.uncertainty_threshold,
         }
         session_id = manager.create_session(config, request_dict)
 
@@ -230,8 +260,11 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
                 ],
                 "min_stocks": config.portfolio.min_stocks,
                 "max_stocks": config.portfolio.max_stocks,
+                "max_stocks_upper_bound": config.portfolio.max_stocks_upper_bound,
                 "initial_cash": config.portfolio.initial_cash,
                 "use_curriculum": config.portfolio.use_curriculum,
+                "weight_uncertainty": config.portfolio.weight_uncertainty,
+                "uncertainty_threshold": config.portfolio.uncertainty_threshold,
             },
         )
 
@@ -291,7 +324,7 @@ async def get_training_status(session_id: str):
     """
     获取训练状态
     """
-    from portfolio.state_io import load_state
+    from portfolio.state_io import load_state, read_metrics_jsonl, STATE_DIR as PORT_STATE_DIR
 
     manager = get_portfolio_training_manager()
     status = manager.get_session_status(session_id)
@@ -299,10 +332,8 @@ async def get_training_status(session_id: str):
     if status is None:
         raise HTTPException(status_code=404, detail="Training session not found")
 
-    # Load episode_history from state file
-    state = load_state(session_id)
-    if state:
-        status["episode_history"] = state.get("episode_history", [])
+    # Load episode_history from JSONL sidecar (fast, avoids loading all metrics)
+    status["episode_history"] = read_metrics_jsonl(PORT_STATE_DIR, session_id, "episode_history")
 
     # Convert field names to match TrainingStatusResponse
     status["session_id"] = status.pop("id")
@@ -322,9 +353,17 @@ async def list_training_sessions():
     # Convert field names to match expected format
     converted_sessions = []
     for s in sessions:
-        s["session_id"] = s.pop("id")
-        s["episode"] = s.pop("current_episode")
-        converted_sessions.append(s)
+        # Create a copy to avoid modifying the original
+        s_copy = dict(s)
+        s_copy["session_id"] = s_copy.pop("id")
+        s_copy["episode"] = s_copy.pop("current_episode")
+
+        # Normalize status: if not 'completed', treat as 'running'
+        status = s_copy.get("status", "pending")
+        if status != "completed":
+            s_copy["status"] = "running"
+
+        converted_sessions.append(s_copy)
 
     return {"sessions": converted_sessions}
 
@@ -430,12 +469,17 @@ async def score_stocks(request: PortfolioScoringRequest):
     返回每只股票的 return_prob, uncertainty, composite_score
     """
     try:
+        import traceback
+        print(f"[Portfolio Score] Request received: model_path={request.model_path}")
         # Create or get scorer
         cache_key = f"{request.model_path}_{request.seq_length}"
         if cache_key not in _scorer_instances:
+            print(f"[Portfolio Score] Creating new scorer for {cache_key}")
             _scorer_instances[cache_key] = PortfolioStockScorer(
                 model_path=request.model_path, seq_length=request.seq_length
             )
+        else:
+            print(f"[Portfolio Score] Using cached scorer for {cache_key}")
 
         scorer = _scorer_instances[cache_key]
         results = scorer.score_stocks(request.stock_codes)
@@ -507,6 +551,53 @@ async def get_recommendation(request: PortfolioRecommendationRequest):
         reasoning = f"Top picks: {', '.join([s['stock_code'] for s in top_picks])}. "
         reasoning += f"Based on {request.risk_tolerance} risk tolerance with {cash_weight * 100:.0f}% cash buffer."
 
+        # Build detailed reasoning
+        detailed_parts = []
+        detailed_parts.append(f"【组合推荐说明】基于 {request.risk_tolerance} 风险偏好，推荐以下组合配置：")
+
+        # Stock-by-stock analysis
+        ranked = sorted(scores, key=lambda x: x["composite_score"], reverse=True)
+        for i, s in enumerate(ranked):
+            code = s["stock_code"]
+            score = s["composite_score"]
+            rp = s.get("return_prob", 0)
+            unc = s.get("uncertainty", 0)
+            suggestion = s.get("action_suggestion", "")
+            risk = s.get("risk_level", "medium")
+            w = weights.get(code, 0)
+            detailed_parts.append(
+                f"  {i+1}. {code}：综合评分 {score:.2f}，"
+                f"正收益概率 {rp:.1%}，不确定性 {unc:.1%}，"
+                f"建议权重 {w:.1%}，{suggestion}（风险等级：{risk}）"
+            )
+
+        # Weight allocation logic
+        detailed_parts.append(f"【权重分配逻辑】")
+        if total_score <= 0:
+            detailed_parts.append("  所有股票评分为负，采用等权配置以分散风险。")
+        else:
+            detailed_parts.append("  权重按综合评分等比分配，评分越高权重越大。")
+
+        # Cash buffer explanation
+        risk_map = {"low": "保守", "medium": "均衡", "high": "激进"}
+        detailed_parts.append(
+            f"【现金比例】{cash_weight * 100:.0f}%（{risk_map.get(request.risk_tolerance, '均衡')}策略），"
+            f"用于应对市场波动和把握新的投资机会。"
+        )
+
+        # Risk assessment
+        avg_unc = np.mean([s.get("uncertainty", 0) for s in scores])
+        high_risk_count = sum(1 for s in scores if s.get("risk_level") == "high")
+        detailed_parts.append(f"【风险评估】")
+        if avg_unc > 0.5:
+            detailed_parts.append("  整体不确定性较高，建议降低仓位或增加现金比例。")
+        elif high_risk_count > len(scores) // 2:
+            detailed_parts.append(f"  {high_risk_count}/{len(scores)} 只股票风险等级为高，组合整体波动性较大。")
+        else:
+            detailed_parts.append("  组合整体风险可控，可按推荐权重配置。")
+
+        detailed_reasoning = "\n".join(detailed_parts)
+
         # Calculate confidence (average of top 3 scores)
         confidence = (
             np.mean([s["composite_score"] for s in top_picks]) if top_picks else 0.5
@@ -518,6 +609,7 @@ async def get_recommendation(request: PortfolioRecommendationRequest):
             cash_weight=cash_weight,
             confidence=float(confidence),
             reasoning=reasoning,
+            detailed_reasoning=detailed_reasoning,
         )
 
     except HTTPException:
@@ -586,7 +678,7 @@ Traceback:
         ).to(device)
 
         if os.path.exists(request.model_path):
-            checkpoint = torch.load(request.model_path, map_location=device)
+            checkpoint = torch.load(request.model_path, map_location=device, weights_only=False)
             policy.load_state_dict(checkpoint["policy_state_dict"])
         else:
             raise HTTPException(
@@ -681,15 +773,36 @@ async def get_training_metrics(session_id: str):
     """
     获取训练指标历史（包含 episode_history 和 metrics_history）
     """
-    from portfolio.state_io import load_state
+    from portfolio.state_io import (
+        load_state, get_state_dir,
+        read_metrics_jsonl, STATE_DIR as PORT_STATE_DIR,
+    )
+    from pathlib import Path
 
-    state = load_state(session_id)
+    # Read metrics from JSONL sidecars and metadata from main file
+    def _load_metrics():
+        return {
+            "metrics_history": read_metrics_jsonl(PORT_STATE_DIR, session_id, "metrics_history"),
+            "episode_history": read_metrics_jsonl(PORT_STATE_DIR, session_id, "episode_history"),
+        }
+
+    sidecar_metrics = await asyncio.to_thread(_load_metrics)
+    state = await asyncio.to_thread(load_state, session_id, include_metrics=False)
 
     if state is None:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    metrics_history = state.get("metrics_history", [])
-    episode_history = state.get("episode_history", [])
+    metrics_history = sidecar_metrics["metrics_history"]
+    episode_history = sidecar_metrics["episode_history"]
+
+    # 动态检查详情文件是否存在，更新has_details标志
+    details_dir = get_state_dir() / "details" / session_id
+    for ep in episode_history:
+        if "has_details" not in ep or ep["has_details"] is None:
+            # 检查详情文件是否存在
+            episode_num = ep.get("episode", 0)
+            detail_file = details_dir / f"ep_{episode_num}.json"
+            ep["has_details"] = detail_file.exists()
 
     return {
         "session_id": session_id,
@@ -719,7 +832,7 @@ async def get_session_detail(session_id: str):
     if not state_file.exists():
         raise HTTPException(status_code=404, detail="Session not found")
 
-    state = load_state(session_id)
+    state = load_state(session_id, include_metrics=True)
     if state is None:
         raise HTTPException(
             status_code=503,
@@ -757,6 +870,127 @@ async def get_episode_detail(session_id: str, episode_num: int):
         )
 
 
+@router.delete("/sessions/failed")
+async def delete_failed_sessions():
+    """
+    一键删除所有非正常状态的训练会话（包括 failed, cancelled, stopped, stale）
+
+    注意：保留 completed（已完成）会话作为历史记录，不删除 running/pending（运行中）会话。
+
+    返回删除的会话数量和详情
+    """
+    from portfolio.state_io import get_state_dir, get_stop_signal_file, load_state, delete_state
+    import shutil
+
+    manager = get_portfolio_training_manager()
+    state_dir = get_state_dir()
+
+    # 获取所有会话
+    sessions = manager.list_sessions()
+
+    # 可删除的异常状态（不包括 completed）
+    deletable_statuses = {"failed", "cancelled", "stopped", "stale"}
+
+    # 筛选异常状态的会话
+    deletable_sessions = [
+        s for s in sessions
+        if s.get("status") in deletable_statuses
+    ]
+
+    print(f"[DEBUG] Total sessions: {len(sessions)}, Deletable: {len(deletable_sessions)}")
+    for s in deletable_sessions[:5]:
+        print(f"[DEBUG] Deletable session: id={s.get('id')}, status={s.get('status')}")
+
+    # 同时检查磁盘上的孤儿文件（不在内存中但有状态文件）
+    orphan_sessions = []
+    if state_dir.exists():
+        for json_file in state_dir.glob("*.json"):
+            # 跳过目录
+            if json_file.is_dir():
+                continue
+            session_id = json_file.stem
+            # 如果不在内存sessions中，检查是否为可删除的异常状态
+            # Note: s.get('id') not 'session_id' because to_dict() uses 'id'
+            session_ids_in_memory = {s.get('id') for s in sessions}
+            if session_id not in session_ids_in_memory:
+                try:
+                    orphan_state = load_state(session_id)
+                    if orphan_state and orphan_state.get("status") in deletable_statuses:
+                        orphan_sessions.append(orphan_state)
+                except Exception:
+                    # 损坏的状态文件也可以删除
+                    orphan_sessions.append({"session_id": session_id, "status": "unknown"})
+
+    all_deletable = deletable_sessions + orphan_sessions
+
+    if not all_deletable:
+        return {
+            "deleted_count": 0,
+            "deleted_sessions": [],
+            "message": "没有需要清理的异常会话"
+        }
+
+    deleted_sessions = []
+
+    for session in all_deletable:
+        session_id = session.get("session_id") or session.get("id")
+        if not session_id:
+            continue
+
+        try:
+            # 删除状态文件
+            delete_state(session_id)
+
+            # 删除相关文件
+            state_file = state_dir / f"{session_id}.json"
+            if state_file.exists():
+                state_file.unlink()
+
+            files_to_delete = [
+                state_dir / f"{session_id}_checkpoint.pth",
+                state_dir / f"{session_id}_best.pt",
+                get_stop_signal_file(state_dir, session_id),
+                state_dir / "logs" / f"{session_id}.log",
+            ]
+
+            for file_path in files_to_delete:
+                if file_path.exists():
+                    try:
+                        file_path.unlink()
+                    except Exception:
+                        pass
+
+            # 删除详情目录
+            details_dir = state_dir / "details" / session_id
+            if details_dir.exists() and details_dir.is_dir():
+                try:
+                    shutil.rmtree(details_dir)
+                except Exception:
+                    pass
+
+            # 从 manager 中移除（如果存在）
+            if session_id in manager.sessions:
+                del manager.sessions[session_id]
+
+            # 从 gateway 中注销
+            gateway = get_portfolio_gateway()
+            try:
+                gateway.unregister_session(session_id)
+            except Exception:
+                pass
+
+            deleted_sessions.append(session_id)
+
+        except Exception as e:
+            print(f"[Portfolio Delete Failed] Failed to delete session {session_id}: {e}")
+
+    return {
+        "deleted_count": len(deleted_sessions),
+        "deleted_sessions": deleted_sessions,
+        "message": f"已删除 {len(deleted_sessions)} 个异常会话（失败/取消/停止/僵尸）"
+    }
+
+
 @router.delete("/training/{session_id}")
 async def delete_session(session_id: str):
     """
@@ -766,13 +1000,36 @@ async def delete_session(session_id: str):
     1. 终态会话（completed, cancelled, failed, stale）
     2. 损坏的会话（状态文件无法读取）
     3. 孤儿会话（状态文件存在但不在内存中）
+    4. 僵尸会话（状态为 running 但进程已死亡）
 
-    运行中会话请先停止再删除。
+    真正运行中的会话请先停止再删除。
     """
     from portfolio.state_io import get_state_dir, get_stop_signal_file, load_state, delete_state
     from portfolio.state_io import read_json_with_retry
     import shutil
     import time
+    import platform
+    import subprocess
+
+    def is_process_alive(pid: int) -> bool:
+        """Check if a process with given PID is still alive."""
+        if pid is None or pid <= 0:
+            return False
+        try:
+            system = platform.system()
+            if system == "Windows":
+                result = subprocess.run(
+                    ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2
+                )
+                return str(pid) in result.stdout
+            else:
+                import psutil
+                return psutil.pid_exists(pid)
+        except Exception:
+            return False
 
     manager = get_portfolio_training_manager()
     state_dir = get_state_dir()
@@ -804,6 +1061,12 @@ async def delete_session(session_id: str):
             f"[Portfolio Delete] Warning: Failed to load state for {session_id}: {e}"
         )
 
+    # 如果 session 不在内存中，从 state_data 获取状态和 pid
+    if not session and state_data:
+        session_status = state_data.get("status")
+        pid = state_data.get("pid")
+        print(f"[Portfolio Delete] Loaded status from file: {session_status}, pid: {pid}")
+
     terminal_statuses = {"completed", "cancelled", "failed", "stopped", "stale"}
 
     # 状态不存在 -> 尝试删除孤儿文件
@@ -814,17 +1077,30 @@ async def delete_session(session_id: str):
             "message": "Session state not found (may already be deleted)",
         }
 
-    # 运行态保护：running/pending状态不允许直接删除
+    # 运行态保护：running/pending状态不允许直接删除，但要检测僵尸进程
     if session_status in {"running", "pending"}:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "SESSION_RUNNING",
-                "message": "会话正在运行，请先停止训练再删除",
-                "session_id": session_id,
-                "status": session_status,
-            },
-        )
+        # 检查进程是否真的活着
+        actual_pid = pid or (state_data.get("pid") if state_data else None)
+        if actual_pid and is_process_alive(actual_pid):
+            # 进程真的在运行，拒绝删除
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "SESSION_RUNNING",
+                    "message": "会话正在运行，请先停止训练再删除",
+                    "session_id": session_id,
+                    "status": session_status,
+                    "pid": actual_pid,
+                },
+            )
+        else:
+            # 僵尸进程：状态显示running但进程已死，允许删除
+            print(
+                f"[Portfolio Delete] Detected zombie session {session_id}: "
+                f"status={session_status}, pid={actual_pid} (dead)"
+            )
+            # 标记为僵尸会话，跳过后续的状态检查
+            session_status = "stale"  # 修改状态为终态，允许删除
 
     # 非终态也不允许删除（但如果状态无法确定，则允许删除）
     if session_status and session_status not in terminal_statuses:
@@ -901,9 +1177,28 @@ async def delete_session(session_id: str):
     except Exception as e:
         print(f"[Portfolio Delete] Failed to unregister from gateway: {e}")
 
-    if deleted_files:
-        return {"status": "deleted", "files": deleted_files}
+    # Check if we actually deleted something
+    # If session existed in memory, or we called delete_state, consider it a success
+    # (delete_state might return False if nothing to delete, but that's OK)
+    session_existed = session is not None or state_data is not None
+    removed_from_manager = session_id in manager.sessions
+
+    if removed_from_manager:
+        # Already removed above, so delete was successful
+        return {
+            "status": "deleted",
+            "files": deleted_files if deleted_files else [],
+            "message": f"Session {session_id} deleted successfully"
+        }
+    elif session_existed:
+        # Session existed but was not in manager (e.g., was cleaned up), still success
+        return {
+            "status": "deleted",
+            "files": deleted_files if deleted_files else [],
+            "message": f"Session {session_id} deleted successfully"
+        }
     else:
+        # Session never existed - return 404
         raise HTTPException(status_code=404, detail="Session not found")
 
 

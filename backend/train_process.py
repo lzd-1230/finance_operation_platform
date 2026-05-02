@@ -9,6 +9,8 @@ import json
 import time
 import argparse
 from typing import Callable, Optional
+import signal
+import atexit
 import numpy as np
 import torch
 from datetime import datetime
@@ -17,7 +19,14 @@ from pathlib import Path
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from core.config import SystemConfig, TrainingConfig, ModelConfig, EnvConfig, ReturnPredictionConfig
+from core.config import (
+    SystemConfig,
+    TrainingConfig,
+    ModelConfig,
+    EnvConfig,
+    RewardConfig,
+    ReturnPredictionConfig,
+)
 from core.state_space import ActionSpaceConfig
 from agents.ppo import PPOAgent
 from envs.stock_day_env import SingleStockDayEnv
@@ -27,39 +36,144 @@ from training.state_io import (
     atomic_write_json,
     read_json_with_retry,
     clear_stop_signal,
-    is_stop_requested
+    is_stop_requested,
+    METRICS_KEYS,
+    append_metrics_jsonl,
+    read_metrics_jsonl,
+    write_metrics_jsonl,
+    count_metrics_jsonl,
+    load_state_with_metrics,
 )
 from training.stage1_dataset_builder import build_stage1_supervised_pool
 
 
 STATE_DIR = Path("./training_state")
 
+# 用于在信号处理器中存储错误信息
+_training_error_info = {
+    "error_type": None,
+    "error_message": None,
+    "traceback": None,
+    "exit_code": None,
+    "session_id": None,
+    "state": None,
+}
+
+
+def _signal_handler(signum, frame):
+    """处理外部终止信号，尽可能保存训练状态"""
+    global _training_error_info
+
+    sig_name = signal.Signals(signum).name
+    error_msg = f"Training interrupted by signal: {sig_name} (signal {signum})"
+    print(f"[{_training_error_info.get('session_id', 'unknown')}] {error_msg}")
+
+    _training_error_info["error_type"] = "signal"
+    _training_error_info["error_message"] = error_msg
+    _training_error_info["exit_code"] = 128 + signum
+
+    # 尝试保存当前状态
+    try:
+        session_id = _training_error_info.get("session_id")
+        state = _training_error_info.get("state")
+        if session_id and state:
+            state["status"] = "failed"
+            state["error_message"] = error_msg
+            state["error_type"] = "signal"
+            state["exit_code"] = 128 + signum
+            state["end_time"] = datetime.now().isoformat()
+            update_state(session_id, state)
+            print(f"[{session_id}] State saved before signal termination")
+    except Exception as e:
+        print(f"Failed to save state on signal: {e}")
+
+    clear_stop_signal(STATE_DIR, _training_error_info.get("session_id", ""))
+    sys.exit(128 + signum)
+
+
+def _cleanup_handler():
+    """进程退出时的清理回调 - 用于捕获未被信号处理器捕获的异常退出"""
+    global _training_error_info
+
+    # 检查是否正常退出（status 已被设置为 completed）
+    state = _training_error_info.get("state")
+    if state and state.get("status") == "completed":
+        return
+
+    # 非正常退出，尝试保存状态
+    if _training_error_info.get("error_type") is not None:
+        try:
+            session_id = _training_error_info.get("session_id")
+            if session_id and state:
+                state["status"] = "failed"
+                state["error_message"] = _training_error_info.get(
+                    "error_message", "Unknown error"
+                )
+                state["error_type"] = _training_error_info.get("error_type")
+                state["exit_code"] = _training_error_info.get("exit_code")
+                state["end_time"] = datetime.now().isoformat()
+                update_state(session_id, state)
+                print(f"[{session_id}] State saved during cleanup")
+        except Exception as e:
+            print(f"Cleanup failed: {e}")
+
+
+atexit.register(_cleanup_handler)
+
+# Track how many metrics entries have been written to sidecar files,
+# so we only append new entries on each update_state() call.
+_metrics_written_count: dict = {}
+
 
 def update_state(session_id: str, state: dict):
-    """Update training state file, preserving stop_requested flag."""
+    """Update training state file, preserving stop_requested flag.
+
+    Metrics lists are appended to JSONL sidecar files; only metadata
+    (status, step, config, etc.) goes into the main JSON file.
+    """
+    global _metrics_written_count
     STATE_DIR.mkdir(exist_ok=True)
     state_file = STATE_DIR / f"{session_id}.json"
-    
-    # Preserve stop_requested flag from existing state
-    existing_state = read_json_with_retry(state_file, retries=2, delay_ms=20, context=session_id)
-    if existing_state and existing_state.get('stop_requested'):
-        state['stop_requested'] = True
-    
-    state['last_updated'] = datetime.now().isoformat()
-    atomic_write_json(state_file, state, indent=2)
+
+    # Preserve stop_requested flag from existing state (metadata-only read)
+    existing_state = read_json_with_retry(
+        state_file, retries=2, delay_ms=20, context=session_id
+    )
+    if existing_state and existing_state.get("stop_requested"):
+        state["stop_requested"] = True
+
+    state["last_updated"] = datetime.now().isoformat()
+
+    # Split: append new metrics to JSONL sidecars, write metadata to main file
+    metadata = {}
+    for key, value in state.items():
+        if key in METRICS_KEYS and isinstance(value, list):
+            prev = _metrics_written_count.get(key, 0)
+            new_entries = value[prev:]
+            if new_entries:
+                append_metrics_jsonl(STATE_DIR, session_id, key, new_entries)
+            _metrics_written_count[key] = len(value)
+        else:
+            metadata[key] = value
+
+    atomic_write_json(state_file, metadata, indent=2)
 
 
 def load_state(session_id: str) -> dict:
-    """Load training state from file."""
-    state_file = STATE_DIR / f"{session_id}.json"
-    return read_json_with_retry(state_file, retries=5, delay_ms=40, context=session_id)
+    """Load training state from file (metadata + metrics sidecars)."""
+    global _metrics_written_count
+    state = load_state_with_metrics(STATE_DIR, session_id, include_metrics=True)
+    if state is not None:
+        for key in METRICS_KEYS:
+            _metrics_written_count[key] = len(state.get(key, []))
+    return state
 
 
 def stop_requested(session_id: str, current_state: dict = None) -> bool:
     """Unified stop check: stop-signal file OR legacy state flag."""
     if is_stop_requested(STATE_DIR, session_id):
         return True
-    return bool(current_state and current_state.get('stop_requested'))
+    return bool(current_state and current_state.get("stop_requested"))
 
 
 def _set_stage1_sampling_state(
@@ -72,7 +186,7 @@ def _set_stage1_sampling_state(
     batch_size: int,
     collect_steps: int,
     max_collect_steps: int,
-    last_message: str
+    last_message: str,
 ):
     """Update stage1 sampling progress fields in the state dict."""
     target_batches = max(0, int(target_batches))
@@ -82,20 +196,22 @@ def _set_stage1_sampling_state(
     collected_samples = collected_batches * batch_size
     progress_percent = 0.0
     if target_batches > 0:
-        progress_percent = min(100.0, round(collected_batches / target_batches * 100.0, 1))
+        progress_percent = min(
+            100.0, round(collected_batches / target_batches * 100.0, 1)
+        )
 
-    state['stage1_sampling'] = {
-        'phase': phase,
-        'round': max(0, int(round_idx)),
-        'target_batches': target_batches,
-        'collected_batches': collected_batches,
-        'target_samples': target_samples,
-        'collected_samples': collected_samples,
-        'batch_size': batch_size,
-        'collect_steps': max(0, int(collect_steps)),
-        'max_collect_steps': max(0, int(max_collect_steps)),
-        'progress_percent': progress_percent,
-        'last_message': last_message
+    state["stage1_sampling"] = {
+        "phase": phase,
+        "round": max(0, int(round_idx)),
+        "target_batches": target_batches,
+        "collected_batches": collected_batches,
+        "target_samples": target_samples,
+        "collected_samples": collected_samples,
+        "batch_size": batch_size,
+        "collect_steps": max(0, int(collect_steps)),
+        "max_collect_steps": max(0, int(max_collect_steps)),
+        "progress_percent": progress_percent,
+        "last_message": last_message,
     }
 
 
@@ -108,7 +224,7 @@ def _make_stage1_sampling_progress_cb(
     target_batches: int,
     batch_size: int,
     emit_every_batches: int = 4,
-    emit_every_seconds: float = 1.0
+    emit_every_seconds: float = 1.0,
 ) -> Callable:
     """
     Build a throttled callback that writes stage1 sampling progress.
@@ -126,7 +242,7 @@ def _make_stage1_sampling_progress_cb(
         collect_steps: int,
         max_collect_steps: int,
         force: bool = False,
-        message: Optional[str] = None
+        message: Optional[str] = None,
     ):
         nonlocal last_emit_batch, last_emit_ts
 
@@ -147,7 +263,9 @@ def _make_stage1_sampling_progress_cb(
             return
 
         if not message:
-            phase_text = 'validation dataset' if phase == 'val_build' else 'training dataset'
+            phase_text = (
+                "validation dataset" if phase == "val_build" else "training dataset"
+            )
             message = (
                 f"Building Stage1 {phase_text}: "
                 f"{collected_batches}/{target_batches} batches"
@@ -162,7 +280,7 @@ def _make_stage1_sampling_progress_cb(
             batch_size=batch_size,
             collect_steps=collect_steps,
             max_collect_steps=max_collect_steps,
-            last_message=message
+            last_message=message,
         )
         update_state(session_id, state)
         last_emit_batch = collected_batches
@@ -171,10 +289,12 @@ def _make_stage1_sampling_progress_cb(
     return _callback
 
 
-def run_training(session_id: str, config_dict: dict, resume_from: str = None, resume: bool = False):
+def run_training(
+    session_id: str, config_dict: dict, resume_from: str = None, resume: bool = False
+):
     """
     Run training in this process.
-    
+
     Args:
         session_id: Unique session identifier
         config_dict: Configuration dictionary
@@ -184,37 +304,54 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
     print(f"[{session_id}] Starting training process...")
     # Clear stale stop signal at process bootstrap.
     clear_stop_signal(STATE_DIR, session_id)
-    
+
+    # 注册信号处理器
+    signal.signal(signal.SIGINT, _signal_handler)  # Ctrl+C
+    signal.signal(signal.SIGTERM, _signal_handler)  # kill 命令
+
     # For resume mode, load existing state first
     if resume:
         existing_state = load_state(session_id)
         if existing_state:
             print(f"[{session_id}] Resuming existing session, appending data...")
             state = existing_state
-            state['status'] = 'running'
-            state['pid'] = os.getpid()
-            state['config'] = config_dict  # Update with new config
-            # Keep existing metrics_history, episode_history, etc.
+            state["status"] = "running"
+            state["pid"] = os.getpid()
+            # Resume模式：使用前端传来的新配置（包括新的episode_num目标）
+            # 这样可以继续训练到新的episode数，而不是重复旧的episode_num
+            state["config"] = config_dict
+            # Clear stop_requested flag when resuming (CRITICAL: must clear both .stop file and state flag)
+            state["stop_requested"] = False
+            # Clear stale error status from previous failed run.
+            state["error_message"] = None
+            for key in ("error_type", "error_traceback", "exit_code"):
+                state.pop(key, None)
+            # Keep existing metrics_history, episode_history, current_episode, etc.
         else:
             print(f"[{session_id}] No existing state found, starting fresh...")
             resume = False  # Fall back to new session
-    
+
     if not resume:
         # Initialize fresh state
         state = {
-            'session_id': session_id,
-            'status': 'running',
-            'pid': os.getpid(),
-            'start_time': datetime.now().isoformat(),
-            'current_episode': 0,
-            'current_step': 0,
-            'total_reward': 0,
-            'config': config_dict,
-            'metrics_history': []
+            "session_id": session_id,
+            "status": "running",
+            "pid": os.getpid(),
+            "start_time": datetime.now().isoformat(),
+            "current_episode": 0,
+            "current_step": 0,
+            "total_reward": 0,
+            "config": config_dict,
+            "metrics_history": [],
         }
-    
+
     update_state(session_id, state)
-    
+
+    # 更新全局变量供信号处理器使用
+    global _training_error_info
+    _training_error_info["session_id"] = session_id
+    _training_error_info["state"] = state
+
     try:
         # For resume mode, try to get architecture from checkpoint first
         checkpoint_config = None
@@ -222,44 +359,60 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
             checkpoint_path = STATE_DIR / f"{session_id}_checkpoint.pth"
             if checkpoint_path.exists():
                 print(f"[{session_id}] Reading architecture from checkpoint...")
-                checkpoint_config = PPOAgent.load_config_from_checkpoint(str(checkpoint_path))
+                checkpoint_config = PPOAgent.load_config_from_checkpoint(
+                    str(checkpoint_path)
+                )
                 if checkpoint_config:
-                    print(f"[{session_id}] Checkpoint architecture: {checkpoint_config.get('architecture', 'unknown')}")
-        
+                    print(
+                        f"[{session_id}] Checkpoint architecture: {checkpoint_config.get('architecture', 'unknown')}"
+                    )
+
         # Merge configs: checkpoint config takes precedence for architecture in resume mode
         if resume and checkpoint_config:
             # Use checkpoint's architecture config
-            architecture = checkpoint_config.get('architecture', config_dict.get('architecture', 'lstm_base'))
-            hidden_dim = checkpoint_config.get('hidden_dim', config_dict.get('hidden_dim', 256))
-            n_heads = checkpoint_config.get('n_heads', config_dict.get('n_heads', 8))
-            d_ff = checkpoint_config.get('d_ff', config_dict.get('d_ff', 512))
-            e_layers = checkpoint_config.get('e_layers', config_dict.get('e_layers', 3))
-            residual_num_lstm = checkpoint_config.get('residual_num_lstm', config_dict.get('residual_num_lstm', 3))
-            residual_num_fc = checkpoint_config.get('residual_num_fc', config_dict.get('residual_num_fc', 3))
-            seq_length = checkpoint_config.get('seq_len', config_dict.get('seq_length', 10))
-            print(f"[{session_id}] Using checkpoint config: arch={architecture}, hidden={hidden_dim}, e_layers={e_layers}")
+            architecture = checkpoint_config.get(
+                "architecture", config_dict.get("architecture", "lstm_base")
+            )
+            hidden_dim = checkpoint_config.get(
+                "hidden_dim", config_dict.get("hidden_dim", 256)
+            )
+            n_heads = checkpoint_config.get("n_heads", config_dict.get("n_heads", 8))
+            d_ff = checkpoint_config.get("d_ff", config_dict.get("d_ff", 512))
+            e_layers = checkpoint_config.get("e_layers", config_dict.get("e_layers", 3))
+            residual_num_lstm = checkpoint_config.get(
+                "residual_num_lstm", config_dict.get("residual_num_lstm", 3)
+            )
+            residual_num_fc = checkpoint_config.get(
+                "residual_num_fc", config_dict.get("residual_num_fc", 3)
+            )
+            seq_length = checkpoint_config.get(
+                "seq_len", config_dict.get("seq_length", 10)
+            )
+            print(
+                f"[{session_id}] Using checkpoint config: arch={architecture}, hidden={hidden_dim}, e_layers={e_layers}"
+            )
         else:
-            architecture = config_dict.get('architecture', 'lstm_base')
-            hidden_dim = config_dict.get('hidden_dim', 256)
-            n_heads = config_dict.get('n_heads', 8)
-            d_ff = config_dict.get('d_ff', 512)
-            e_layers = config_dict.get('e_layers', 3)
-            residual_num_lstm = config_dict.get('residual_num_lstm', 3)
-            residual_num_fc = config_dict.get('residual_num_fc', 3)
-            seq_length = config_dict.get('seq_length', 10)
-        
+            architecture = config_dict.get("architecture", "lstm_base")
+            hidden_dim = config_dict.get("hidden_dim", 256)
+            n_heads = config_dict.get("n_heads", 8)
+            d_ff = config_dict.get("d_ff", 512)
+            e_layers = config_dict.get("e_layers", 3)
+            residual_num_lstm = config_dict.get("residual_num_lstm", 3)
+            residual_num_fc = config_dict.get("residual_num_fc", 3)
+            seq_length = config_dict.get("seq_length", 10)
+
         # Build config
         # Parse multi-stock configuration
-        stock_configs = config_dict.get('stock_configs', [])
+        stock_configs = config_dict.get("stock_configs", [])
         if stock_configs:
-            stock_list = [(s['code'], s.get('dataset', 'train')) for s in stock_configs]
+            stock_list = [(s["code"], s.get("dataset", "train")) for s in stock_configs]
         else:
             # Backward compatibility: use single stock_code
-            stock_code = config_dict.get('stock_code', '600019')
-            stock_list = [(stock_code, 'train')]
+            stock_code = config_dict.get("stock_code", "600019")
+            stock_list = [(stock_code, "train")]
 
         # Primary code for backward compatibility
-        primary_code = stock_list[0][0] if stock_list else '600019'
+        primary_code = stock_list[0][0] if stock_list else "600019"
 
         # Initialize stock source for name lookup
         try:
@@ -267,98 +420,117 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
             available_stocks = stock_source.list_available_stocks()
             stock_name_map = {}
             for s in available_stocks:
-                stock_name_map[s['code']] = s['name']
+                stock_name_map[s["code"]] = s["name"]
                 # Also map integer string version for robustness (e.g. "003848" -> "3848")
                 try:
-                    int_code = str(int(s['code']))
-                    if int_code != s['code']:
-                        stock_name_map[int_code] = s['name']
+                    int_code = str(int(s["code"]))
+                    if int_code != s["code"]:
+                        stock_name_map[int_code] = s["name"]
                 except:
                     pass
-            print(f"[{session_id}] Loaded {len(available_stocks)} stock names for lookup")
+            print(
+                f"[{session_id}] Loaded {len(available_stocks)} stock names for lookup"
+            )
         except Exception as e:
             print(f"[{session_id}] Failed to load stock names: {e}")
             stock_name_map = {}
 
         # Parse Return Prediction configuration
         # 始终创建配置对象,让默认值机制正常工作 (修复空字典判断错误)
-        return_pred_config_dict = config_dict.get('return_prediction', {})
+        return_pred_config_dict = config_dict.get("return_prediction", {})
         if not isinstance(return_pred_config_dict, dict):
             return_pred_config_dict = {}
         return_pred_config = ReturnPredictionConfig(
-            enabled=return_pred_config_dict.get('enabled', False),
-            horizons=tuple(return_pred_config_dict.get('horizons', [1, 5, 10])),
-            horizon_weights=tuple(return_pred_config_dict.get('horizon_weights', [0.5, 0.3, 0.2])),
-            loss_weight_initial=return_pred_config_dict.get('loss_weight_initial', 0.5),
-            loss_weight_final=return_pred_config_dict.get('loss_weight_final', 0.01),
-            aux_weight_min=return_pred_config_dict.get('aux_weight_min', 0.05),
-            apply_to=return_pred_config_dict.get('apply_to', 'actor'),
-            threshold_return=return_pred_config_dict.get('threshold_return', 0.05),
-            training_stage=return_pred_config_dict.get('training_stage', 'two_stage'),
-            stage1_steps=return_pred_config_dict.get('stage1_steps', 20000),
-            stage1_policy_coef=return_pred_config_dict.get('stage1_policy_coef', 0.0),
-            stage1_freeze_critic=return_pred_config_dict.get('stage1_freeze_critic', True),
-            stage1_batch_size=return_pred_config_dict.get('stage1_batch_size', 128),
-            stage1_dataset_batches=return_pred_config_dict.get('stage1_dataset_batches', 512),
-            stage1_steps_per_round=return_pred_config_dict.get('stage1_steps_per_round', 512),
-            stage1_eval_every_steps=return_pred_config_dict.get('stage1_eval_every_steps', 500),
-            stage1_val_dataset_batches=return_pred_config_dict.get('stage1_val_dataset_batches', 64),
-            aux_loss_type=return_pred_config_dict.get('aux_loss_type', 'focal'),
-            focal_gamma=return_pred_config_dict.get('focal_gamma', 2.0),
-            focal_alpha_mode=return_pred_config_dict.get('focal_alpha_mode', 'auto'),
-            focal_alpha=return_pred_config_dict.get('focal_alpha', 0.25)
+            enabled=return_pred_config_dict.get("enabled", False),
+            horizons=tuple(return_pred_config_dict.get("horizons", [1, 5, 10])),
+            horizon_weights=tuple(
+                return_pred_config_dict.get("horizon_weights", [0.5, 0.3, 0.2])
+            ),
+            loss_weight_initial=return_pred_config_dict.get("loss_weight_initial", 0.5),
+            loss_weight_final=return_pred_config_dict.get("loss_weight_final", 0.01),
+            aux_weight_min=return_pred_config_dict.get("aux_weight_min", 0.05),
+            apply_to=return_pred_config_dict.get("apply_to", "actor"),
+            threshold_return=return_pred_config_dict.get("threshold_return", 0.05),
+            training_stage=return_pred_config_dict.get("training_stage", "two_stage"),
+            stage1_steps=return_pred_config_dict.get("stage1_steps", 20000),
+            stage1_policy_coef=return_pred_config_dict.get("stage1_policy_coef", 0.0),
+            stage1_freeze_critic=return_pred_config_dict.get(
+                "stage1_freeze_critic", True
+            ),
+            stage1_batch_size=return_pred_config_dict.get("stage1_batch_size", 128),
+            stage1_dataset_batches=return_pred_config_dict.get(
+                "stage1_dataset_batches", 512
+            ),
+            stage1_steps_per_round=return_pred_config_dict.get(
+                "stage1_steps_per_round", 512
+            ),
+            stage1_eval_every_steps=return_pred_config_dict.get(
+                "stage1_eval_every_steps", 500
+            ),
+            stage1_val_dataset_batches=return_pred_config_dict.get(
+                "stage1_val_dataset_batches", 64
+            ),
+            aux_loss_type=return_pred_config_dict.get("aux_loss_type", "focal"),
+            focal_gamma=return_pred_config_dict.get("focal_gamma", 2.0),
+            focal_alpha_mode=return_pred_config_dict.get("focal_alpha_mode", "auto"),
+            focal_alpha=return_pred_config_dict.get("focal_alpha", 0.25),
         )
-        print(f"[{session_id}] Return Prediction config: enabled={return_pred_config.enabled}, "
-              f"horizons={return_pred_config.horizons}, threshold={return_pred_config.threshold_return}, "
-              f"stage={return_pred_config.training_stage}, loss={return_pred_config.aux_loss_type}")
+        print(
+            f"[{session_id}] Return Prediction config: enabled={return_pred_config.enabled}, "
+            f"horizons={return_pred_config.horizons}, threshold={return_pred_config.threshold_return}, "
+            f"stage={return_pred_config.training_stage}, loss={return_pred_config.aux_loss_type}"
+        )
 
         # Stage machine: auto switch stage1->stage2 only for two_stage mode.
         two_stage_enabled = (
-            return_pred_config.enabled and
-            str(return_pred_config.training_stage).lower() == 'two_stage'
+            return_pred_config.enabled
+            and str(return_pred_config.training_stage).lower() == "two_stage"
         )
         stage1_steps_limit = max(0, int(return_pred_config.stage1_steps))
-        default_stage = 'stage1' if two_stage_enabled else 'stage2'
+        default_stage = "stage1" if two_stage_enabled else "stage2"
 
         # Ensure state carries stage metadata and split histories (backward compatible).
-        state.setdefault('metrics_history', [])
-        state.setdefault('metrics_history_stage1', [])
-        state.setdefault('metrics_history_stage2', [])
-        state.setdefault('stage1_val_metrics_history', [])
-        state.setdefault('total_steps', 0)
-        state.setdefault('stage1_completed', False)
-        state.setdefault('stage_switch_step', None)
-        state.setdefault('current_stage', default_stage)
-        state.setdefault('stage1_train_steps_done', 0)
-        state.setdefault('stage1_round', 0)
-        state.setdefault('stage1_val_last_step', 0)
-        state.setdefault('stage1_val_dataset_meta', {})
-        state.setdefault('stage1_sampling', {
-            'phase': 'idle',
-            'round': 0,
-            'target_batches': 0,
-            'collected_batches': 0,
-            'target_samples': 0,
-            'collected_samples': 0,
-            'batch_size': 0,
-            'collect_steps': 0,
-            'max_collect_steps': 0,
-            'progress_percent': 0.0,
-            'last_message': 'Stage1 sampling idle'
-        })
+        state.setdefault("metrics_history", [])
+        state.setdefault("metrics_history_stage1", [])
+        state.setdefault("metrics_history_stage2", [])
+        state.setdefault("stage1_val_metrics_history", [])
+        state.setdefault("total_steps", 0)
+        state.setdefault("stage1_completed", False)
+        state.setdefault("stage_switch_step", None)
+        state.setdefault("current_stage", default_stage)
+        state.setdefault("stage1_train_steps_done", 0)
+        state.setdefault("stage1_round", 0)
+        state.setdefault("stage1_val_last_step", 0)
+        state.setdefault("stage1_val_dataset_meta", {})
+        state.setdefault(
+            "stage1_sampling",
+            {
+                "phase": "idle",
+                "round": 0,
+                "target_batches": 0,
+                "collected_batches": 0,
+                "target_samples": 0,
+                "collected_samples": 0,
+                "batch_size": 0,
+                "collect_steps": 0,
+                "max_collect_steps": 0,
+                "progress_percent": 0.0,
+                "last_message": "Stage1 sampling idle",
+            },
+        )
         if not two_stage_enabled:
-            state['current_stage'] = 'stage2'
-            state['stage1_completed'] = True
+            state["current_stage"] = "stage2"
+            state["stage1_completed"] = True
             _set_stage1_sampling_state(
                 state,
-                phase='idle',
-                round_idx=state.get('stage1_round', 0),
+                phase="idle",
+                round_idx=state.get("stage1_round", 0),
                 target_batches=0,
                 collected_batches=0,
                 batch_size=1,
                 collect_steps=0,
                 max_collect_steps=0,
-                last_message='Stage1 disabled (single-stage training)'
+                last_message="Stage1 disabled (single-stage training)",
             )
 
         print(
@@ -369,94 +541,114 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
 
         config = SystemConfig(
             training=TrainingConfig(
-                K_epochs=config_dict.get('K_epochs', 20),
-                eps_clip=config_dict.get('eps_clip', 0.2),
-                gamma=config_dict.get('gamma', 0.99),
-                lr_actor=float(config_dict.get('lr_actor', 0.0001)),
-                lr_critic=float(config_dict.get('lr_critic', 0.0001)),
-                update_num=config_dict.get('update_num', 100),
-                episode_num=config_dict.get('episode_num', 1),
-                step_num=config_dict.get('step_num', 6000),
-                use_per=config_dict.get('use_per', False),
-                per_batch_size=config_dict.get('per_batch_size', 256),
-
+                K_epochs=config_dict.get("K_epochs", 20),
+                eps_clip=config_dict.get("eps_clip", 0.2),
+                gamma=config_dict.get("gamma", 0.99),
+                lr_actor=float(config_dict.get("lr_actor", 0.0001)),
+                lr_critic=float(config_dict.get("lr_critic", 0.0001)),
+                update_num=config_dict.get("update_num", 100),
+                episode_num=config_dict.get("episode_num", 1),
+                step_num=config_dict.get("step_num", 6000),
+                use_per=config_dict.get("use_per", False),
+                per_batch_size=config_dict.get("per_batch_size", 256),
                 # Large Buffer Mode parameters
-                large_buffer_mode=config_dict.get('large_buffer_mode', False),
-                buffer_size=config_dict.get('buffer_size', 2048),
-                mini_batch_size=config_dict.get('mini_batch_size', 64),
-                use_gae=config_dict.get('use_gae', True),
-                gae_lambda=float(config_dict.get('gae_lambda', 0.95)),
-                normalize_advantage=config_dict.get('normalize_advantage', True),
-
+                large_buffer_mode=config_dict.get("large_buffer_mode", False),
+                buffer_size=config_dict.get("buffer_size", 2048),
+                mini_batch_size=config_dict.get("mini_batch_size", 64),
+                use_gae=config_dict.get("use_gae", True),
+                gae_lambda=float(config_dict.get("gae_lambda", 0.95)),
+                normalize_advantage=config_dict.get("normalize_advantage", True),
                 # MHV (Multi-Head Value) parameters
-                use_mhv=config_dict.get('use_mhv', True),
-                num_value_heads=config_dict.get('num_value_heads', 5),
-                value_head_weights=tuple(config_dict.get('value_head_weights', (1.0, 0.5, 5.0, 0.3, 1.0))),
-                mhv_head_names=tuple(config_dict.get('mhv_head_names', ("Return", "Risk", "Alpha", "Efficiency", "Cost")))
+                use_mhv=config_dict.get("use_mhv", True),
+                num_value_heads=config_dict.get("num_value_heads", 5),
+                value_head_weights=tuple(
+                    config_dict.get("value_head_weights", (1.0, 0.5, 5.0, 0.3, 1.0))
+                ),
+                mhv_head_names=tuple(
+                    config_dict.get(
+                        "mhv_head_names",
+                        ("Return", "Risk", "Alpha", "Efficiency", "Cost"),
+                    )
+                ),
             ),
             model=ModelConfig(
                 architecture=architecture,
                 hidden_dim=hidden_dim,
-                dropout=config_dict.get('dropout', config_dict.get('dropout_lstm', 0.2)),
+                dropout=config_dict.get(
+                    "dropout", config_dict.get("dropout_lstm", 0.2)
+                ),
                 residual_num_lstm=residual_num_lstm,
                 residual_num_fc=residual_num_fc,
                 n_heads=n_heads,
                 d_ff=d_ff,
-                e_layers=e_layers
+                e_layers=e_layers,
             ),
             env=EnvConfig(
                 stock_list=stock_list,  # Multi-stock support
-                code=primary_code,      # Backward compatibility
+                code=primary_code,  # Backward compatibility
                 seq_length=seq_length,
-                initial_balance=config_dict.get('initial_balance', 100000),
-                initial_stock_owned=config_dict.get('initial_stock_owned', 5000)
+                initial_balance=config_dict.get("initial_balance", 100000),
+                initial_stock_owned=config_dict.get("initial_stock_owned", 5000),
+            ),
+            reward=RewardConfig(
+                reward_mode=config_dict.get("reward_mode", "default"),
             ),
             return_prediction=return_pred_config,  # Pass Return Prediction config
-            train_mode=True
+            train_mode=True,
         )
-        
+
         # Set seq_len on model config for iTransformer
         config.model.seq_len = config.env.seq_length
+        print(
+            f"[{session_id}] Effective training config: "
+            f"large_buffer_mode={config.training.large_buffer_mode}, "
+            f"buffer_size={config.training.buffer_size}, "
+            f"mini_batch_size={config.training.mini_batch_size}, "
+            f"use_gae={config.training.use_gae}, "
+            f"gae_lambda={config.training.gae_lambda}"
+        )
 
         # Initialize environment (will read config.return_prediction internally)
         env = SingleStockDayEnv(config)
-        
+
         # Initialize agent with continuous action space
         state_dim = env.observation_space.shape[1]
-        
+
         agent = PPOAgent(
             state_dim=state_dim,
             training_config=config.training,
             model_config=config.model,
             continuous=True,  # Use continuous action space [-1, 1]
-            return_prediction_config=config.return_prediction  # Pass Return Prediction config
+            return_prediction_config=config.return_prediction,  # Pass Return Prediction config
         )
-        
+
         # Capture feature names from environment
-        if hasattr(env, 'df'):
+        if hasattr(env, "df"):
             feature_cols = env.df.columns.tolist()
             # Verify these matches what's used in _get_state
             # (Note: _load_data already dropped date/code columns)
             agent.feature_names = feature_cols
-            print(f"[{session_id}] Feature names captured ({len(feature_cols)}): {feature_cols}")
+            print(
+                f"[{session_id}] Feature names captured ({len(feature_cols)}): {feature_cols}"
+            )
 
         # Set policy for uncertainty estimation
         # This enables uncertainty-aware action adjustment during training
         env.set_policy_for_uncertainty(agent.policy_old, agent.device)
 
         # Initialize Dual-Layer Reward Function if enabled
-        use_dual_layer = config_dict.get('use_dual_layer', False)
+        use_dual_layer = config_dict.get("use_dual_layer", False)
         learnable_reward = None
         if use_dual_layer:
             print(f"[{session_id}] Dual-Layer Reward Optimization ENABLED")
             # Action dim: 1 for continuous (or number of features if vector?), 1 for discrete index
             # For PPO continuous, action is single scalar [-1, 1] usually, so dim=1
-            r_action_dim = 1 
+            r_action_dim = 1
             learnable_reward = LearnableRewardFunction(
                 state_dim=state_dim,
-                action_dim=r_action_dim, 
+                action_dim=r_action_dim,
                 device=agent.device,
-                args=argparse.Namespace(**config_dict) # Pass config as args
+                args=argparse.Namespace(**config_dict),  # Pass config as args
             )
         else:
             print(f"[{session_id}] Dual-Layer Reward Optimization DISABLED")
@@ -465,123 +657,156 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
         if resume_from and os.path.exists(resume_from):
             print(f"[{session_id}] Loading weights from: {resume_from}")
             agent.load(resume_from)
-            state['resume_from'] = resume_from
+            state["resume_from"] = resume_from
             # 检查是否有部分加载（特征维度不匹配）
-            if getattr(agent, '_partial_load_warning', False):
-                state['partial_weight_loaded'] = True
-                print(f"[{session_id}] WARNING: Resume checkpoint has incompatible feature dimensions, partial weights loaded.")
+            if getattr(agent, "_partial_load_warning", False):
+                state["partial_weight_loaded"] = True
+                print(
+                    f"[{session_id}] WARNING: Resume checkpoint has incompatible feature dimensions, partial weights loaded."
+                )
 
         # For resume mode, try multiple fallback paths to find saved model
         elif resume:
             model_loaded = False
+            print(f"[{session_id}] Resume mode: looking for saved model...")
+            print(f"[{session_id}]   model_path in state: {state.get('model_path')}")
 
             # 1. Try saved model_path from state
-            if state.get('model_path') and os.path.exists(state['model_path']):
-                print(f"[{session_id}] Loading saved model for resume: {state['model_path']}")
-                agent.load(state['model_path'])
+            if state.get("model_path") and os.path.exists(state["model_path"]):
+                print(
+                    f"[{session_id}] Loading saved model for resume: {state['model_path']}"
+                )
+                agent.load(state["model_path"])
                 model_loaded = True
-                if getattr(agent, '_partial_load_warning', False):
-                    state['partial_weight_loaded'] = True
+                if getattr(agent, "_partial_load_warning", False):
+                    state["partial_weight_loaded"] = True
 
             # 2. Try checkpoint in training_state directory
             if not model_loaded:
                 checkpoint_path = STATE_DIR / f"{session_id}_checkpoint.pth"
+                print(f"[{session_id}] Trying checkpoint: {checkpoint_path}, exists: {checkpoint_path.exists()}")
                 if checkpoint_path.exists():
-                    print(f"[{session_id}] Loading checkpoint from training_state: {checkpoint_path}")
+                    print(
+                        f"[{session_id}] Loading checkpoint from training_state: {checkpoint_path}"
+                    )
                     agent.load(str(checkpoint_path))
                     model_loaded = True
-                    if getattr(agent, '_partial_load_warning', False):
-                        state['partial_weight_loaded'] = True
+                    if getattr(agent, "_partial_load_warning", False):
+                        state["partial_weight_loaded"] = True
 
             # 3. Try checkpoint in model directory
             if not model_loaded:
                 model_dir = Path("./model")
                 model_checkpoint = model_dir / f"{session_id}_checkpoint.pth"
                 if model_checkpoint.exists():
-                    print(f"[{session_id}] Loading checkpoint from model dir: {model_checkpoint}")
+                    print(
+                        f"[{session_id}] Loading checkpoint from model dir: {model_checkpoint}"
+                    )
                     agent.load(str(model_checkpoint))
                     model_loaded = True
-                    if getattr(agent, '_partial_load_warning', False):
-                        state['partial_weight_loaded'] = True
+                    if getattr(agent, "_partial_load_warning", False):
+                        state["partial_weight_loaded"] = True
 
             if not model_loaded:
-                print(f"[{session_id}] WARNING: No saved model found for resume, starting with fresh weights")
-        
+                print(
+                    f"[{session_id}] WARNING: No saved model found for resume, starting with fresh weights"
+                )
+
         # Force update Learning Rates from config if resuming
         # (This overrides the potentially stale LR loaded from checkpoint optimizer state)
-        if resume and hasattr(agent, 'optimizer'):
+        if resume and hasattr(agent, "optimizer"):
             try:
                 # 1. Override Learning Rates
                 if len(agent.optimizer.param_groups) >= 2:
-                    agent.optimizer.param_groups[0]['lr'] = config.training.lr_actor
-                    agent.optimizer.param_groups[1]['lr'] = config.training.lr_critic
-                    print(f"[{session_id}] Overrode learning rates: Actor={config.training.lr_actor}, Critic={config.training.lr_critic}")
+                    agent.optimizer.param_groups[0]["lr"] = config.training.lr_actor
+                    agent.optimizer.param_groups[1]["lr"] = config.training.lr_critic
+                    print(
+                        f"[{session_id}] Overrode learning rates: Actor={config.training.lr_actor}, Critic={config.training.lr_critic}"
+                    )
                 elif len(agent.optimizer.param_groups) == 1:
-                    agent.optimizer.param_groups[0]['lr'] = config.training.lr_actor
-                    print(f"[{session_id}] Overrode single learning rate: {config.training.lr_actor}")
-                
+                    agent.optimizer.param_groups[0]["lr"] = config.training.lr_actor
+                    print(
+                        f"[{session_id}] Overrode single learning rate: {config.training.lr_actor}"
+                    )
+
                 # 2. Override Exploration Noise (log_std) if continuous
-                if getattr(agent, 'continuous', False):
+                if getattr(agent, "continuous", False):
                     # Access log_std from policy (ContinuousActorCritic)
                     # Path: agent.policy.log_std (Parameter)
-                    if hasattr(agent.policy, 'log_std'):
-                        target_log_std = getattr(config.model, 'init_log_std', -0.7)
+                    if hasattr(agent.policy, "log_std"):
+                        target_log_std = getattr(config.model, "init_log_std", -0.7)
                         with torch.no_grad():
                             # Only reset if we want to enforce the new config
                             # But since user specifically asked if it works, we should enforce it
                             # Reset to target value
                             agent.policy.log_std.fill_(target_log_std)
                             # Also update policy_old to match
-                            if hasattr(agent, 'policy_old') and hasattr(agent.policy_old, 'log_std'):
+                            if hasattr(agent, "policy_old") and hasattr(
+                                agent.policy_old, "log_std"
+                            ):
                                 agent.policy_old.log_std.fill_(target_log_std)
-                                
-                        print(f"[{session_id}] Overrode exploration noise: log_std set to {target_log_std} (std={np.exp(target_log_std):.4f})")
-                        
+
+                        print(
+                            f"[{session_id}] Overrode exploration noise: log_std set to {target_log_std} (std={np.exp(target_log_std):.4f})"
+                        )
+
             except Exception as e:
                 print(f"[{session_id}] Failed to override resume parameters: {e}")
-        
+
         # Check for checkpoint (for recovering interrupted training - new session)
         checkpoint_path = STATE_DIR / f"{session_id}_checkpoint.pth"
         if not resume and checkpoint_path.exists():
             print(f"[{session_id}] Loading checkpoint...")
             agent.load(str(checkpoint_path))
             # 检查是否有部分加载（特征维度不匹配）
-            if getattr(agent, '_partial_load_warning', False):
-                state['partial_weight_loaded'] = True
-                print(f"[{session_id}] WARNING: Checkpoint has incompatible feature dimensions, partial weights loaded.")
+            if getattr(agent, "_partial_load_warning", False):
+                state["partial_weight_loaded"] = True
+                print(
+                    f"[{session_id}] WARNING: Checkpoint has incompatible feature dimensions, partial weights loaded."
+                )
             prev_state = load_state(session_id)
             if prev_state:
-                state['current_episode'] = prev_state.get('current_episode', 0)
-                state['current_step'] = prev_state.get('current_step', 0)
-                state['total_reward'] = prev_state.get('total_reward', 0)
+                state["current_episode"] = prev_state.get("current_episode", 0)
+                state["current_step"] = prev_state.get("current_step", 0)
+                state["total_reward"] = prev_state.get("total_reward", 0)
 
         # ==================== Stage1: Pure classification training ====================
         if (
             two_stage_enabled
-            and state.get('current_stage') == 'stage1'
-            and not state.get('stage1_completed', False)
+            and state.get("current_stage") == "stage1"
+            and not state.get("stage1_completed", False)
         ):
             stage1_steps_limit = max(0, int(return_pred_config.stage1_steps))
             stage1_batch_size = max(1, int(return_pred_config.stage1_batch_size))
-            stage1_dataset_batches = max(1, int(return_pred_config.stage1_dataset_batches))
-            stage1_steps_per_round = max(1, int(return_pred_config.stage1_steps_per_round))
-            stage1_eval_every_steps = max(1, int(return_pred_config.stage1_eval_every_steps))
-            stage1_val_dataset_batches = max(1, int(return_pred_config.stage1_val_dataset_batches))
-            state['stage1_train_steps_done'] = int(state.get('stage1_train_steps_done', 0))
-            state['stage1_round'] = int(state.get('stage1_round', 0))
-            state['stage1_val_last_step'] = int(state.get('stage1_val_last_step', 0))
-            state['current_stage'] = 'stage1'
-            state['current_step'] = state['stage1_train_steps_done']
+            stage1_dataset_batches = max(
+                1, int(return_pred_config.stage1_dataset_batches)
+            )
+            stage1_steps_per_round = max(
+                1, int(return_pred_config.stage1_steps_per_round)
+            )
+            stage1_eval_every_steps = max(
+                1, int(return_pred_config.stage1_eval_every_steps)
+            )
+            stage1_val_dataset_batches = max(
+                1, int(return_pred_config.stage1_val_dataset_batches)
+            )
+            state["stage1_train_steps_done"] = int(
+                state.get("stage1_train_steps_done", 0)
+            )
+            state["stage1_round"] = int(state.get("stage1_round", 0))
+            state["stage1_val_last_step"] = int(state.get("stage1_val_last_step", 0))
+            state["current_stage"] = "stage1"
+            state["current_step"] = state["stage1_train_steps_done"]
             _set_stage1_sampling_state(
                 state,
-                phase='idle',
-                round_idx=state['stage1_round'],
+                phase="idle",
+                round_idx=state["stage1_round"],
                 target_batches=0,
                 collected_batches=0,
                 batch_size=stage1_batch_size,
                 collect_steps=0,
                 max_collect_steps=0,
-                last_message='Stage1 ready, waiting to build datasets'
+                last_message="Stage1 ready, waiting to build datasets",
             )
             update_state(session_id, state)
 
@@ -594,20 +819,20 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
 
             _set_stage1_sampling_state(
                 state,
-                phase='pool_build',
-                round_idx=state['stage1_round'],
+                phase="pool_build",
+                round_idx=state["stage1_round"],
                 target_batches=0,
                 collected_batches=0,
                 batch_size=stage1_batch_size,
                 collect_steps=0,
                 max_collect_steps=0,
-                last_message='Preparing Stage1 supervised sample pool'
+                last_message="Preparing Stage1 supervised sample pool",
             )
             update_state(session_id, state)
             stage1_pool = build_stage1_supervised_pool(
                 config=config,
                 return_pred_config=return_pred_config,
-                session_id=session_id
+                session_id=session_id,
             )
 
             # Build fixed validation batches once for stage1 convergence tracking.
@@ -616,86 +841,90 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                 val_progress_cb = _make_stage1_sampling_progress_cb(
                     session_id,
                     state,
-                    phase='val_build',
-                    round_idx=state['stage1_round'],
+                    phase="val_build",
+                    round_idx=state["stage1_round"],
                     target_batches=stage1_val_dataset_batches,
-                    batch_size=stage1_batch_size
+                    batch_size=stage1_batch_size,
                 )
                 val_batches = stage1_pool.sample_batches(
                     num_batches=stage1_val_dataset_batches,
                     batch_size=stage1_batch_size,
                     session_id=session_id,
-                    progress_cb=val_progress_cb
+                    progress_cb=val_progress_cb,
                 )
-                state['stage1_val_dataset_meta'] = {
-                    'batch_size': stage1_batch_size,
-                    'num_batches': stage1_val_dataset_batches,
-                    'eval_every_steps': stage1_eval_every_steps,
-                    'enabled': True
+                state["stage1_val_dataset_meta"] = {
+                    "batch_size": stage1_batch_size,
+                    "num_batches": stage1_val_dataset_batches,
+                    "eval_every_steps": stage1_eval_every_steps,
+                    "enabled": True,
                 }
                 _set_stage1_sampling_state(
                     state,
-                    phase='idle',
-                    round_idx=state['stage1_round'],
+                    phase="idle",
+                    round_idx=state["stage1_round"],
                     target_batches=stage1_val_dataset_batches,
                     collected_batches=stage1_val_dataset_batches,
                     batch_size=stage1_batch_size,
                     collect_steps=0,
                     max_collect_steps=0,
-                    last_message='Stage1 validation dataset ready'
+                    last_message="Stage1 validation dataset ready",
                 )
             except Exception as e:
-                print(f"[{session_id}] WARNING: Stage1 validation dataset build failed, disabled eval: {e}")
-                state['stage1_val_dataset_meta'] = {
-                    'batch_size': stage1_batch_size,
-                    'num_batches': stage1_val_dataset_batches,
-                    'eval_every_steps': stage1_eval_every_steps,
-                    'enabled': False,
-                    'error': str(e)
+                print(
+                    f"[{session_id}] WARNING: Stage1 validation dataset build failed, disabled eval: {e}"
+                )
+                state["stage1_val_dataset_meta"] = {
+                    "batch_size": stage1_batch_size,
+                    "num_batches": stage1_val_dataset_batches,
+                    "eval_every_steps": stage1_eval_every_steps,
+                    "enabled": False,
+                    "error": str(e),
                 }
                 _set_stage1_sampling_state(
                     state,
-                    phase='idle',
-                    round_idx=state['stage1_round'],
+                    phase="idle",
+                    round_idx=state["stage1_round"],
                     target_batches=stage1_val_dataset_batches,
                     collected_batches=0,
                     batch_size=stage1_batch_size,
                     collect_steps=0,
                     max_collect_steps=0,
-                    last_message=f"Stage1 validation dataset build failed: {e}"
+                    last_message=f"Stage1 validation dataset build failed: {e}",
                 )
             update_state(session_id, state)
 
-            while state['stage1_train_steps_done'] < stage1_steps_limit:
+            while state["stage1_train_steps_done"] < stage1_steps_limit:
                 current_state = load_state(session_id)
                 if stop_requested(session_id, current_state):
-                    print(f"[{session_id}] Stop requested during stage1, saving and exiting...")
+                    print(
+                        f"[{session_id}] Stop requested during stage1, saving and exiting..."
+                    )
                     agent.save(str(checkpoint_path))
-                    state['status'] = 'cancelled'
-                    state['end_time'] = datetime.now().isoformat()
+                    state["status"] = "cancelled"
+                    state["end_time"] = datetime.now().isoformat()
                     update_state(session_id, state)
                     clear_stop_signal(STATE_DIR, session_id)
                     return
 
-                state['stage1_round'] += 1
+                state["stage1_round"] += 1
                 train_progress_cb = _make_stage1_sampling_progress_cb(
                     session_id,
                     state,
-                    phase='train_build',
-                    round_idx=state['stage1_round'],
+                    phase="train_build",
+                    round_idx=state["stage1_round"],
                     target_batches=stage1_dataset_batches,
-                    batch_size=stage1_batch_size
+                    batch_size=stage1_batch_size,
                 )
                 batches = stage1_pool.sample_batches(
                     num_batches=stage1_dataset_batches,
                     batch_size=stage1_batch_size,
                     session_id=session_id,
-                    progress_cb=train_progress_cb
+                    progress_cb=train_progress_cb,
                 )
                 _set_stage1_sampling_state(
                     state,
-                    phase='idle',
-                    round_idx=state['stage1_round'],
+                    phase="idle",
+                    round_idx=state["stage1_round"],
                     target_batches=stage1_dataset_batches,
                     collected_batches=len(batches),
                     batch_size=stage1_batch_size,
@@ -704,82 +933,96 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                     last_message=(
                         f"Stage1 round {state['stage1_round']} dataset ready: "
                         f"{len(batches)}/{stage1_dataset_batches} batches"
-                    )
+                    ),
                 )
                 update_state(session_id, state)
 
-                remaining_steps = stage1_steps_limit - state['stage1_train_steps_done']
+                remaining_steps = stage1_steps_limit - state["stage1_train_steps_done"]
                 round_steps = min(stage1_steps_per_round, remaining_steps)
 
                 for i in range(round_steps):
                     batch = batches[i % len(batches)]
                     loss_info = agent.aux_train_batch_step(
-                        batch['states'],
-                        batch['targets'],
-                        batch['masks']
+                        batch["states"], batch["targets"], batch["masks"]
                     )
 
-                    state['stage1_train_steps_done'] += 1
-                    state['current_step'] = state['stage1_train_steps_done']
-                    state['total_steps'] = int(state.get('total_steps', 0)) + 1
+                    state["stage1_train_steps_done"] += 1
+                    state["current_step"] = state["stage1_train_steps_done"]
+                    state["total_steps"] = int(state.get("total_steps", 0)) + 1
 
                     metrics_entry = {
-                        'train_stage': 'stage1',
-                        'episode': state.get('current_episode', 0),
-                        'step': state['stage1_train_steps_done'],
-                        'total_steps': state.get('total_steps', 0),
-                        'total_loss': loss_info.get('total_loss', 0.0),
-                        'policy_loss': None,
-                        'value_loss': None,
-                        'entropy_loss': None,
-                        'return_pred_loss': loss_info.get('return_pred_loss', 0.0),
-                        'return_pred_stage': 1.0,
-                        'per_buffer_size': 0
+                        "train_stage": "stage1",
+                        "episode": state.get("current_episode", 0),
+                        "step": state["stage1_train_steps_done"],
+                        "total_steps": state.get("total_steps", 0),
+                        "total_loss": loss_info.get("total_loss", 0.0),
+                        "policy_loss": None,
+                        "value_loss": None,
+                        "entropy_loss": None,
+                        "return_pred_loss": loss_info.get("return_pred_loss", 0.0),
+                        "return_pred_stage": 1.0,
+                        "per_buffer_size": 0,
                     }
                     for key, value in loss_info.items():
-                        if key.startswith('return_pred_') and key not in metrics_entry:
+                        if key.startswith("return_pred_") and key not in metrics_entry:
                             metrics_entry[key] = value
 
-                    state.setdefault('metrics_history', []).append(metrics_entry)
-                    state.setdefault('metrics_history_stage1', []).append(metrics_entry)
+                    state.setdefault("metrics_history", []).append(metrics_entry)
+                    state.setdefault("metrics_history_stage1", []).append(metrics_entry)
 
                     # Periodic fixed validation-set evaluation (no gradient update).
                     should_eval = (
-                        state['stage1_train_steps_done'] % stage1_eval_every_steps == 0
-                        or state['stage1_train_steps_done'] == stage1_steps_limit
+                        state["stage1_train_steps_done"] % stage1_eval_every_steps == 0
+                        or state["stage1_train_steps_done"] == stage1_steps_limit
                     )
                     if should_eval and val_batches:
                         val_info = agent.aux_eval_on_batches(val_batches)
                         val_metrics_entry = {
-                            'train_stage': 'stage1_val',
-                            'episode': state.get('current_episode', 0),
-                            'step': state['stage1_train_steps_done'],
-                            'total_steps': state.get('total_steps', 0),
-                            'total_loss': val_info.get('total_loss', 0.0),
-                            'policy_loss': None,
-                            'value_loss': None,
-                            'entropy_loss': None,
-                            'return_pred_loss': val_info.get('return_pred_loss', 0.0),
-                            'return_pred_stage': 1.0,
-                            'per_buffer_size': 0,
-                            'eval_batch_count': int(val_info.get('eval_batch_count', 0))
+                            "train_stage": "stage1_val",
+                            "episode": state.get("current_episode", 0),
+                            "step": state["stage1_train_steps_done"],
+                            "total_steps": state.get("total_steps", 0),
+                            "total_loss": val_info.get("total_loss", 0.0),
+                            "policy_loss": None,
+                            "value_loss": None,
+                            "entropy_loss": None,
+                            "return_pred_loss": val_info.get("return_pred_loss", 0.0),
+                            "return_pred_stage": 1.0,
+                            "per_buffer_size": 0,
+                            "eval_batch_count": int(
+                                val_info.get("eval_batch_count", 0)
+                            ),
                         }
                         for key, value in val_info.items():
-                            if key.startswith('return_pred_') and key not in val_metrics_entry:
+                            if (
+                                key.startswith("return_pred_")
+                                and key not in val_metrics_entry
+                            ):
                                 val_metrics_entry[key] = value
 
-                        state.setdefault('stage1_val_metrics_history', []).append(val_metrics_entry)
-                        state['stage1_val_last_step'] = state['stage1_train_steps_done']
+                        state.setdefault("stage1_val_metrics_history", []).append(
+                            val_metrics_entry
+                        )
+                        state["stage1_val_last_step"] = state["stage1_train_steps_done"]
 
                         # CRITICAL FIX: Update current_step so Gateway detects the change
                         # Gateway only broadcasts when current_step changes
-                        state['current_step'] = state['stage1_train_steps_done']
+                        state["current_step"] = state["stage1_train_steps_done"]
 
-                    update_state(session_id, state)
+                    # Throttle state file writes: only every 100 steps (or on eval/validation)
+                    should_write_state = (
+                        state["stage1_train_steps_done"] % 100 == 0
+                        or state["stage1_train_steps_done"] == stage1_steps_limit
+                        or should_eval
+                    )
+                    if should_write_state:
+                        update_state(session_id, state)
 
             # Stage boundary: connect stage1->stage2 only through weight save/load.
             stage1_ckpt_path = STATE_DIR / f"{session_id}_stage1_checkpoint.pth"
-            print(f"[{session_id}] Stage1 complete, saving checkpoint to {stage1_ckpt_path}")
+            print(
+                f"[{session_id}] Stage1 complete, saving checkpoint to {stage1_ckpt_path}"
+            )
             agent.save(str(stage1_ckpt_path))
             agent.load(str(stage1_ckpt_path))
             agent.buffer.clear()
@@ -788,83 +1031,95 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
             # Hard decouple stage2 from auxiliary classification optimization.
             agent.use_return_prediction = False
 
-            state['current_stage'] = 'stage2'
-            state['stage1_completed'] = True
-            state['stage_switch_step'] = int(state.get('total_steps', 0))
-            state['stage1_model_path'] = str(stage1_ckpt_path)
-            state['stage2_aux_disabled'] = True
-            state['current_step'] = 0
+            state["current_stage"] = "stage2"
+            state["stage1_completed"] = True
+            state["stage_switch_step"] = int(state.get("total_steps", 0))
+            state["stage1_model_path"] = str(stage1_ckpt_path)
+            state["stage2_aux_disabled"] = True
+            state["current_step"] = 0
             _set_stage1_sampling_state(
                 state,
-                phase='idle',
-                round_idx=state.get('stage1_round', 0),
+                phase="idle",
+                round_idx=state.get("stage1_round", 0),
                 target_batches=0,
                 collected_batches=0,
                 batch_size=stage1_batch_size,
                 collect_steps=0,
                 max_collect_steps=0,
-                last_message='Stage1 completed, switched to RL stage'
+                last_message="Stage1 completed, switched to RL stage",
             )
             update_state(session_id, state)
             print(f"[{session_id}] Entered stage2 (RL).")
         # ======================================================================
-        
+
         # Training loop - for resume mode, add to existing episode count
         episode_num = config.training.episode_num
         step_num = config.training.step_num
         update_num = config.training.update_num
-        
+
         # Initialize episode history if not present
-        if 'episode_history' not in state:
-            state['episode_history'] = []
-        
+        if "episode_history" not in state:
+            state["episode_history"] = []
+
         # For resume, start from current_episode (which already has previous training data)
-        start_episode = state.get('current_episode', 0)
+        start_episode = state.get("current_episode", 0)
         end_episode = start_episode + episode_num  # Train additional episodes
 
         # === Log_std Annealing Configuration ===
         # Gradually reduce exploration noise in the last 20% of training
         # This helps bridge the gap between stochastic training and deterministic inference
         annealing_start_ratio = 0.8  # Start annealing at 80% of training
-        min_log_std = -2.0           # Final log_std value (std ≈ 0.14)
-        initial_log_std = getattr(config.model, 'init_log_std', -0.7)  # Initial log_std (std ≈ 0.5)
+        min_log_std = -2.0  # Final log_std value (std ≈ 0.14)
+        initial_log_std = getattr(
+            config.model, "init_log_std", -0.7
+        )  # Initial log_std (std ≈ 0.5)
 
         for episode in range(start_episode, end_episode):
             # === Log_std Annealing Logic ===
             # Only apply to continuous action space agents
-            if getattr(agent, 'continuous', False):
-                progress = (episode - start_episode) / max(1, end_episode - start_episode - 1)
+            if getattr(agent, "continuous", False):
+                progress = (episode - start_episode) / max(
+                    1, end_episode - start_episode - 1
+                )
 
                 if progress >= annealing_start_ratio:
                     # Linear annealing: from initial_log_std to min_log_std
-                    anneal_progress = (progress - annealing_start_ratio) / (1.0 - annealing_start_ratio)
-                    target_log_std = initial_log_std + anneal_progress * (min_log_std - initial_log_std)
+                    anneal_progress = (progress - annealing_start_ratio) / (
+                        1.0 - annealing_start_ratio
+                    )
+                    target_log_std = initial_log_std + anneal_progress * (
+                        min_log_std - initial_log_std
+                    )
 
                     # Update log_std parameter
-                    if hasattr(agent.policy, 'log_std'):
+                    if hasattr(agent.policy, "log_std"):
                         with torch.no_grad():
                             agent.policy.log_std.fill_(target_log_std)
-                            if hasattr(agent, 'policy_old') and hasattr(agent.policy_old, 'log_std'):
+                            if hasattr(agent, "policy_old") and hasattr(
+                                agent.policy_old, "log_std"
+                            ):
                                 agent.policy_old.log_std.fill_(target_log_std)
 
                         # Log every 10 episodes
                         if episode % 10 == 0:
-                            print(f"[{session_id}] Episode {episode} - Annealing log_std to {target_log_std:.3f} (std={np.exp(target_log_std):.3f})")
+                            print(
+                                f"[{session_id}] Episode {episode} - Annealing log_std to {target_log_std:.3f} (std={np.exp(target_log_std):.3f})"
+                            )
 
             obs, info = env.reset()
             episode_reward = 0
             episode_learned_reward = 0  # 新增：用于累加 learned_r (RL实际优化的目标)
             episode_losses = []
             final_asset = 0
-            
+
             # Episode statistics tracking
-            initial_asset = info.get('asset', config.env.initial_balance)
+            initial_asset = info.get("asset", config.env.initial_balance)
             peak_asset = initial_asset
             max_drawdown = 0.0
             buy_count = 0
             sell_count = 0
             hold_count = 0
-            
+
             # Reward component accumulators (based on Risk-Aware RL Paper)
             total_annualized_return = 0.0
             total_downside_penalty = 0.0
@@ -872,49 +1127,53 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
             total_treynor_ratio = 0.0
             total_transaction_penalty = 0.0
             total_invalid_penalty = 0.0
-            
+
             # Track actual position changes for accurate trade frequency
             # Initialize with the actual initial stock owned from reset info
-            initial_stock_from_reset = info.get('stock_owned', 0)
+            initial_stock_from_reset = info.get("stock_owned", 0)
             prev_stock_owned = None
             actual_trade_days = 0
-            
+
             # Detailed trajectory for this episode
             episode_trajectory = []
-            
-            # Log episode start info (including current stock for multi-stock training)
-            current_stock = info.get('current_stock', 'unknown')
-            current_dataset = info.get('current_dataset', 'train')
 
-            if info.get('random_init'):
-                print(f"[{session_id}] Episode {episode} - Stock: {current_stock} ({current_dataset}), "
-                      f"Balance={info['balance']:.0f}, Stock={info['stock_owned']}, StartDate={info['start_date']}")
-            
+            # Log episode start info (including current stock for multi-stock training)
+            current_stock = info.get("current_stock", "unknown")
+            current_dataset = info.get("current_dataset", "train")
+
+            if info.get("random_init"):
+                print(
+                    f"[{session_id}] Episode {episode} - Stock: {current_stock} ({current_dataset}), "
+                    f"Balance={info['balance']:.0f}, Stock={info['stock_owned']}, StartDate={info['start_date']}"
+                )
+
             for step in range(step_num):
                 # Check stop flag
                 current_state = load_state(session_id)
                 if stop_requested(session_id, current_state):
                     print(f"[{session_id}] Stop requested, saving and exiting...")
                     agent.save(str(checkpoint_path))
-                    state['status'] = 'cancelled'
-                    state['end_time'] = datetime.now().isoformat()
+                    state["status"] = "cancelled"
+                    state["end_time"] = datetime.now().isoformat()
                     update_state(session_id, state)
                     clear_stop_signal(STATE_DIR, session_id)
                     return
-                
+
                 # Get logprob and state_value before selecting action for PER
                 prev_obs = obs.copy() if isinstance(obs, np.ndarray) else obs
-                
+
                 # Select action (this also stores state, action, logprob in buffer)
                 if use_dual_layer:
                     action, dist_params = agent.select_action(obs, return_dist=True)
                 else:
                     action = agent.select_action(obs)
-                
+
                 # Count actions - handle both continuous [-1,1] and discrete [0-20]
                 if isinstance(action, float) or -1.0 <= action <= 1.0:
                     # Continuous action space
-                    if abs(action) < ActionSpaceConfig.HOLD_THRESHOLD:  # Dead zone = hold (matched with env)
+                    if (
+                        abs(action) < ActionSpaceConfig.HOLD_THRESHOLD
+                    ):  # Dead zone = hold (matched with env)
                         hold_count += 1
                     elif action > 0:
                         buy_count += 1
@@ -928,30 +1187,38 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                         buy_count += 1
                     else:
                         sell_count += 1
-                
+
                 # Get logprob and state_value from buffer for PER storage
                 if agent.use_per and len(agent.buffer.logprobs) > 0:
                     last_logprob_tensor = agent.buffer.logprobs[-1]
                     last_state_val_tensor = agent.buffer.state_values[-1]
-                    
+
                     # Handle different tensor shapes
-                    if hasattr(last_logprob_tensor, 'numel') and last_logprob_tensor.numel() == 1:
+                    if (
+                        hasattr(last_logprob_tensor, "numel")
+                        and last_logprob_tensor.numel() == 1
+                    ):
                         last_logprob = last_logprob_tensor.item()
-                    elif hasattr(last_logprob_tensor, 'item'):
+                    elif hasattr(last_logprob_tensor, "item"):
                         last_logprob = float(last_logprob_tensor.flatten()[0].item())
                     else:
                         last_logprob = float(last_logprob_tensor)
-                    
-                    if hasattr(last_state_val_tensor, 'numel') and last_state_val_tensor.numel() == 1:
+
+                    if (
+                        hasattr(last_state_val_tensor, "numel")
+                        and last_state_val_tensor.numel() == 1
+                    ):
                         last_state_val = last_state_val_tensor.item()
-                    elif hasattr(last_state_val_tensor, 'item'):
-                        last_state_val = float(last_state_val_tensor.flatten()[0].item())
+                    elif hasattr(last_state_val_tensor, "item"):
+                        last_state_val = float(
+                            last_state_val_tensor.flatten()[0].item()
+                        )
                     else:
                         last_state_val = float(last_state_val_tensor)
                 else:
                     last_logprob = 0.0
                     last_state_val = 0.0
-                
+
                 # Predict return classification probabilities (for episode detail visualization)
                 pred_prob_list = None
                 if return_pred_config.enabled:
@@ -960,33 +1227,47 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                             if isinstance(obs, torch.Tensor):
                                 obs_tensor = obs.to(agent.device)
                             else:
-                                obs_tensor = torch.tensor(obs, dtype=torch.float32, device=agent.device)
+                                obs_tensor = torch.tensor(
+                                    obs, dtype=torch.float32, device=agent.device
+                                )
                             if obs_tensor.dim() == 2:
                                 obs_tensor = obs_tensor.unsqueeze(0)
                             pred_logits = agent.policy.predict_returns(obs_tensor)
                             if pred_logits is not None:
                                 pred_probs = torch.sigmoid(pred_logits)
-                                pred_prob_list = pred_probs.squeeze(0).detach().cpu().numpy().tolist()
+                                pred_prob_list = (
+                                    pred_probs.squeeze(0)
+                                    .detach()
+                                    .cpu()
+                                    .numpy()
+                                    .tolist()
+                                )
                     except Exception as e:
                         if step % 200 == 0:
-                            print(f"[{session_id}] Return prediction failed at step {step}: {e}")
+                            print(
+                                f"[{session_id}] Return prediction failed at step {step}: {e}"
+                            )
 
                 # Step environment
                 next_obs, reward, done, truncated, step_info = env.step(action)
 
                 # Get reward vector for MHV if available
-                reward_vector = step_info.get('reward_vector', None)
+                reward_vector = step_info.get("reward_vector", None)
 
                 # Get return prediction targets if available
-                return_targets = step_info.get('return_targets', None)
-                return_masks = step_info.get('return_masks', None)
+                return_targets = step_info.get("return_targets", None)
+                return_masks = step_info.get("return_masks", None)
 
                 # 调试日志：每100步打印一次 return_targets 状态
                 if step % 100 == 0 and return_pred_config.enabled:
                     if return_targets is not None:
-                        print(f"[{session_id}] Step {step}: return_targets received, shape={return_targets.shape}, values={return_targets[:3] if len(return_targets) >= 3 else return_targets}")
+                        print(
+                            f"[{session_id}] Step {step}: return_targets received, shape={return_targets.shape}, values={return_targets[:3] if len(return_targets) >= 3 else return_targets}"
+                        )
                     else:
-                        print(f"[{session_id}] Step {step}: return_targets is None! Check env.return_pred_horizons")
+                        print(
+                            f"[{session_id}] Step {step}: return_targets is None! Check env.return_pred_horizons"
+                        )
 
                 # Store reward and done flag (for standard on-policy buffer)
                 # Pass all auxiliary data
@@ -995,10 +1276,10 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                     done,
                     reward_components=reward_vector,
                     return_targets=return_targets,
-                    return_masks=return_masks
+                    return_masks=return_masks,
                 )
-                state['total_steps'] = int(state.get('total_steps', 0)) + 1
-                
+                state["total_steps"] = int(state.get("total_steps", 0)) + 1
+
                 # Store in PER buffer as well
                 if agent.use_per:
                     agent.store_transition_per(
@@ -1008,34 +1289,45 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                         next_state=next_obs,
                         done=done,
                         logprob=last_logprob,
-                        state_value=last_state_val
+                        state_value=last_state_val,
                     )
-                
+
                 episode_reward += reward
-                final_asset = step_info.get('asset', 0)
-                
+                final_asset = step_info.get("asset", 0)
+
                 # Accumulate reward components (paper-based)
-                reward_components = step_info.get('reward_components', {})
-                total_annualized_return += reward_components.get('annualized_return', 0)
-                total_downside_penalty += reward_components.get('downside_penalty', 0)
-                total_differential_return += reward_components.get('differential_return', 0)
-                total_treynor_ratio += reward_components.get('treynor_ratio', 0)
-                total_transaction_penalty += reward_components.get('transaction_penalty', 0)
-                total_invalid_penalty += reward_components.get('invalid_penalty', 0)
-                
+                reward_components = step_info.get("reward_components", {})
+                total_annualized_return += reward_components.get("annualized_return", 0)
+                total_downside_penalty += reward_components.get("downside_penalty", 0)
+                total_differential_return += reward_components.get(
+                    "differential_return", 0
+                )
+                total_treynor_ratio += reward_components.get("treynor_ratio", 0)
+                total_transaction_penalty += reward_components.get(
+                    "transaction_penalty", 0
+                )
+                total_invalid_penalty += reward_components.get("invalid_penalty", 0)
+
                 # Track actual position changes (not just action type)
-                current_stock_owned = step_info.get('stock_owned', 0)
-                
+                current_stock_owned = step_info.get("stock_owned", 0)
+
                 # Calculate trade amount properly (diff between current and prev)
                 # If prev_stock_owned is None (first step), use initial stock from reset
-                prev_stock_val = prev_stock_owned if prev_stock_owned is not None else initial_stock_from_reset
+                prev_stock_val = (
+                    prev_stock_owned
+                    if prev_stock_owned is not None
+                    else initial_stock_from_reset
+                )
                 actual_trade_amount = int(abs(current_stock_owned - prev_stock_val))
 
-                if prev_stock_owned is not None and current_stock_owned != prev_stock_owned:
+                if (
+                    prev_stock_owned is not None
+                    and current_stock_owned != prev_stock_owned
+                ):
                     actual_trade_days += 1
 
                 prev_stock_owned = current_stock_owned
-                
+
                 # Track max drawdown
                 if final_asset > peak_asset:
                     peak_asset = final_asset
@@ -1043,38 +1335,51 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                     current_drawdown = (peak_asset - final_asset) / peak_asset
                     if current_drawdown > max_drawdown:
                         max_drawdown = current_drawdown
-                
+
                 # Collect step details for trajectory
                 # Use info['date'] if available, else derive/guess
                 trajectory_step = {
-                    'step': step,
-                    'date': str(step_info.get('date', f'Step-{step}')),
-                    'price': round(float(step_info.get('close_price', step_info.get('current_price', 0))), 2),
+                    "step": step,
+                    "date": str(step_info.get("date", f"Step-{step}")),
+                    "price": round(
+                        float(
+                            step_info.get(
+                                "close_price", step_info.get("current_price", 0)
+                            )
+                        ),
+                        2,
+                    ),
                     # Frontend expects 'action_value' for the numeric intensity
-                    'action_value': float(action) if isinstance(action, (int, float, np.number)) else [float(x) for x in action],
-                    'action_type': ActionSpaceConfig.get_action_type(float(action)) if isinstance(action, (float, np.number)) else 'hold',
+                    "action_value": float(action)
+                    if isinstance(action, (int, float, np.number))
+                    else [float(x) for x in action],
+                    "action_type": ActionSpaceConfig.get_action_type(float(action))
+                    if isinstance(action, (float, np.number))
+                    else "hold",
                     # Frontend expects 'trade_amount' for actual shares traded
-                    'trade_amount': actual_trade_amount,
-                    'balance': round(float(step_info.get('balance', 0)), 2),
-                    'stock_owned': int(step_info.get('stock_owned', 0)),
-                    'asset': round(float(final_asset), 2),
-                    'reward': round(float(reward), 4)
+                    "trade_amount": actual_trade_amount,
+                    "balance": round(float(step_info.get("balance", 0)), 2),
+                    "stock_owned": int(step_info.get("stock_owned", 0)),
+                    "asset": round(float(final_asset), 2),
+                    "reward": round(float(reward), 4),
                 }
 
                 # Attach return prediction details if available
                 if pred_prob_list is not None:
-                    trajectory_step['return_pred'] = [float(x) for x in pred_prob_list]
+                    trajectory_step["return_pred"] = [float(x) for x in pred_prob_list]
                 if return_targets is not None:
-                    trajectory_step['return_targets'] = [float(x) for x in return_targets]
+                    trajectory_step["return_targets"] = [
+                        float(x) for x in return_targets
+                    ]
                 if return_masks is not None:
-                    trajectory_step['return_masks'] = [float(x) for x in return_masks]
-                
+                    trajectory_step["return_masks"] = [float(x) for x in return_masks]
+
                 episode_trajectory.append(trajectory_step)
 
                 obs = next_obs
 
-                state['current_step'] = step
-                state['total_reward'] = episode_reward
+                state["current_step"] = step
+                state["total_reward"] = episode_reward
 
                 # 每50步更新一次状态文件，确保前端及时获取进度
                 if step % 50 == 0:
@@ -1114,108 +1419,127 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
                         # PER buffer storage happened at line 462
                         # This is harder to patch post-hoc cleanly given existing API.
                         # Ideally we should have passed learned_r to store_transition_per.
-                        pass # For now assume standard buffer is primary driver or accept Env Reward for PER priority (might be acceptable noise)
+                        pass  # For now assume standard buffer is primary driver or accept Env Reward for PER priority (might be acceptable noise)
 
                     # Store data for Reward Machine Optimization
                     # dist_params contains 'mu', 'log_prob'
                     learnable_reward.store_transition(
                         state=prev_obs,
                         action=action,
-                        reward=reward, # TRUE Env Reward (for outer loop target)
-                        log_probs=dist_params['log_prob'],
-                        mu=dist_params['mu']
+                        reward=reward,  # TRUE Env Reward (for outer loop target)
+                        log_probs=dist_params["log_prob"],
+                        mu=dist_params["mu"],
                     )
 
                     # Periodic Optimization of Reward Function
-                    reward_freq = config_dict.get('reward_frequency', 1024)
-                    global_step_count = state.get('total_steps', 0) + step # approx
+                    reward_freq = config_dict.get("reward_frequency", 1024)
+                    global_step_count = state.get("total_steps", 0) + step  # approx
                     if step % reward_freq == 0:
                         loss_info = learnable_reward.optimize_reward(agent)
                         # 存储到 state 供前端读取
-                        state['last_reward_loss'] = loss_info.get('reward_loss', 0)
-                        state['last_value_loss'] = loss_info.get('value_loss', 0)
-                        state['last_meta_loss'] = loss_info.get('meta_loss', 0)
+                        state["last_reward_loss"] = loss_info.get("reward_loss", 0)
+                        state["last_value_loss"] = loss_info.get("value_loss", 0)
+                        state["last_meta_loss"] = loss_info.get("meta_loss", 0)
 
                 # Update agent periodically
                 # Update agent periodically
                 if agent.should_update():
-                    current_stage = state.get('current_stage', 'stage2')
+                    current_stage = state.get("current_stage", "stage2")
                     loss_info = agent.perform_update(stage=current_stage)
 
-                    episode_losses.append(loss_info.get('total_loss', 0))
+                    episode_losses.append(loss_info.get("total_loss", 0))
 
                     # Build metrics entry with MHV head losses if available
                     metrics_entry = {
-                        'train_stage': current_stage,
-                        'episode': episode,
-                        'step': step,
-                        'total_steps': state.get('total_steps', 0),
-                        'total_loss': loss_info.get('total_loss', 0.0),
-                        'policy_loss': loss_info.get('policy_loss'),
-                        'value_loss': loss_info.get('value_loss'),
-                        'entropy_loss': loss_info.get('entropy_loss'),
-                        'return_pred_loss': loss_info.get('return_pred_loss'),
-                        'return_pred_stage': loss_info.get('return_pred_stage'),
-                        'per_buffer_size': loss_info.get('per_buffer_size', 0) if agent.use_per else 0
+                        "train_stage": current_stage,
+                        "episode": episode,
+                        "step": step,
+                        "total_steps": state.get("total_steps", 0),
+                        "total_loss": loss_info.get("total_loss", 0.0),
+                        "policy_loss": loss_info.get("policy_loss"),
+                        "value_loss": loss_info.get("value_loss"),
+                        "entropy_loss": loss_info.get("entropy_loss"),
+                        "return_pred_loss": loss_info.get("return_pred_loss"),
+                        "return_pred_stage": loss_info.get("return_pred_stage"),
+                        "per_buffer_size": loss_info.get("per_buffer_size", 0)
+                        if agent.use_per
+                        else 0,
+                        "approx_kl": loss_info.get("approx_kl"),
+                        "clip_fraction": loss_info.get("clip_fraction"),
+                        "explained_variance": loss_info.get("explained_variance"),
                     }
 
                     # Attach per-horizon classification metrics if available
                     for key, value in loss_info.items():
-                        if key.startswith('return_pred_') and key not in metrics_entry:
+                        if key.startswith("return_pred_") and key not in metrics_entry:
                             metrics_entry[key] = value
 
                     # Add MHV head losses if available
                     if agent.use_mhv:
                         for head_name in agent.mhv_head_names:
-                            key = f'head_loss_{head_name}'
+                            key = f"head_loss_{head_name}"
                             if key in loss_info:
                                 metrics_entry[key] = loss_info[key]
 
-                    state['metrics_history'].append(metrics_entry)
-                    if current_stage == 'stage1':
-                        state.setdefault('metrics_history_stage1', []).append(metrics_entry)
+                    state["metrics_history"].append(metrics_entry)
+                    if current_stage == "stage1":
+                        state.setdefault("metrics_history_stage1", []).append(
+                            metrics_entry
+                        )
                     else:
-                        state.setdefault('metrics_history_stage2', []).append(metrics_entry)
-                    
+                        state.setdefault("metrics_history_stage2", []).append(
+                            metrics_entry
+                        )
+
                     # Save state and checkpoint
                     update_state(session_id, state)
                     agent.save(str(checkpoint_path))
-                    
-                    print(f"[{session_id}] Episode {episode}, Step {step}, "
-                          f"Reward: {episode_reward:.2f}, Asset: {final_asset:.2f}"
-                          + (f", PER: {loss_info.get('per_buffer_size', 0)}" if agent.use_per else ""))
-                    
+
+                    print(
+                        f"[{session_id}] Episode {episode}, Step {step}, "
+                        f"Reward: {episode_reward:.2f}, Asset: {final_asset:.2f}"
+                        + (
+                            f", PER: {loss_info.get('per_buffer_size', 0)}"
+                            if agent.use_per
+                            else ""
+                        )
+                    )
+
                     # Check stop flag after update (for responsiveness)
                     current_state = load_state(session_id)
                     if stop_requested(session_id, current_state):
-                        print(f"[{session_id}] Stop requested after update, saving and exiting...")
-                        state['status'] = 'cancelled'
-                        state['end_time'] = datetime.now().isoformat()
+                        print(
+                            f"[{session_id}] Stop requested after update, saving and exiting..."
+                        )
+                        state["status"] = "cancelled"
+                        state["end_time"] = datetime.now().isoformat()
                         update_state(session_id, state)
                         clear_stop_signal(STATE_DIR, session_id)
                         return
-                
+
                 if done:
                     if use_dual_layer:
-                         learnable_reward.finish_episode()
+                        learnable_reward.finish_episode()
                     break
-            
+
             # Record episode summary with detailed statistics
-            avg_loss = sum(episode_losses) / len(episode_losses) if episode_losses else 0
+            avg_loss = (
+                sum(episode_losses) / len(episode_losses) if episode_losses else 0
+            )
             total_actions = step + 1
             trade_count = buy_count + sell_count
-            
+
             # Check if this is a "Best/Worst Reward" episode (突破上下限)
             is_best_reward = False
             is_worst_reward = False
-            best_reward_so_far = -float('inf')
-            worst_reward_so_far = float('inf')
+            best_reward_so_far = -float("inf")
+            worst_reward_so_far = float("inf")
             # Iterate existing history to find max and min reward
-            for h in state.get('episode_history', []):
-                if h['total_reward'] > best_reward_so_far:
-                    best_reward_so_far = h['total_reward']
-                if h['total_reward'] < worst_reward_so_far:
-                    worst_reward_so_far = h['total_reward']
+            for h in state.get("episode_history", []):
+                if h["total_reward"] > best_reward_so_far:
+                    best_reward_so_far = h["total_reward"]
+                if h["total_reward"] < worst_reward_so_far:
+                    worst_reward_so_far = h["total_reward"]
 
             if episode_reward > best_reward_so_far:
                 is_best_reward = True
@@ -1231,112 +1555,156 @@ def run_training(session_id: str, config_dict: dict, resume_from: str = None, re
 
                     details_file = details_dir / f"ep_{episode}.json"
 
-                    with open(details_file, 'w', encoding='utf-8') as f:
-                        json.dump({
-                            'episode': episode,
-                            'stock_code': current_stock,
-                            'stock_name': stock_name_map.get(str(current_stock), str(current_stock)),
-                            'dataset_type': current_dataset,
-                            'total_reward': round(float(episode_reward), 4),
-                            'return_pred_horizons': list(return_pred_config.horizons) if return_pred_config.enabled else [],
-                            'return_pred_threshold': return_pred_config.threshold_return if return_pred_config.enabled else None,
-                            'steps': episode_trajectory
-                        }, f, ensure_ascii=False)
+                    with open(details_file, "w", encoding="utf-8") as f:
+                        json.dump(
+                            {
+                                "episode": episode,
+                                "stock_code": current_stock,
+                                "stock_name": stock_name_map.get(
+                                    str(current_stock), str(current_stock)
+                                ),
+                                "dataset_type": current_dataset,
+                                "total_reward": round(float(episode_reward), 4),
+                                "return_pred_horizons": list(
+                                    return_pred_config.horizons
+                                )
+                                if return_pred_config.enabled
+                                else [],
+                                "return_pred_threshold": return_pred_config.threshold_return
+                                if return_pred_config.enabled
+                                else None,
+                                "steps": episode_trajectory,
+                            },
+                            f,
+                            ensure_ascii=False,
+                        )
 
-                    print(f"[{session_id}] 保存异常episode: episode={episode}, reward={episode_reward:.4f}, 类型={'最佳' if is_best_reward else '最差' if is_worst_reward else '定期'}")
+                    print(
+                        f"[{session_id}] 保存异常episode: episode={episode}, reward={episode_reward:.4f}, 类型={'最佳' if is_best_reward else '最差' if is_worst_reward else '定期'}"
+                    )
 
                 except Exception as e:
                     print(f"[{session_id}] Failed to save episode details: {e}")
 
             # 确定用于 total_reward 的值
             # Dual-Layer 模式下使用 learned_r 累加值，否则使用环境奖励
-            display_total_reward = episode_learned_reward if use_dual_layer else episode_reward
+            display_total_reward = (
+                episode_learned_reward if use_dual_layer else episode_reward
+            )
 
-            state['episode_history'].append({
-                'episode': episode,
-                'train_stage': state.get('current_stage', 'stage2'),
-                'stock_code': current_stock,       # Track which stock was used
-                'stock_name': stock_name_map.get(str(current_stock), str(current_stock)),
-                'dataset_type': current_dataset,   # Track which dataset was used
-                'total_reward': display_total_reward,  # RL 实际优化的目标奖励
-                'final_asset': final_asset,
-                'avg_loss': avg_loss,
-                'steps': total_actions,
-                'max_drawdown': round(max_drawdown * 100, 2),  # As percentage
-                'trade_frequency': round(actual_trade_days / total_actions * 100, 2),  # Actual position changes
-                'action_trade_ratio': round(trade_count / total_actions * 100, 2),  # Buy/sell action ratio
-                'action_distribution': {
-                    'hold': hold_count,
-                    'buy': buy_count,
-                    'sell': sell_count
-                },
-                'reward_breakdown': {
-                    'annualized_return': round(total_annualized_return, 2),
-                    'downside_penalty': round(total_downside_penalty, 2),
-                    'differential_return': round(total_differential_return, 2),
-                    'treynor_ratio': round(total_treynor_ratio, 2),
-                    'transaction_penalty': round(total_transaction_penalty, 2),
-                    'invalid_penalty': round(total_invalid_penalty, 2)
-                },
-                'has_details': (is_best_reward or is_worst_reward or episode % 10 == 0),  # Flag for frontend
-                # === Dual-Layer 相关信息（条件性添加） ===
-                **((
-                    {
-                        'dual_layer_info': {
-                            'is_dual_layer': True,
-                            'learned_reward_total': round(episode_learned_reward, 4),
-                            'env_reward_total': round(episode_reward, 4),
-                            'reward_diff': round(episode_learned_reward - episode_reward, 4),
-                            'reward_function_loss': state.get('last_reward_loss', 0),
-                            'value_function_loss': state.get('last_value_loss', 0),
-                            'meta_gradient_loss': state.get('last_meta_loss', 0)
+            state["episode_history"].append(
+                {
+                    "episode": episode,
+                    "train_stage": state.get("current_stage", "stage2"),
+                    "stock_code": current_stock,  # Track which stock was used
+                    "stock_name": stock_name_map.get(
+                        str(current_stock), str(current_stock)
+                    ),
+                    "dataset_type": current_dataset,  # Track which dataset was used
+                    "total_reward": display_total_reward,  # RL 实际优化的目标奖励
+                    "final_asset": final_asset,
+                    "avg_loss": avg_loss,
+                    "steps": total_actions,
+                    "max_drawdown": round(max_drawdown * 100, 2),  # As percentage
+                    "trade_frequency": round(
+                        actual_trade_days / total_actions * 100, 2
+                    ),  # Actual position changes
+                    "action_trade_ratio": round(
+                        trade_count / total_actions * 100, 2
+                    ),  # Buy/sell action ratio
+                    "action_distribution": {
+                        "hold": hold_count,
+                        "buy": buy_count,
+                        "sell": sell_count,
+                    },
+                    "reward_breakdown": {
+                        "annualized_return": round(total_annualized_return, 2),
+                        "downside_penalty": round(total_downside_penalty, 2),
+                        "differential_return": round(total_differential_return, 2),
+                        "treynor_ratio": round(total_treynor_ratio, 2),
+                        "transaction_penalty": round(total_transaction_penalty, 2),
+                        "invalid_penalty": round(total_invalid_penalty, 2),
+                    },
+                    "has_details": (
+                        is_best_reward or is_worst_reward or episode % 10 == 0
+                    ),  # Flag for frontend
+                    # === Dual-Layer 相关信息（条件性添加） ===
+                    **(
+                        {
+                            "dual_layer_info": {
+                                "is_dual_layer": True,
+                                "learned_reward_total": round(
+                                    episode_learned_reward, 4
+                                ),
+                                "env_reward_total": round(episode_reward, 4),
+                                "reward_diff": round(
+                                    episode_learned_reward - episode_reward, 4
+                                ),
+                                "reward_function_loss": state.get(
+                                    "last_reward_loss", 0
+                                ),
+                                "value_function_loss": state.get("last_value_loss", 0),
+                                "meta_gradient_loss": state.get("last_meta_loss", 0),
+                            }
                         }
-                    } if use_dual_layer else {})
-                )
-            })
-            
-            state['current_episode'] = episode + 1
+                        if use_dual_layer
+                        else {}
+                    ),
+                }
+            )
+
+            state["current_episode"] = episode + 1
             update_state(session_id, state)
-        
+
         # Training completed
         model_path = f"./model/PPO_{config.get_env_name()}_{episode_num}.pth"
         os.makedirs(os.path.dirname(model_path), exist_ok=True)
         agent.save(model_path)
-        
-        state['status'] = 'completed'
-        state['end_time'] = datetime.now().isoformat()
-        state['model_path'] = model_path
+
+        state["status"] = "completed"
+        state["end_time"] = datetime.now().isoformat()
+        state["model_path"] = model_path
         update_state(session_id, state)
         clear_stop_signal(STATE_DIR, session_id)
-        
+
         print(f"[{session_id}] Training completed! Model saved to {model_path}")
-        
+
     except Exception as e:
         import traceback
+
         error_msg = str(e)
         full_traceback = traceback.format_exc()
         print(f"[{session_id}] Training failed: {error_msg}")
         print(full_traceback)
-        
-        state['status'] = 'failed'
-        state['error_message'] = f"{error_msg}\n\nTraceback:\n{full_traceback}"
-        state['end_time'] = datetime.now().isoformat()
+
+        state["status"] = "failed"
+        state["error_message"] = f"{error_msg}\n\nTraceback:\n{full_traceback}"
+        state["error_type"] = "exception"
+        state["error_traceback"] = full_traceback
+        state["exit_code"] = 1
+        state["end_time"] = datetime.now().isoformat()
         update_state(session_id, state)
         clear_stop_signal(STATE_DIR, session_id)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Run training process')
-    parser.add_argument('--session-id', required=True, help='Session ID')
-    parser.add_argument('--config', required=True, help='JSON config string')
-    parser.add_argument('--resume-from', default=None, help='Path to model to resume from')
-    parser.add_argument('--resume', action='store_true', help='Resume training in same session')
-    
+    parser = argparse.ArgumentParser(description="Run training process")
+    parser.add_argument("--session-id", required=True, help="Session ID")
+    parser.add_argument("--config", required=True, help="JSON config string")
+    parser.add_argument(
+        "--resume-from", default=None, help="Path to model to resume from"
+    )
+    parser.add_argument(
+        "--resume", action="store_true", help="Resume training in same session"
+    )
+
     args = parser.parse_args()
-    
+
     config_dict = json.loads(args.config)
-    run_training(args.session_id, config_dict, resume_from=args.resume_from, resume=args.resume)
+    run_training(
+        args.session_id, config_dict, resume_from=args.resume_from, resume=args.resume
+    )
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

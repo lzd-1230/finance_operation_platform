@@ -40,6 +40,8 @@ class PortfolioTrainingStatus(Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    STOPPED = "stopped"
+    STALE = "stale"  # Zombie session (process died but state shows running)
 
 
 def is_process_running(pid: int) -> bool:
@@ -149,8 +151,8 @@ class PortfolioTrainingSession:
         }
 
     def update_from_state_file(self):
-        """Update session from state file."""
-        state = load_state(self.id)
+        """Update session from state file (metadata only, skips metrics)."""
+        state = load_state(self.id, include_metrics=False)
         if state:
             self.status = PortfolioTrainingStatus(state.get('status', 'pending'))
             self.current_episode = state.get('episode', 0)
@@ -181,6 +183,86 @@ class PortfolioTrainingSession:
                         self.end_time = datetime.fromtimestamp(state['end_time'])
                 except:
                     pass
+
+            # Check if process is still alive for running sessions
+            if self.status == PortfolioTrainingStatus.RUNNING:
+                pid = self.pid or state.get('pid')
+                if pid:
+                    is_alive = self._check_process_alive(pid)
+                    if not is_alive:
+                        # Process died unexpectedly, mark as failed
+                        self.status = PortfolioTrainingStatus.FAILED
+                        self.error_message = "Training process died unexpectedly"
+                        # Also update the state file
+                        self._update_state_status(PortfolioTrainingStatus.FAILED, "Training process died unexpectedly")
+                else:
+                    # No PID - check if state hasn't been updated for a long time (stale detection)
+                    # If last_updated is more than 10 minutes ago, mark as stale (increased from 5 minutes)
+                    import time
+                    last_updated = state.get('last_updated', 0)
+                    if last_updated > 0 and (time.time() - last_updated) > 600:  # 10 minutes
+                        # State file hasn't been updated for 10+ minutes, likely a zombie session
+                        self.status = PortfolioTrainingStatus.STALE
+                        self.error_message = "Session appears to be stale (no updates for 10+ minutes)"
+                        # Also update the state file
+                        self._update_state_status(PortfolioTrainingStatus.STALE, "Session appears to be stale")
+                    elif state.get('status') == 'running':
+                        # Still running but recent update - keep as running
+                        self.status = PortfolioTrainingStatus.RUNNING
+
+    def _check_process_alive(self, pid: int) -> bool:
+        """Check if a process is still alive."""
+        import subprocess
+        try:
+            # Windows-compatible process check using tasklist
+            result = subprocess.run(
+                ['tasklist', '/FI', f'PID eq {pid}'],
+                capture_output=True,
+                text=True,
+                timeout=2
+            )
+            # If PID not in output, process is dead
+            return str(pid) in result.stdout
+        except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
+            # Fallback: try to import psutil or assume alive if check fails
+            try:
+                import psutil
+                return psutil.pid_exists(pid)
+            except ImportError:
+                # If we can't determine, assume it's alive to avoid false positives
+                return True
+
+    def _update_state_status(self, status: PortfolioTrainingStatus, error_message: str = None):
+        """Update the status in the state file (database or JSON)."""
+        try:
+            from portfolio.db_state_manager import get_db_portfolio_state_manager
+            manager = get_db_portfolio_state_manager()
+            # Update in database if available
+            session_state = manager.get_session(self.id)
+            if session_state:
+                session_state['status'] = status.value
+                if error_message:
+                    session_state['error_message'] = error_message
+                manager.update_session(self.id, session_state)
+                return
+        except Exception:
+            pass
+
+        # Fallback to JSON file
+        from portfolio.state_io import get_state_dir
+        state_file = get_state_dir() / f"{self.id}.json"
+        if state_file.exists():
+            try:
+                import json
+                with open(state_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                data['status'] = status.value
+                if error_message:
+                    data['error_message'] = error_message
+                with open(state_file, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                print(f"[PortfolioTrainingSession] Failed to update state file: {e}")
 
 
 class PortfolioTrainingManager:
@@ -248,7 +330,7 @@ class PortfolioTrainingManager:
                 if session_id in self.sessions:
                     continue  # Already loaded from database
 
-                state = load_state(session_id)
+                state = load_state(session_id, include_metrics=False)
 
                 if state:
                     session = PortfolioTrainingSession(
@@ -321,7 +403,7 @@ class PortfolioTrainingManager:
 
             # Found a new/missing session file
             try:
-                state = load_state(session_id)
+                state = load_state(session_id, include_metrics=False)
                 if state:
                     print(f"[Portfolio Scanner] Found orphaned session file: {session_id}")
                     session = PortfolioTrainingSession(
@@ -345,19 +427,25 @@ class PortfolioTrainingManager:
         ]
 
         # Convert config to dict for serialization
+        # Priority: request_data > config.portfolio
         config_dict = {
             # Portfolio stock pool
             'stock_pool': stock_configs,
 
-            # Portfolio config
-            'min_stocks': config.portfolio.min_stocks,
-            'max_stocks': config.portfolio.max_stocks,
-            'initial_cash': config.portfolio.initial_cash,
-            'use_curriculum': config.portfolio.use_curriculum,
-            'variable_context': config.portfolio.variable_context,
+            # Portfolio config - prefer request_data for explicit parameter passing
+            'min_stocks': request_data.get('min_stocks', config.portfolio.min_stocks),
+            # Full-universe policy uses all stocks in pool each step.
+            'max_stocks': len(stock_configs),
+            'max_stocks_upper_bound': request_data.get('max_stocks_upper_bound', config.portfolio.max_stocks_upper_bound),
+            'initial_cash': request_data.get('initial_cash', config.portfolio.initial_cash),
+            'use_curriculum': request_data.get('use_curriculum', config.portfolio.use_curriculum),
+            'variable_context': request_data.get('variable_context', config.portfolio.variable_context),
+            'weight_uncertainty': request_data.get('weight_uncertainty', config.portfolio.weight_uncertainty),
+            'uncertainty_threshold': request_data.get('uncertainty_threshold', config.portfolio.uncertainty_threshold),
 
             # Training request params
             'num_episodes': request_data.get('num_episodes', 1000),
+            'num_steps_per_episode': request_data.get('num_steps_per_episode', 1000),
             'pretrained_model_path': request_data.get('pretrained_model_path'),
 
             # Model config
@@ -441,7 +529,7 @@ class PortfolioTrainingManager:
         """Resume a stopped training session."""
         if session_id not in self.sessions:
             # Try to load session from state file
-            state = load_state(session_id)
+            state = load_state(session_id, include_metrics=False)
             if state:
                 session = PortfolioTrainingSession(
                     id=session_id,
@@ -535,7 +623,7 @@ class PortfolioTrainingManager:
 
         state = None
         try:
-            state = load_state(session_id)
+            state = load_state(session_id, include_metrics=False)
             if pid is None and state is not None:
                 pid = state.get('pid')
         except Exception as exc:

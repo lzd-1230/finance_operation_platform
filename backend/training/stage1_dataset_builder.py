@@ -13,6 +13,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from core.config import ReturnPredictionConfig, SystemConfig
+from core.gap_utils import calculate_gap
 from core.price_offset_cache import calculate_price_offset
 from core.state_space import get_state_normalizer
 from data_sources.preprocessor import load_stock_data
@@ -45,7 +46,7 @@ def _resolve_stock_list(config: SystemConfig) -> List[Tuple[str, str]]:
 class _StockCache:
     code: str
     dataset: str
-    states: np.ndarray  # (T, feat_dim+2), already normalized
+    states: np.ndarray  # (T, feat_dim+3), already normalized (features + stock_owned + balance + gap)
     closes: np.ndarray  # (T,)
 
 
@@ -271,7 +272,11 @@ def build_stage1_supervised_pool(
             stock_scaled = np.float32(stock_owned * normalizer.scaling.STOCK_SCALE)
             cash_scaled = np.float32(balance * normalizer.scaling.CASH_SCALE)
             account_features = np.full((norm_features.shape[0], 2), [stock_scaled, cash_scaled], dtype=np.float32)
-            states = np.hstack([norm_features, account_features]).astype(np.float32, copy=False)
+            gap_values = np.array(
+                [calculate_gap(df, t, price_offset=price_offset) for t in range(len(df))],
+                dtype=np.float32,
+            ).reshape(-1, 1)
+            states = np.hstack([norm_features, account_features, gap_values]).astype(np.float32, copy=False)
 
             stock_idx = len(stocks)
             stocks.append(_StockCache(code=code, dataset=dataset, states=states, closes=closes))

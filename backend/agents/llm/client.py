@@ -17,8 +17,8 @@ logger = logging.getLogger(__name__)
 
 # Default timeout values (in seconds)
 DEFAULT_CONNECT_TIMEOUT = 30.0  # Connection timeout
-DEFAULT_READ_TIMEOUT = 60.0  # Read timeout per chunk
-DEFAULT_TOTAL_TIMEOUT = 120.0  # Total request timeout
+DEFAULT_READ_TIMEOUT = 30.0  # Read timeout per chunk
+DEFAULT_TOTAL_TIMEOUT = 60.0  # Total request timeout
 
 # Try to use OpenAI SDK, fall back to httpx
 try:
@@ -200,8 +200,12 @@ class LLMClient:
         # Cancellation callback
         self._cancel_check: Optional[Callable[[], bool]] = None
 
-        # Debug log callback for forwarding parse events to frontend
-        self._log_callback: Optional[Callable[[str, str], None]] = None
+        # Keep latest raw output + parsing metadata for downstream persistence.
+        self._last_output_meta: Dict[str, Any] = {
+            "raw_text": "",
+            "parse_status": "unknown",
+            "parse_note": "",
+        }
 
         # Stopping flag for cancellation (thread-safe)
         self._stopping = False
@@ -267,6 +271,24 @@ class LLMClient:
                 self._log_callback(log_type, content, 0)
             except Exception:
                 pass
+
+    def _set_last_output_meta(
+        self,
+        raw_text: Optional[str] = None,
+        parse_status: Optional[str] = None,
+        parse_note: Optional[str] = None,
+    ) -> None:
+        """Update latest raw output and parsing metadata."""
+        if raw_text is not None:
+            self._last_output_meta["raw_text"] = raw_text
+        if parse_status is not None:
+            self._last_output_meta["parse_status"] = parse_status
+        if parse_note is not None:
+            self._last_output_meta["parse_note"] = parse_note
+
+    def get_last_output_meta(self) -> Dict[str, Any]:
+        """Return a copy of latest output metadata."""
+        return dict(self._last_output_meta)
 
     def _get_chat_endpoint(self) -> str:
         """Get the chat completion endpoint URL."""
@@ -361,6 +383,7 @@ class LLMClient:
             temperature=temperature
             if temperature is not None
             else self.config.temperature,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
 
         # Convert SDK response to dict format for compatibility
@@ -387,6 +410,7 @@ class LLMClient:
             "temperature": temperature
             if temperature is not None
             else self.config.temperature,
+            "chat_template_kwargs": {"enable_thinking": False},
         }
 
         response = self._httpx_client.post(self._get_chat_endpoint(), json=payload)
@@ -428,6 +452,7 @@ class LLMClient:
         try:
             response = self.chat_completion(messages)
             content = response["choices"][0]["message"]["content"]
+            self._set_last_output_meta(raw_text=content)
 
             # Parse the JSON response
             action, reasoning = self._parse_action_response(content)
@@ -436,6 +461,11 @@ class LLMClient:
         except Exception as e:
             print(f"[LLMClient] Failed to get trading action: {e}")
             # Return hold action on failure
+            self._set_last_output_meta(
+                raw_text=f"Error: {str(e)}",
+                parse_status="error",
+                parse_note=str(e),
+            )
             return 0.0, f"Error: {str(e)}"
 
     def stream_chat_completion(
@@ -470,6 +500,7 @@ class LLMClient:
             if temperature is not None
             else self.config.temperature,
             stream=True,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
 
         full_content = ""
@@ -487,7 +518,7 @@ class LLMClient:
             def timeout_monitor():
                 """Monitor thread that signals timeout after 30 seconds."""
                 import time
-                time.sleep(30.0)
+                time.sleep(120.0)
                 if not iteration_done.is_set():
                     try:
                         timeout_queue.put_nowait(True)
@@ -558,6 +589,7 @@ class LLMClient:
             full_reasoning = ""
             for chunk in self.stream_chat_completion(messages, on_chunk=on_chunk):
                 full_reasoning += chunk
+            self._set_last_output_meta(raw_text=full_reasoning)
 
             # Parse the JSON response
             action, reasoning = self._parse_action_response(full_reasoning)
@@ -583,6 +615,11 @@ class LLMClient:
             import traceback
 
             traceback.print_exc()
+            self._set_last_output_meta(
+                raw_text=f"Error: {str(e)}",
+                parse_status="error",
+                parse_note=str(e),
+            )
             return 0.0, f"Error: {str(e)}"
 
     def _parse_action_response(self, content: str) -> Tuple[float, str]:
@@ -595,39 +632,42 @@ class LLMClient:
         Returns:
             Tuple of (action: float, reasoning: str)
         """
-        # 策略1: 查找 </think> 标签后的内容 (适配深度思考模型)
+        # Strategy 1: parse JSON after </think> for reasoning models.
         think_end_idx = content.rfind("</think>")
         if think_end_idx != -1:
             json_candidate = content[think_end_idx + len("</think>") :].strip()
             try:
                 data = json.loads(json_candidate)
-                action = data.get("action", 0.0)
-                if isinstance(action, (int, float)):
-                    action = max(-1.0, min(1.0, float(action)))
+                action_val = data.get("action", 0.0)
+                if isinstance(action_val, (int, float)):
+                    action = max(-1.0, min(1.0, float(action_val)))
                     reasoning = data.get("reasoning", data.get("reason", ""))
-                print(f"[LLMClient] 策略1成功: 从</think>后提取到 action={action}")
-                self._log("parsing", f"策略1成功: 从</think>后提取到 action={action}")
-                self._log("parsing", f"策略1成功: 从</think>后提取到 action={action}")
-                return action, reasoning
+                    self._set_last_output_meta(
+                        parse_status="json_after_think",
+                        parse_note="strategy_1",
+                    )
+                    self._log("parsing", f"策略1成功: 从</think>后提取到 action={action}")
+                    return action, reasoning
             except json.JSONDecodeError:
                 pass
 
-        # 策略2: 直接JSON解析完整内容
-            try:
-                data = json.loads(content)
-                action = data.get("action", 0.0)
-                if isinstance(action, (int, float)):
-                    action = max(-1.0, min(1.0, float(action)))
-                    reasoning = data.get("reasoning", data.get("reason", ""))
-                print(f"[LLMClient] 策略2成功: 直接解析到 action={action}")
-                self._log("parsing", f"策略2成功: 直接解析到 action={action}")
+        # Strategy 2: parse whole response as JSON directly.
+        try:
+            data = json.loads(content)
+            action_val = data.get("action", 0.0)
+            if isinstance(action_val, (int, float)):
+                action = max(-1.0, min(1.0, float(action_val)))
+                reasoning = data.get("reasoning", data.get("reason", ""))
+                self._set_last_output_meta(
+                    parse_status="json_full",
+                    parse_note="strategy_2",
+                )
                 self._log("parsing", f"策略2成功: 直接解析到 action={action}")
                 return action, reasoning
-            except json.JSONDecodeError:
-                pass
+        except json.JSONDecodeError:
+            pass
 
-        # 策略3: 从后往前查找最后一个完整JSON (字段顺序无关，支持嵌套)
-        # 改进正则：支持字段顺序无关，支持嵌套的reasoning字段
+        # Strategy 3: reverse-search a strict JSON block containing action+reasoning.
         json_pattern = r'\{(?:[^{}]|(?:\{[^}]*\}))*"action"(?:[^{}]|(?:\{[^}]*\}))*"reasoning"(?:[^{}]|(?:\{[^}]*\}))*\}'
         matches = list(re.finditer(json_pattern, content, re.DOTALL))
 
@@ -635,20 +675,22 @@ class LLMClient:
             for match in reversed(matches):
                 try:
                     data = json.loads(match.group())
-                    action = data.get("action", 0.0)
-                    if isinstance(action, (int, float)):
-                        action = max(-1.0, min(1.0, float(action)))
+                    action_val = data.get("action", 0.0)
+                    if isinstance(action_val, (int, float)):
+                        action = max(-1.0, min(1.0, float(action_val)))
                         reasoning = data.get("reasoning", data.get("reason", ""))
-                        print(
-                            f"[LLMClient] 策略3成功: 从倒序匹配提取到 action={action}"
+                        self._set_last_output_meta(
+                            parse_status="json_reverse_strict",
+                            parse_note="strategy_3",
                         )
-                        self._log("parsing", f"策略3成功: 从倒序匹配提取到 action={action}")
-                        self._log("parsing", f"策略3成功: 从倒序匹配提取到 action={action}")
+                        self._log(
+                            "parsing", f"策略3成功: 从倒序匹配提取到 action={action}"
+                        )
                         return action, reasoning
                 except json.JSONDecodeError:
                     continue
 
-        # 策略4: 更宽松的正则 (只要求有action字段)
+        # Strategy 4: loose JSON-like block with action field.
         json_pattern_loose = r'\{[^{}]*"action"\s*:\s*[\d\.\-]+[^{}]*\}'
         matches_loose = list(re.finditer(json_pattern_loose, content, re.DOTALL))
 
@@ -656,34 +698,35 @@ class LLMClient:
             for match in reversed(matches_loose):
                 try:
                     data = json.loads(match.group())
-                    action = data.get("action", 0.0)
-                    if isinstance(action, (int, float)):
-                        action = max(-1.0, min(1.0, float(action)))
+                    action_val = data.get("action", 0.0)
+                    if isinstance(action_val, (int, float)):
+                        action = max(-1.0, min(1.0, float(action_val)))
                         reasoning = data.get("reasoning", data.get("reason", ""))
-                        print(
-                            f"[LLMClient] 策略4成功: 从宽松匹配提取到 action={action}"
+                        self._set_last_output_meta(
+                            parse_status="json_reverse_loose",
+                            parse_note="strategy_4",
                         )
-                        self._log("parsing", f"策略4成功: 从宽松匹配提取到 action={action}")
                         self._log("parsing", f"策略4成功: 从宽松匹配提取到 action={action}")
                         return action, reasoning
                 except json.JSONDecodeError:
                     continue
 
-        # 策略5: 提取纯数字action（即使JSON不完整）
+        # Strategy 5: fallback to extracting numeric action only.
         action_match = re.search(r'"action"\s*:\s*(-?\d+\.?\d*)', content)
         if action_match:
             try:
                 action = float(action_match.group(1))
                 action = max(-1.0, min(1.0, action))
-                print(f"[LLMClient] 策略5成功: 从纯数字提取到 action={action}")
+                self._set_last_output_meta(
+                    parse_status="action_only_regex",
+                    parse_note="strategy_5",
+                )
                 self._log("parsing", f"策略5成功: 从纯数字提取到 action={action}")
-                self._log("parsing", f"策略5成功: 从纯数字提取到 action={action}")
-                # 返回完整content作为reasoning，方便事后分析
                 return action, content
             except ValueError:
                 pass
 
-        # 所有策略失败 - 记录详细警告并返回默认值
+        # All parsing strategies failed.
         warning_msg = (
             f"[CRITICAL] LLM响应解析失败，使用默认action=0.0\n"
             f"Content长度: {len(content)}\n"
@@ -691,7 +734,10 @@ class LLMClient:
             f"完整content已保存到reasoning字段"
         )
         print(warning_msg)
-        # 保存完整content而非截断，方便事后分析
+        self._set_last_output_meta(
+            parse_status="fallback_default",
+            parse_note="all_strategies_failed",
+        )
         return 0.0, content
 
     def get_stats(self) -> Dict[str, Any]:

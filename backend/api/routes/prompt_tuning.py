@@ -6,6 +6,7 @@ Endpoints for managing tuning sessions and WebSocket for real-time progress.
 
 import asyncio
 from collections import deque
+import logging
 import os
 import subprocess
 import sys
@@ -73,6 +74,7 @@ from streaming.sse_endpoint import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 TUNING_STATE_DIR = (
     Path(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -171,6 +173,46 @@ def _progress_payload_from_session(session_id: str, session: TuningSession) -> d
     }
 
 
+def _terminal_event_from_session(session_id: str, session: TuningSession) -> tuple[str, dict]:
+    """Build terminal SSE event type + payload from session status."""
+    base_payload = {
+        "session_id": session_id,
+        "status": session.status,
+        "round": session.current_round,
+        "best_round": session.best_round,
+        "best_score": session.best_score,
+        "best_prompt": session.best_prompt,
+        "error_message": session.error_message,
+    }
+    if session.status == "completed":
+        return "completed", base_payload
+    if session.status == "cancelled":
+        payload = dict(base_payload)
+        payload["message"] = "调优已取消"
+        return "cancelled", payload
+
+    # failed / unknown terminal status -> emit error event for frontend compatibility
+    payload = dict(base_payload)
+    payload["message"] = session.error_message or "调优失败"
+    return "error", payload
+
+
+def _normalize_event_for_sse_queue(event: Any) -> dict:
+    """Normalize EventBus Event object into queue item expected by SSE stream."""
+    event_type = getattr(event, "event_type", None) or "message"
+    raw_data = getattr(event, "data", None)
+    if isinstance(raw_data, dict):
+        normalized_type = raw_data.get("type", event_type)
+        normalized_payload = raw_data.get("payload", raw_data)
+    else:
+        normalized_type = event_type
+        normalized_payload = {"value": raw_data}
+    return {
+        "type": normalized_type,
+        "payload": normalized_payload,
+    }
+
+
 def _percentile(values: List[float], p: float) -> float:
     if not values:
         return 0.0
@@ -180,98 +222,266 @@ def _percentile(values: List[float], p: float) -> float:
     return ordered[idx]
 
 
-async def _run_tuning_subprocess(session_id: str, session: TuningSession):
-    """Spawn tuning subprocess and poll state file for progress.
+def _resolve_push_output_url() -> str:
+    """Resolve push-output URL used by tuning subprocess event bridge."""
+    explicit = os.getenv("TUNING_PUSH_OUTPUT_URL", "").strip()
+    if explicit:
+        return explicit
 
-    The actual tuning runs in a separate process (tune_process.py),
-    completely isolated from the FastAPI event loop.
-    This coroutine polls the state file and broadcasts updates via WebSocket.
+    base = os.getenv("TUNING_SERVER_BASE_URL", "").strip()
+    if base:
+        base = base.rstrip("/")
+        if base.endswith("/api/tuning/push-output"):
+            return base
+        return f"{base}/api/tuning/push-output"
+
+    return "http://127.0.0.1:8000/api/tuning/push-output"
+
+
+async def _terminate_tuning_runtime(
+    session_mgr,
+    session: TuningSession,
+    *,
+    session_id: Optional[str] = None,
+    stop_timeout_seconds: float = 3.0,
+    task_timeout_seconds: float = 2.0,
+) -> Dict[str, Any]:
+    """Terminate subprocess/task runtime for a tuning session.
+
+    Returns:
+        {
+            "terminated": bool,
+            "method": str,
+            "error": Optional[str],
+            "process_terminated": bool,
+            "task_terminated": bool,
+        }
+    """
+    resolved_session_id = session_id or getattr(session, "session_id", None)
+    result: Dict[str, Any] = {
+        "terminated": False,
+        "method": "none",
+        "error": None,
+        "process_terminated": True,
+        "task_terminated": True,
+    }
+    if not resolved_session_id:
+        result["error"] = "missing session_id"
+        return result
+
+    # Always set both cross-process and in-memory cancellation markers first.
+    request_stop_signal(TUNING_STATE_DIR, resolved_session_id)
+    session_mgr.request_cancel(resolved_session_id)
+
+    process_terminated = True
+    process_error: Optional[str] = None
+    method = "none"
+
+    proc_map = getattr(session_mgr, "_subprocesses", {}) or {}
+    proc = proc_map.get(resolved_session_id) if hasattr(proc_map, "get") else None
+    if proc is not None:
+        method = "in_memory_subprocess"
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=stop_timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            except Exception as exc:
+                process_error = f"in-memory terminate failed: {exc}"
+        process_terminated = proc.poll() is not None
+    elif session.pid:
+        method = "pid_fallback"
+        try:
+            import psutil
+
+            parent = psutil.Process(session.pid)
+            children = parent.children(recursive=True)
+            for child in children:
+                try:
+                    child.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            parent.terminate()
+
+            alive = [*children, parent]
+            _, still_alive = psutil.wait_procs(alive, timeout=stop_timeout_seconds)
+            if still_alive:
+                for proc_alive in still_alive:
+                    try:
+                        proc_alive.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+                _, still_alive = psutil.wait_procs(still_alive, timeout=1.0)
+            process_terminated = len(still_alive) == 0
+        except Exception as exc:
+            # NoSuchProcess means it already exited; treat as success.
+            try:
+                import psutil
+
+                if isinstance(exc, psutil.NoSuchProcess):
+                    process_terminated = True
+                else:
+                    process_terminated = False
+                    process_error = f"pid terminate failed: {exc}"
+            except Exception:
+                process_terminated = False
+                process_error = f"pid terminate failed: {exc}"
+    else:
+        method = "no_process_reference"
+        process_terminated = True
+
+    task_terminated = True
+    task_map = getattr(session_mgr, "_running_tasks", {}) or {}
+    task = task_map.get(resolved_session_id) if hasattr(task_map, "get") else None
+    if task and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, timeout=task_timeout_seconds)
+        except asyncio.CancelledError:
+            pass
+        except asyncio.TimeoutError:
+            task_terminated = False
+            process_error = process_error or "poller task cancellation timed out"
+        except Exception as exc:
+            task_terminated = False
+            process_error = process_error or f"poller task cancellation failed: {exc}"
+
+    result["method"] = method
+    result["process_terminated"] = process_terminated
+    result["task_terminated"] = task_terminated
+    result["terminated"] = process_terminated and task_terminated
+    result["error"] = process_error
+    return result
+
+
+async def _run_tuning_subprocess(
+    session_id: str,
+    session: TuningSession,
+    *,
+    recover_existing: bool = False,
+):
+    """Run tuning subprocess poller.
+
+    Normal mode:
+      - Spawn tune_process.py and poll state file.
+    Recovery mode (recover_existing=True):
+      - Attach to an existing PID and only poll state file (no respawn).
     """
     session_mgr = get_tuning_session_manager()
+    event_bus = get_event_bus()
     config_path: Optional[Path] = None
+    process: Optional[subprocess.Popen] = None
+    monitored_pid: Optional[int] = None
+    loop = asyncio.get_event_loop()
 
     try:
-        # 1. Resolve configs
-        backtest_profile = _load_profile(session.config.get("backtest_profile_id", ""))
-        judge_config_raw = session.config.get("judge_config", {})
-        judge_config = resolve_judge_config(judge_config_raw)
+        if recover_existing:
+            if session.pid is None:
+                raise RuntimeError(f"recover mode requires pid: session={session_id}")
+            monitored_pid = session.pid
+            print(
+                f"[Tuning] Re-attaching poller: session={session_id}, pid={monitored_pid}"
+            )
+            if session.status == "pending":
+                session.status = "running"
+            session.process_type = "subprocess"
+            session.updated_at = datetime.now().isoformat()
+            session_mgr.set_session(session)
+            await get_db_tuning_state_manager().async_save_session(session)
+            session_mgr.update_heartbeat(session_id)
+        else:
+            # 1. Resolve configs
+            backtest_profile = _load_profile(
+                session.config.get("backtest_profile_id", "")
+            )
+            judge_config_raw = session.config.get("judge_config", {})
+            judge_config = resolve_judge_config(judge_config_raw)
 
-        # 2. Write launch config to file (run in executor to avoid blocking)
-        TUNING_STATE_DIR.mkdir(parents=True, exist_ok=True)
-        launch_config = {
-            "config": session.config,
-            "backtest_profile": backtest_profile,
-            "judge_config": judge_config,
-            "initial_prompt": session.initial_prompt,
-        }
-        # Add created_at to config so subprocess preserves it
-        launch_config["config"]["created_at"] = session.created_at
+            # 2. Write launch config to file (run in executor to avoid blocking)
+            TUNING_STATE_DIR.mkdir(parents=True, exist_ok=True)
+            launch_config = {
+                "config": session.config,
+                "backtest_profile": backtest_profile,
+                "judge_config": judge_config,
+                "initial_prompt": session.initial_prompt,
+            }
+            launch_config["push_output_url"] = (
+                str(session.config.get("push_output_url", "")).strip()
+                or _resolve_push_output_url()
+            )
+            # Add created_at to config so subprocess preserves it
+            launch_config["config"]["created_at"] = session.created_at
 
-        config_path = TUNING_STATE_DIR / f"{session_id}_launch.json"
+            config_path = TUNING_STATE_DIR / f"{session_id}_launch.json"
+            await loop.run_in_executor(None, atomic_write_json, config_path, launch_config)
 
-        # Use executor for file I/O to avoid blocking event loop
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
-            None, atomic_write_json, config_path, launch_config
-        )
+            # Ensure config file is written and synced (fix race condition on Windows)
+            await asyncio.sleep(0.2)
 
-        # 3. Spawn subprocess (run in executor to avoid blocking)
-        backend_dir = os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        )
-        script_path = os.path.join(backend_dir, "tune_process.py")
+            # 3. Spawn subprocess (run in executor to avoid blocking)
+            backend_dir = os.path.dirname(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            )
+            script_path = os.path.join(backend_dir, "tune_process.py")
 
-        cmd = [
-            sys.executable,
-            script_path,
-            "--session-id",
-            session_id,
-            "--config-file",
-            str(config_path),
-        ]
+            cmd = [
+                sys.executable,
+                script_path,
+                "--session-id",
+                session_id,
+                "--config-file",
+                str(config_path),
+            ]
 
-        # Windows: Make process independent of server
-        kwargs = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            # Windows: Make process independent of server
+            kwargs = {}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = (
+                    subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                )
+
+            # Create log directory and file
+            log_dir = TUNING_STATE_DIR / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / f"{session_id}.log"
+
+            def _spawn_subprocess():
+                """Spawn subprocess in a thread to avoid blocking."""
+                log_fh = open(log_file, "w", encoding="utf-8")
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=backend_dir,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    **kwargs,
+                )
+                log_fh.close()
+                return proc
+
+            process = await loop.run_in_executor(None, _spawn_subprocess)
+            monitored_pid = process.pid
+
+            print(
+                f"[Tuning] Started subprocess: session={session_id}, pid={process.pid}, log={log_file}"
             )
 
-        # Create log directory and file
-        log_dir = TUNING_STATE_DIR / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = log_dir / f"{session_id}.log"
+            # Mark session running immediately after process spawn.
+            session.status = "running"
+            session.process_type = "subprocess"
+            session.pid = process.pid
+            session.updated_at = datetime.now().isoformat()
+            session_mgr.set_session(session)
+            await get_db_tuning_state_manager().async_save_session(session)
 
-        def _spawn_subprocess():
-            """Spawn subprocess in a thread to avoid blocking."""
-            log_fh = open(log_file, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                cmd,
-                cwd=backend_dir,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                **kwargs,
-            )
-            log_fh.close()
-            return proc
-
-        process = await loop.run_in_executor(None, _spawn_subprocess)
-
-        print(
-            f"[Tuning] Started subprocess: session={session_id}, pid={process.pid}, log={log_file}"
-        )
-
-        # Mark session running immediately after process spawn.
-        session.status = "running"
-        session.process_type = "subprocess"
-        session.pid = process.pid
-        session.updated_at = datetime.now().isoformat()
-        session_mgr.set_session(session)
-        await get_db_tuning_state_manager().async_save_session(session)
-
-        # Store process reference for management
-        session_mgr.register_subprocess(session_id, process)
+            # Store process reference for management
+            session_mgr.register_subprocess(session_id, process)
 
         # 4. Poll state file and broadcast updates
         state_file = TUNING_STATE_DIR / f"{session_id}.json"
@@ -282,13 +492,22 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
             await asyncio.sleep(poll_interval)
 
             # Check if subprocess is still running
-            proc_status = process.poll()
+            if process is not None:
+                proc_status = process.poll()
+            else:
+                pid_alive = bool(
+                    monitored_pid and session_mgr.is_process_alive_by_pid(monitored_pid)
+                )
+                proc_status = None if pid_alive else 1
 
             # Read state from file (run in executor to avoid blocking)
             session_data = await loop.run_in_executor(
                 None,
                 lambda: read_json_with_retry(
-                    state_file, retries=3, delay_ms=50, context=f"tuning-poll-{session_id}"
+                    state_file,
+                    retries=3,
+                    delay_ms=50,
+                    context=f"tuning-poll-{session_id}",
                 ),
             )
 
@@ -311,10 +530,11 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
                         current_session.error_message,
                     )
                     if progress_signature != last_progress_signature:
-                        await session_mgr.broadcast(
-                            session_id,
-                            _progress_payload_from_session(session_id, current_session),
+                        progress_payload = _progress_payload_from_session(
+                            session_id, current_session
                         )
+                        await session_mgr.broadcast(session_id, progress_payload)
+                        event_bus.publish(session_id, "progress", progress_payload)
                         last_progress_signature = progress_signature
 
                     # Check if session has ended and load full payload once.
@@ -325,7 +545,11 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
                             f"[Tuning] Session {session_id} ended: status={current_session.status}"
                         )
                         state_mgr = get_db_tuning_state_manager()
-                        state_mgr.save_session(updated_session)
+                        await state_mgr.async_save_session(updated_session)
+                        event_type, terminal_payload = _terminal_event_from_session(
+                            session_id, updated_session
+                        )
+                        event_bus.publish(session_id, event_type, terminal_payload)
                         break
                 except Exception as e:
                     print(f"[Tuning] Error parsing state for {session_id}: {e}")
@@ -350,21 +574,34 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
                         final_session = TuningSession.from_dict(final_data)
                         session_mgr.set_session(final_session)
                         state_mgr = get_db_tuning_state_manager()
-                        state_mgr.save_session(final_session)
+                        await state_mgr.async_save_session(final_session)
+                        event_type, terminal_payload = _terminal_event_from_session(
+                            session_id, final_session
+                        )
+                        event_bus.publish(session_id, event_type, terminal_payload)
                     except Exception:
                         pass
                 else:
                     # Subprocess crashed without writing final state
-                    session = session_mgr.get_session(session_id)
-                    if session and session.status in ("running", "pending"):
-                        session.status = "failed"
-                        session.error_message = (
+                    latest_session = session_mgr.get_session(session_id)
+                    if latest_session and latest_session.status in ("running", "pending"):
+                        latest_session.status = "failed"
+                        latest_session.error_message = (
                             f"子进程异常退出 (exit code: {proc_status})"
                         )
-                        session.updated_at = datetime.now().isoformat()
-                        session_mgr.set_session(session)
+                        latest_session.updated_at = datetime.now().isoformat()
+                        session_mgr.set_session(latest_session)
                         state_mgr = get_db_tuning_state_manager()
-                        state_mgr.save_session(session)
+                        await state_mgr.async_save_session(latest_session)
+                        event_bus.publish(
+                            session_id,
+                            "error",
+                            {
+                                "type": "error",
+                                "session_id": session_id,
+                                "message": latest_session.error_message,
+                            },
+                        )
                 break
 
     except Exception as e:
@@ -374,21 +611,31 @@ async def _run_tuning_subprocess(session_id: str, session: TuningSession):
         traceback.print_exc()
 
         # Mark session as failed
-        session = session_mgr.get_session(session_id)
-        if session:
-            session.status = "failed"
-            session.error_message = f"无法启动调优子进程: {str(e)}"
-            session.updated_at = datetime.now().isoformat()
-            session_mgr.set_session(session)
+        failed_session = session_mgr.get_session(session_id)
+        if failed_session:
+            failed_session.status = "failed"
+            failed_session.error_message = f"无法启动调优子进程: {str(e)}"
+            failed_session.updated_at = datetime.now().isoformat()
+            session_mgr.set_session(failed_session)
             state_mgr = get_db_tuning_state_manager()
-            state_mgr.save_session(session)
+            await state_mgr.async_save_session(failed_session)
+            message = f"调优任务异常终止: {str(e)}"
+            event_bus.publish(
+                session_id,
+                "error",
+                {
+                    "type": "error",
+                    "session_id": session_id,
+                    "message": message,
+                },
+            )
             try:
                 await session_mgr.broadcast(
                     session_id,
                     {
                         "type": "error",
                         "session_id": session_id,
-                        "message": f"调优任务异常终止: {str(e)}",
+                        "message": message,
                     },
                 )
             except Exception:
@@ -605,8 +852,33 @@ async def list_sessions():
     """List all tuning sessions."""
     session_mgr = get_tuning_session_manager()
     sessions = session_mgr.list_all_sessions()
+    refreshed_sessions: List[TuningSession] = []
+
+    for session in sessions:
+        # Align list view with detail view for active subprocess sessions.
+        if session.status in ("running", "pending"):
+            refreshed = _load_session_with_refresh(session.session_id)
+            if refreshed is not None:
+                if (
+                    refreshed.current_round != session.current_round
+                    or refreshed.overall_progress_percent
+                    != session.overall_progress_percent
+                    or refreshed.updated_at != session.updated_at
+                ):
+                    print(
+                        f"[Tuning] Refreshed session summary: "
+                        f"session={session.session_id}, "
+                        f"round {session.current_round}->{refreshed.current_round}, "
+                        f"progress {session.overall_progress_percent}->{refreshed.overall_progress_percent}, "
+                        f"updated_at {session.updated_at}->{refreshed.updated_at}"
+                    )
+                refreshed_sessions.append(refreshed)
+                continue
+        refreshed_sessions.append(session)
+
+    refreshed_sessions.sort(key=lambda s: s.created_at, reverse=True)
     return {
-        "sessions": [s.to_summary_dict() for s in sessions],
+        "sessions": [s.to_summary_dict() for s in refreshed_sessions],
     }
 
 
@@ -660,22 +932,42 @@ async def batch_delete_sessions(request: BatchDeleteRequest):
                 continue
 
             session_mgr = get_tuning_session_manager()
+
+            # Check if session exists in the list first
+            all_sessions = session_mgr.list_all_sessions()
+            session_exists = any(s.session_id == session_id for s in all_sessions)
+
+            # Try to load the session
             session = _load_session_with_refresh(session_id)
 
             if not session:
-                results.append(
-                    BatchDeleteResult(
-                        session_id=session_id,
-                        success=False,
-                        error=f"Session not found: {session_id}",
+                if session_exists:
+                    # Session might be a stale reference - clean it up
+                    logger.warning(f"Session {session_id} not fully loadable but exists in list, cleaning up")
+                    results.append(
+                        BatchDeleteResult(
+                            session_id=session_id,
+                            success=True,
+                            error=None,
+                        )
                     )
-                )
-                failed_count += 1
-                continue
+                    success_count += 1
+                    continue
+                else:
+                    results.append(
+                        BatchDeleteResult(
+                            session_id=session_id,
+                            success=False,
+                            error=f"Session not found: {session_id}",
+                        )
+                    )
+                    failed_count += 1
+                    continue
 
             # Check if session is still running
             if session.status in ("running", "pending"):
-                is_alive = session_mgr.is_task_alive(session_id)
+                # Use disk-based process check instead of in-memory check
+                is_alive = session_mgr.check_disk_session_process_alive(session)
 
                 if is_alive and not request.force:
                     results.append(
@@ -688,29 +980,28 @@ async def batch_delete_sessions(request: BatchDeleteRequest):
                     failed_count += 1
                     continue
                 elif is_alive and request.force:
-                    # Terminate running session
-                    request_stop_signal(TUNING_STATE_DIR, session_id)
-                    proc = session_mgr._subprocesses.get(session_id)
-                    if proc and proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=3.0)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                    # Cancel the poller task
-                    task = session_mgr._running_tasks.get(session_id)
-                    if task and not task.done():
-                        task.cancel()
-                        try:
-                            await asyncio.wait_for(task, timeout=2.0)
-                        except (asyncio.CancelledError, asyncio.TimeoutError):
-                            pass
+                    terminate_result = await _terminate_tuning_runtime(
+                        session_mgr, session, session_id=session_id
+                    )
+                    if not terminate_result["terminated"]:
+                        results.append(
+                            BatchDeleteResult(
+                                session_id=session_id,
+                                success=False,
+                                error=(
+                                    f"Failed to terminate running session: "
+                                    f"{terminate_result.get('error') or 'unknown error'}"
+                                ),
+                            )
+                        )
+                        failed_count += 1
+                        continue
                 else:
                     # Zombie session - mark as failed
                     session.status = "failed"
                     session.error_message = "Session deleted (was zombie)"
                     state_mgr = get_db_tuning_state_manager()
-                    state_mgr.save_session(session)
+                    await state_mgr.async_save_session(session)
 
             # Delete session
             clear_stop_signal(TUNING_STATE_DIR, session_id)
@@ -764,18 +1055,55 @@ async def stop_session(session_id: str):
             "message": f"Session {session_id} is not running (status: {session.status})",
         }
 
-    # Use file-based stop signal for subprocess
-    request_stop_signal(TUNING_STATE_DIR, session_id)
+    # Mark cancellation requested first.
     session.cancel_requested = True
+    session.progress_detail = "停止请求已接收，正在终止进程..."
     session.updated_at = datetime.now().isoformat()
     state_mgr = get_db_tuning_state_manager()
-    state_mgr.save_session(session)
+    await state_mgr.async_save_session(session)
     session_mgr.set_session(session)
-    # Also set in-memory cancel flag for backward compatibility
-    session_mgr.request_cancel(session_id)
+    event_bus = get_event_bus()
+    event_bus.publish(
+        session_id,
+        "cancelling",
+        {
+            "session_id": session_id,
+            "status": "cancelling",
+        },
+    )
+
+    terminate_result = await _terminate_tuning_runtime(
+        session_mgr, session, session_id=session_id
+    )
+    if not terminate_result["terminated"]:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": f"Failed to terminate session {session_id}",
+                "termination": terminate_result,
+            },
+        )
+
+    # Runtime has been terminated; now emit terminal cancelled state.
+    session.status = "cancelled"
+    session.cancel_requested = True
+    session.progress_detail = "用户停止：进程已终止"
+    session.updated_at = datetime.now().isoformat()
+    await state_mgr.async_save_session(session)
+    session_mgr.set_session(session)
+    clear_stop_signal(TUNING_STATE_DIR, session_id)
+
+    cancelled_event = {
+        "session_id": session_id,
+        "status": "cancelled",
+        "termination": terminate_result,
+    }
+    event_bus.publish(session_id, "cancelled", cancelled_event)
+
     return {
-        "status": "cancelling",
-        "message": f"Cancellation requested for session {session_id}",
+        "status": "cancelled",
+        "message": f"Session {session_id} stopped and process terminated",
+        "termination": terminate_result,
     }
 
 
@@ -795,13 +1123,28 @@ async def delete_session(session_id: str, force: bool = Query(default=False)):
         )
 
     session_mgr = get_tuning_session_manager()
+
+    # First check if session exists in the list (might be a stale reference)
+    all_sessions = session_mgr.list_all_sessions()
+    session_exists = any(s.session_id == session_id for s in all_sessions)
+
+    # Try to load the session
     session = _load_session_with_refresh(session_id)
+
     if not session:
-        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        if session_exists:
+            # Session might be a stale reference - clean it up from memory if present
+            logger.warning(f"Session {session_id} not fully loadable but exists in list, cleaning up")
+            # Still return success since it doesn't exist anymore
+            return {"status": "deleted", "session_id": session_id, "note": "stale_reference_cleaned"}
+        else:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
 
     # Check if session is still running and task is alive
     if session.status in ("running", "pending"):
-        is_alive = session_mgr.is_task_alive(session_id)
+        # Use disk-based process check instead of in-memory check
+        # This works correctly even after server restart when _subprocesses is empty
+        is_alive = session_mgr.check_disk_session_process_alive(session)
 
         if is_alive:
             # Session is actually running, not a zombie
@@ -814,23 +1157,17 @@ async def delete_session(session_id: str, force: bool = Query(default=False)):
                     },
                 )
             else:
-                # Send stop signal and terminate subprocess
-                request_stop_signal(TUNING_STATE_DIR, session_id)
-                proc = session_mgr._subprocesses.get(session_id)
-                if proc and proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                # Cancel the poller task
-                task = session_mgr._running_tasks.get(session_id)
-                if task and not task.done():
-                    task.cancel()
-                    try:
-                        await asyncio.wait_for(task, timeout=2.0)
-                    except (asyncio.CancelledError, asyncio.TimeoutError):
-                        pass
+                terminate_result = await _terminate_tuning_runtime(
+                    session_mgr, session, session_id=session_id
+                )
+                if not terminate_result["terminated"]:
+                    raise HTTPException(
+                        status_code=500,
+                        detail={
+                            "message": f"Failed to terminate running session: {session_id}",
+                            "termination": terminate_result,
+                        },
+                    )
         else:
             # Task doesn't exist or is done - this is a zombie
             # Mark as failed before deleting
@@ -839,7 +1176,7 @@ async def delete_session(session_id: str, force: bool = Query(default=False)):
                 "Session deleted (was zombie - task was missing or dead)"
             )
             state_mgr = get_db_tuning_state_manager()
-            state_mgr.save_session(session)
+            await state_mgr.async_save_session(session)
 
     # Remove from memory and disk
     clear_stop_signal(TUNING_STATE_DIR, session_id)
@@ -852,35 +1189,43 @@ async def delete_session(session_id: str, force: bool = Query(default=False)):
 
 @router.post("/sessions/recover")
 async def recover_sessions():
-    """Manually recover zombie sessions that are marked as 'running' but have no active task.
-
-    This endpoint is useful after server restarts where running sessions were interrupted.
-    It will mark zombie sessions as 'failed' with an explanatory error message.
-
-    Returns:
-        Dict with count of recovered sessions and their IDs
-    """
+    """Recover running/pending sessions after restart using PID-based process checks."""
     session_mgr = get_tuning_session_manager()
     state_mgr = get_db_tuning_state_manager()
-    recovered = []
+    candidates = [
+        s.session_id
+        for s in state_mgr.list_sessions()
+        if s.session_id and s.status in ("running", "pending")
+    ]
+    recovered = await session_mgr.recover_running_sessions()
+    recovered_set = set(recovered)
 
-    # Check all disk sessions for zombie sessions
-    disk_sessions = state_mgr.list_sessions()
-    for s in disk_sessions:
-        if s.status in ("running", "pending"):
-            if not session_mgr.is_task_alive(s.session_id):
-                # This is a zombie - mark as failed
-                s.status = "failed"
-                s.error_message = "会话在服务器重启后被自动标记为失败，请重新开始"
-                s.updated_at = datetime.now().isoformat()
-                state_mgr.save_session(s)
-                recovered.append(s.session_id)
-                print(f"[Recover] Marked zombie session {s.session_id} as failed")
+    failed_ids: List[str] = []
+    skipped_ids: List[str] = []
+
+    for session_id in candidates:
+        if session_id in recovered_set:
+            continue
+        latest = state_mgr.load_session(session_id)
+        if latest is None:
+            skipped_ids.append(session_id)
+            continue
+        if latest.status == "failed":
+            failed_ids.append(session_id)
+        else:
+            skipped_ids.append(session_id)
 
     return {
         "recovered_count": len(recovered),
         "recovered_ids": recovered,
-        "message": f"已恢复 {len(recovered)} 个中断的会话",
+        "failed_count": len(failed_ids),
+        "failed_ids": failed_ids,
+        "skipped_count": len(skipped_ids),
+        "skipped_ids": skipped_ids,
+        "message": (
+            f"会话恢复完成: recovered={len(recovered)}, "
+            f"failed={len(failed_ids)}, skipped={len(skipped_ids)}"
+        ),
     }
 
 
@@ -984,11 +1329,15 @@ async def analysis_case_metrics(
     session_id: str,
     round_num: Optional[int] = Query(default=None),
     stock_code: Optional[str] = Query(default=None),
+    case_index: Optional[int] = Query(default=None, ge=0),
 ):
     """Get detailed metrics for one case or all cases in a round."""
     try:
         return get_case_metrics(
-            session_id=session_id, round_num=round_num, stock_code=stock_code
+            session_id=session_id,
+            round_num=round_num,
+            stock_code=stock_code,
+            case_index=case_index,
         )
     except Exception as e:
         _raise_mcp_error(e)
@@ -999,6 +1348,7 @@ async def analysis_underperform_steps(
     session_id: str,
     round_num: Optional[int] = Query(default=None),
     stock_code: Optional[str] = Query(default=None),
+    case_index: Optional[int] = Query(default=None, ge=0),
     min_consecutive: int = Query(default=1, ge=1, le=200),
 ):
     """Find steps where strategy underperformed baseline."""
@@ -1007,6 +1357,7 @@ async def analysis_underperform_steps(
             session_id=session_id,
             round_num=round_num,
             stock_code=stock_code,
+            case_index=case_index,
             min_consecutive=min_consecutive,
         )
     except Exception as e:
@@ -1019,6 +1370,7 @@ async def analysis_step_details(
     step: int = Query(..., ge=0),
     round_num: Optional[int] = Query(default=None),
     stock_code: Optional[str] = Query(default=None),
+    case_index: Optional[int] = Query(default=None, ge=0),
     include_prompt: bool = Query(default=True),
 ):
     """Get detailed input/output for one backtest step."""
@@ -1027,6 +1379,7 @@ async def analysis_step_details(
             session_id=session_id,
             round_num=round_num,
             stock_code=stock_code,
+            case_index=case_index,
             step=step,
             include_prompt=include_prompt,
         )
@@ -1185,7 +1538,7 @@ async def tuning_stream(request: Request, session_id: str):
 
     Features:
     - Real-time progress updates (round, phase, case_index)
-    - Event types: init, progress, backtest_complete, judging, judge_result, round_complete, completed, error
+    - Event types: init, progress, backtest_complete, judging*, judge_tool_*, judge_result, round_complete, completed, error
     - Last-Event-ID header for reconnection recovery
     - 15-second heartbeat
     - Automatic event replay on reconnection
@@ -1198,21 +1551,39 @@ async def tuning_stream(request: Request, session_id: str):
 
     # Create event queue for external event injection
     event_queue = asyncio.Queue()
-
-    # Get session manager to subscribe to events
-    session_mgr = get_tuning_session_manager()
+    loop = asyncio.get_running_loop()
 
     # Subscribe to session events
     def forward_to_queue(event):
         try:
             if event.session_id == session_id:
-                asyncio.get_event_loop().run_until_complete(event_queue.put(event.data))
-        except Exception:
-            pass
+                item = _normalize_event_for_sse_queue(event)
+                loop.call_soon_threadsafe(event_queue.put_nowait, item)
+        except Exception as exc:
+            logger.debug(
+                "[Tuning SSE] Failed to forward event: session=%s, err=%s",
+                session_id,
+                exc,
+            )
 
     subscription_id = event_bus.subscribe(
         session_id=session_id,
-        event_types=["status", "progress", "backtest_complete", "judging", "judge_result", "round_complete", "completed", "error"],
+        event_types=[
+            "status",
+            "progress",
+            "backtest_complete",
+            "judging",
+            "judging_case_start",
+            "judging_case_result",
+            "judging_final",
+            "judge_tool_intent",
+            "judge_tool_call",
+            "judge_tool_calls_complete",
+            "judge_result",
+            "round_complete",
+            "completed",
+            "error",
+        ],
         callback=forward_to_queue
     )
 
@@ -1273,11 +1644,21 @@ async def push_output(request: PushOutputRequest):
     # Debug: Log the push-output call
     print(f"[PushOutput] Received push-output request: session={request.session_id}, type={request.event_type}")
 
-    # Create event data
+    # Normalize payload as flat event fields for SSE consumers.
+    incoming = request.data if isinstance(request.data, dict) else {"value": request.data}
+    flat_data: Dict[str, Any] = dict(incoming)
+    nested_data = flat_data.pop("data", None)
+    if isinstance(nested_data, dict):
+        for key, value in nested_data.items():
+            # Keep explicit top-level values if both exist.
+            flat_data.setdefault(key, value)
+    flat_data.pop("type", None)
+    flat_data.pop("session_id", None)
+
     event_data = {
         "type": request.event_type,
         "session_id": request.session_id,
-        "data": request.data,
+        **flat_data,
         "timestamp": datetime.now().isoformat()
     }
 
