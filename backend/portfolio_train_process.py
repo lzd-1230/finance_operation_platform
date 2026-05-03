@@ -197,7 +197,7 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             {'params': policy.backbone.parameters(), 'lr': 0.00001},
             {'params': policy.cross_attention.parameters(), 'lr': 0.0001},
             {'params': policy.actor_weight_head.parameters(), 'lr': 0.0001},
-            {'params': policy.cash_logit, 'lr': 0.0001},
+            {'params': policy.cash_logit.parameters(), 'lr': 0.0001},
             {'params': policy.critic_value_head.parameters(), 'lr': 0.0001}
         ])
 
@@ -355,15 +355,19 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
 
                 # Get action
                 with torch.no_grad():
-                    weight_logits, value, _, _ = policy(state_tensor)
+                    actor_logits, critic_values, cash_logits, action_std = policy(state_tensor)
+                    value = critic_values.mean()
 
-                # Use softmax weights
-                weights = F.softmax(weight_logits, dim=-1)
-                action = weights
+                # Use softmax weights for stocks, append cash_logit
+                stock_weights = F.softmax(actor_logits, dim=-1)
+                cash_weight = torch.sigmoid(cash_logits)  # [0,1] range
+                action = torch.cat([stock_weights, cash_weight], dim=-1)  # (batch, N+1)
 
-                # Calculate log prob
-                action_log_probs = torch.log(weights + 1e-8)
-                log_prob = action_log_probs.mean()
+                # Calculate log prob: joint density = sum over dimensions, mean over batch
+                stock_logp = torch.log(stock_weights + 1e-8)  # (batch, N)
+                cash_logp = cash_weight * torch.log(cash_weight + 1e-8) + \
+                            (1 - cash_weight) * torch.log(1 - cash_weight + 1e-8)  # (batch, 1)
+                log_prob = torch.cat([stock_logp, cash_logp], dim=-1).sum(dim=-1).mean()
 
                 # Store
                 states.append(state_env)
@@ -515,35 +519,37 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             value_losses = []
             entropy_losses = []
 
+            eps_clip = 0.2
             for epoch in range(update_epochs):
                 # Forward pass
-                weight_logits, state_values, _, head_values = policy(states)
+                actor_logits, critic_values_update, cash_logits_update, action_std_update = policy(states)
+                state_values = critic_values_update.mean(dim=-1)  # (batch,)
 
-                # Current weights and log probs
-                current_weights = F.softmax(weight_logits, dim=-1)
-                current_log_probs = torch.log(current_weights + 1e-8)
+                # Current action distribution
+                current_stock_weights = F.softmax(actor_logits, dim=-1)  # (batch, N)
+                current_cash_weight = torch.sigmoid(cash_logits_update)  # (batch, 1)
 
-                # Policy loss
-                policy_loss = F.mse_loss(current_weights, actions)
+                # New log probs (same formula as data collection)
+                new_stock_logp = torch.log(current_stock_weights + 1e-8)  # (batch, N)
+                new_cash_logp = current_cash_weight * torch.log(current_cash_weight + 1e-8) + \
+                                (1 - current_cash_weight) * torch.log(1 - current_cash_weight + 1e-8)  # (batch, 1)
+                new_log_probs = torch.cat([new_stock_logp, new_cash_logp], dim=-1).sum(dim=-1)  # (batch,)
 
-                # Entropy
-                entropy = -(current_weights * current_log_probs).sum(dim=-1).mean()
+                # PPO-Clip surrogate
+                ratios = torch.exp(new_log_probs - old_log_probs)  # (batch,)
+                surr1 = ratios * advantages  # (batch,)
+                surr2 = torch.clamp(ratios, 1 - eps_clip, 1 + eps_clip) * advantages  # (batch,)
+                policy_loss = -torch.min(surr1, surr2).mean()
 
-                # Value loss (MHV if enabled, else single head)
-                if head_values is not None and len(head_values) > 0:
-                    mhv_loss = 0
-                    head_weights = [1.0, 0.5, 5.0, 0.3, 1.0]
-                    for i in range(min(5, head_values.shape[1])):
-                        head_value = head_values[:, i]
-                        mhv_loss += head_weights[i] * nn.MSELoss()(head_value, returns)
-                    value_loss = mhv_loss / sum(head_weights)
-                else:
-                    value_loss = nn.MSELoss()(state_values.squeeze(), returns)
+                # Value loss
+                value_loss = 0.5 * nn.MSELoss()(state_values, returns)
 
-                entropy_loss = -entropy.mean()
+                # Entropy bonus (encourage exploration)
+                stock_entropy = -(current_stock_weights * new_stock_logp).sum(dim=-1).mean()
+                entropy_bonus = 0.01 * stock_entropy
 
                 # Total loss
-                loss = policy_loss + 0.5 * value_loss + 0.01 * entropy_loss
+                loss = policy_loss + value_loss - entropy_bonus
 
                 # Backward
                 optimizer.zero_grad()
@@ -554,7 +560,7 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 total_loss += loss.item()
                 policy_losses.append(policy_loss.item())
                 value_losses.append(value_loss.item())
-                entropy_losses.append(entropy_loss.item())
+                entropy_losses.append(-entropy_bonus.item())
 
             # Update state
             state['episode'] = episode
