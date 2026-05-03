@@ -81,8 +81,10 @@ class PortfolioReward:
 
         # 2. Downside Risk
         self.portfolio_returns_history.append(portfolio_return)
+        self.benchmark_returns_history.append(benchmark_return)
         if len(self.portfolio_returns_history) > self.reward_window:
             self.portfolio_returns_history.pop(0)
+            self.benchmark_returns_history.pop(0)
 
         downside_risk = self.risk_metrics.calculate_downside_risk(
             np.array(self.portfolio_returns_history),
@@ -107,9 +109,11 @@ class PortfolioReward:
         )
 
         # Calculate reward (simplified, aligned with SingleStockDayEnv)
+        # Tolerance band for downside: small fluctuations shouldn't dominate reward
+        effective_downside = max(0.0, downside_risk - 0.1)
         reward = (
             self.w1 * normalized_return -
-            self.w2 * downside_risk +
+            self.w2 * effective_downside +
             self.w3 * differential_return -
             drawdown_penalty -
             uncertainty_penalty
@@ -123,8 +127,12 @@ class PortfolioReward:
             terminal_reward = 30.0 * np.tanh(total_return / 30.0)
             reward += terminal_reward
 
-            # Final excess return
-            final_excess = (total_value - initial_value) / initial_value * 100
+            # Final excess return (vs cumulative benchmark)
+            if len(self.benchmark_returns_history) > 0:
+                cumulative_benchmark = (np.prod(1 + np.array(self.benchmark_returns_history)) - 1) * 100
+            else:
+                cumulative_benchmark = 0.0
+            final_excess = total_return - cumulative_benchmark
             terminal_diff_reward = 15.0 * np.tanh(final_excess / 15.0)
             reward += terminal_diff_reward
 
