@@ -22,12 +22,14 @@ class PortfolioActorCritic(nn.Module):
         self,
         state_dim: int,
         max_stocks: int = 10,
+        action_dim: Optional[int] = None,
         hidden_dim: int = 256,
         n_attention_heads: int = 4,
         n_attention_layers: int = 2,
         dropout: float = 0.2,
         return_pred_horizons: Tuple[int, ...] = (1, 5, 10),
-        use_return_prediction: bool = False
+        use_return_prediction: bool = False,
+        seq_length: int = 10
     ):
         """
         初始化 PortfolioActorCritic
@@ -45,6 +47,7 @@ class PortfolioActorCritic(nn.Module):
         super().__init__()
         self.state_dim = state_dim
         self.max_stocks = max_stocks
+        self.action_dim = action_dim if action_dim is not None else max_stocks
         self.hidden_dim = hidden_dim
         self.n_attention_heads = n_attention_heads
         self.n_attention_layers = n_attention_layers
@@ -56,7 +59,7 @@ class PortfolioActorCritic(nn.Module):
         self.backbone = iTransformerBackbone(
             input_dim=state_dim,
             output_dim=hidden_dim,
-            seq_len=10,
+            seq_len=seq_length,
             d_model=hidden_dim,
             n_heads=8,
             e_layers=3,
@@ -65,14 +68,15 @@ class PortfolioActorCritic(nn.Module):
         )
         self.cross_attention = nn.ModuleList([
             nn.TransformerEncoderLayer(
-                hidden_dim, n_attention_heads, 
-                dim_feedforward=hidden_dim * 4, dropout=dropout
+                hidden_dim, n_attention_heads,
+                dim_feedforward=hidden_dim * 4, dropout=dropout,
+                batch_first=True
             ) for _ in range(n_attention_layers)
         ])
         self.actor_weight_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
-            nn.Linear(hidden_dim, max_stocks)
+            nn.Linear(hidden_dim, self.action_dim)
         )
         self.critic_value_head = ReturnPredictionHead(hidden_dim, return_pred_horizons)
         self.cash_logit = nn.Linear(hidden_dim, 1)
