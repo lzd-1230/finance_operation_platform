@@ -186,6 +186,7 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         policy = PortfolioActorCritic(
             state_dim=state_dim,
             max_stocks=config.portfolio.max_stocks_upper_bound,
+            action_dim=len(stock_pool),
             hidden_dim=config.model.hidden_dim,
             n_attention_heads=config.portfolio.n_attention_heads,
             n_attention_layers=config.portfolio.n_attention_layers,

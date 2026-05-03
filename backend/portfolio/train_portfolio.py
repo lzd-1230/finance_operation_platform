@@ -290,13 +290,16 @@ class PortfolioTrainer:
         # - env._build_state() 在基础特征上添加：2个账户特征 + 3个预测特征
         # - 所以总维度 = 基础特征 + 5
         state_dim = self.env._get_num_features() + 5
+        actual_num_stocks = self.portfolio_config.max_stocks
+        upper_bound = (
+            self.portfolio_config.max_stocks_upper_bound
+            if getattr(self.portfolio_config, 'max_stocks_upper_bound', 0) > 0
+            else actual_num_stocks
+        )
         self.policy = PortfolioActorCritic(
             state_dim=state_dim,
-            max_stocks=(
-                self.portfolio_config.max_stocks_upper_bound
-                if getattr(self.portfolio_config, 'max_stocks_upper_bound', 0) > 0
-                else self.portfolio_config.max_stocks
-            ),
+            max_stocks=upper_bound,
+            action_dim=actual_num_stocks,
             hidden_dim=config.model.hidden_dim,
             n_attention_heads=self.portfolio_config.n_attention_heads,
             n_attention_layers=self.portfolio_config.n_attention_layers,

@@ -122,6 +122,7 @@ class PortfolioStockScorer:
             self.model = PortfolioActorCritic(
                 state_dim=state_dim,
                 max_stocks=max_stocks,
+                action_dim=max_stocks,
                 hidden_dim=hidden_dim,
             )
 
@@ -402,7 +403,7 @@ def load_model(model_path: str) -> PortfolioActorCritic:
         max_stocks = checkpoint.get('max_stocks', 10)
         hidden_dim = checkpoint.get('hidden_dim', 256)
         model = PortfolioActorCritic(
-            state_dim=state_dim, max_stocks=max_stocks, hidden_dim=hidden_dim,
+            state_dim=state_dim, max_stocks=max_stocks, action_dim=max_stocks, hidden_dim=hidden_dim,
         )
         model.load_checkpoint(model_path)
         return model
