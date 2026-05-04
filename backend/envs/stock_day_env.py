@@ -1215,12 +1215,10 @@ class SingleStockDayEnv:
                         self.balance = 0
                 else:
                     # === GRADIENT-FRIENDLY PENALTY: Buy with no affordable shares ===
-                    # Penalty proportional to action intensity
-                    punishment = 0.0  # Reduced from -0.5 to -0.05
+                    punishment = -self.reward_config.swing_invalid_buy_scale * action
             else:
                 # === GRADIENT-FRIENDLY PENALTY: No cash available ===
-                # The more aggressively the model tries to buy, the worse the penalty
-                punishment = 0.0  # Reduced from -0.5 to -0.05
+                punishment = -self.reward_config.swing_invalid_buy_scale * action
 
         else:  # action < 0
             # SELL: action < 0 means sell |action|% of holdings
@@ -1248,21 +1246,10 @@ class SingleStockDayEnv:
                         })
                 else:
                     # === GRADIENT-FRIENDLY PENALTY: Sell amount too small ===
-                    punishment = 0.0
+                    punishment = -self.reward_config.swing_invalid_sell_scale * abs(action)
             else:
                 # === GRADIENT-FRIENDLY PENALTY: No stock to sell ===
-                # The more aggressively the model tries to sell (action closer to -1),
-                # the larger the penalty. This provides a gradient for the model to learn.
-                #
-                # Example:
-                #   action = -1.0 (sell 100%) -> penalty = -1.0 (severe)
-                #   action = -0.5 (sell 50%)  -> penalty = -0.5 (moderate)
-                #   action = -0.2 (sell 20%)  -> penalty = -0.2 (mild)
-                #
-                # This creates a smooth gradient that encourages:
-                #   1. Reducing sell intensity when no stock is owned
-                #   2. Eventually transitioning to hold (action near 0) or buy (action > 0)
-                punishment = 0.0  # Reduced magnitude (action is negative) -> e.g. -1.0 becomes -0.1
+                punishment = -self.reward_config.swing_invalid_sell_scale * abs(action)
 
         return punishment, trade_cost
 

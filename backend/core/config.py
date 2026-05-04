@@ -458,14 +458,17 @@ class RewardConfig:
     # Swing reward: pnl + alpha - costs/risks + terminal absolute/alpha rewards
     swing_pnl_scale: float = 5.0
     swing_alpha_scale: float = 5.0
-    swing_alpha_weight: float = 3.0
-    swing_inaction_bonus: float = 0.0
+    swing_alpha_weight: float = 1.0
+    swing_inaction_bonus: float = 0.05
     swing_terminal_scale: float = 30.0
     swing_terminal_alpha_scale: float = 30.0
     swing_drawdown_threshold: float = 0.70
     swing_drawdown_penalty_scale: float = 5.0
     swing_transaction_multiplier: float = 3.0
     swing_transaction_cap: float = 2.0
+    # Invalid action penalty scales (Phase 1)
+    swing_invalid_sell_scale: float = 0.3  # punishment = -0.3 * |action|
+    swing_invalid_buy_scale: float = 0.3   # punishment = -0.3 * action
 
 
 @dataclass
