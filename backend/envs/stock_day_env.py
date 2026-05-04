@@ -675,7 +675,7 @@ class SingleStockDayEnv:
             pnl_change = 0.0
             if prev_asset > 0:
                 pnl_change = (self.asset - prev_asset) / prev_asset * 100  # 百分比
-            swing_pnl = rc.swing_pnl_scale * np.tanh(pnl_change / rc.swing_pnl_scale)
+            swing_pnl = np.clip(pnl_change, -10.0, 10.0)
 
             # 2. Buy&Hold benchmark update and alpha calculation
             self.benchmark_asset = self.benchmark_shares * curr_close
@@ -702,7 +702,7 @@ class SingleStockDayEnv:
                 - (self.benchmark_asset - self.prev_benchmark_asset)
             )
             excess_pct = excess_asset / reward_denominator * 100
-            swing_alpha = rc.swing_alpha_scale * np.tanh(excess_pct / rc.swing_alpha_scale)
+            swing_alpha = np.clip(excess_pct, -10.0, 10.0)
 
             # 3. Inaction bonus (不交易时给小正奖励，鼓励耐心持有)
             inaction_bonus = 0.0
