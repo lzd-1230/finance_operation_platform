@@ -547,6 +547,9 @@ class SingleStockDayEnv:
         self.benchmark_asset = self.initial_asset  # Buy&Hold初始资产
         self.prev_benchmark_asset = self.benchmark_asset  # 用于计算每步变化
 
+        # Phase 2: flat position penalty tracker
+        self._flat_steps = 0
+
         return state, info
     
     def step(self, action) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
@@ -721,13 +724,21 @@ class SingleStockDayEnv:
                     drawdown_breach = rc.swing_drawdown_threshold - asset_ratio
                     drawdown_penalty = drawdown_breach * rc.swing_drawdown_penalty_scale
 
-            # Step reward = PnL + alpha + inaction - transaction - drawdown
+            # Step reward = PnL + alpha + inaction - transaction - drawdown - flat_penalty
+            flat_penalty = 0.0
+            if self.stock_owned == 0 and abs(action) >= ActionSpaceConfig.HOLD_THRESHOLD:
+                self._flat_steps += 1
+                flat_penalty = rc.swing_flat_penalty_per_step * self._flat_steps
+            elif self.stock_owned > 0:
+                self._flat_steps = 0
+
             reward = (
                 swing_pnl
                 + rc.swing_alpha_weight * swing_alpha
                 + inaction_bonus
                 - transaction_penalty
                 - drawdown_penalty
+                - flat_penalty
             )
 
             # 6. Terminal reward (episode 结束时)
@@ -917,6 +928,7 @@ class SingleStockDayEnv:
             invalid_penalty = 0.0      # Penalty removed
             frequency_penalty = 0.0
             holding_bonus = 0.0
+            flat_penalty = 0.0
 
             # Advance date
             self.date += 1
@@ -1008,7 +1020,9 @@ class SingleStockDayEnv:
                 -transaction_penalty                                # Head 4: Cost (negative)
             ], dtype=np.float32),
             "date": self.dates[date_idx] if date_idx >= 0 else "Unknown",
-            "trade_amount": sum(t['amount'] for t in self.recent_trades) if hasattr(self, 'recent_trades') else 0
+            "trade_amount": sum(t['amount'] for t in self.recent_trades) if hasattr(self, 'recent_trades') else 0,
+            "flat_steps": self._flat_steps,
+            "flat_penalty": flat_penalty
         }
 
         # 添加收益率预测标签 (辅助任务)
