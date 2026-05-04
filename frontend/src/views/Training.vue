@@ -177,7 +177,7 @@
               <el-option label="波段交易 (Swing)" value="swing" />
             </el-select>
             <span style="margin-left: 10px; color: #94a3b8; font-size: 12px;">
-              {{ config.reward_mode === 'default' ? '归一化收益+差分收益+Treynor+...' : 'PnL变化+持有奖励+终端奖励' }}
+              {{ config.reward_mode === 'default' ? '归一化收益+差分收益+Treynor+...' : '策略盈亏+超额收益+持有奖励+终端奖励' }}
             </span>
           </el-form-item>
           
@@ -2892,13 +2892,18 @@ const rewardBreakdownChartOption = computed(() => {
     '无效操作惩罚': episodes.map(e => getComponent(e, 'invalid_penalty'))
   }
 
-  // Swing mode components (5 components)
+  // Swing mode components (6 components)
   const swingRawData = {
-    'PnL变化': episodes.map(e => getComponent(e, 'differential_return')),
+    '策略盈亏': episodes.map(e => getComponent(e, 'swing_pnl')),
+    '超额收益': episodes.map(e => getComponent(e, 'swing_alpha')),
     '持有奖励': episodes.map(e => getComponent(e, 'holding_bonus')),
     '交易成本': episodes.map(e => getComponent(e, 'transaction_penalty')),
     '回撤惩罚': episodes.map(e => getComponent(e, 'drawdown_penalty')),
-    '终端奖励': episodes.map(e => getComponent(e, 'terminal_reward'))
+    '终端奖励': episodes.map(e => {
+      const tr = getComponent(e, 'terminal_reward')
+      const tdr = getComponent(e, 'terminal_diff_reward')
+      return tr + tdr
+    })
   }
 
   const rawData = isSwingMode ? swingRawData : defaultRawData
@@ -2966,47 +2971,54 @@ const rewardBreakdownChartOption = computed(() => {
     }
   ]
 
-  // Swing mode series definition (warm color scheme)
+  // Swing mode series definition (6 components)
   const swingSeries = [
     {
-      name: 'PnL变化',
+      name: '策略盈亏',
       type: 'bar',
-      stack: null,
-      data: displayData['PnL变化'],
-      itemStyle: { color: '#22c55e' }  // 绿色
+      stack: 'reward',
+      data: displayData['策略盈亏'],
+      itemStyle: { color: '#4CAF50' }
+    },
+    {
+      name: '超额收益',
+      type: 'bar',
+      stack: 'reward',
+      data: displayData['超额收益'],
+      itemStyle: { color: '#2196F3' }
     },
     {
       name: '持有奖励',
       type: 'bar',
-      stack: 'positive',
+      stack: 'reward',
       data: displayData['持有奖励'],
-      itemStyle: { color: '#3b82f6' }  // 蓝色
+      itemStyle: { color: '#FF9800' }
     },
     {
       name: '交易成本',
       type: 'bar',
-      stack: 'negative',
+      stack: 'reward',
       data: displayData['交易成本'],
-      itemStyle: { color: '#ef4444' }  // 红色
+      itemStyle: { color: '#F44336' }
     },
     {
       name: '回撤惩罚',
       type: 'bar',
-      stack: 'negative',
+      stack: 'reward',
       data: displayData['回撤惩罚'],
-      itemStyle: { color: '#f59e0b' }  // 橙色
+      itemStyle: { color: '#9C27B0' }
     },
     {
       name: '终端奖励',
       type: 'bar',
-      stack: 'positive',
+      stack: 'reward',
       data: displayData['终端奖励'],
-      itemStyle: { color: '#8b5cf6' }  // 紫色
+      itemStyle: { color: '#00BCD4' }
     }
   ]
 
   const legendData = isSwingMode
-    ? ['PnL变化', '持有奖励', '交易成本', '回撤惩罚', '终端奖励']
+    ? ['策略盈亏', '超额收益', '持有奖励', '交易成本', '回撤惩罚', '终端奖励']
     : ['年化收益', '差分收益', 'Treynor比率', '下行风险', '交易成本', '无效操作惩罚']
 
   return {
@@ -3537,7 +3549,7 @@ const startPolling = () => {
       console.error('Polling error:', e)
       consecutiveStableUpdates = 0
     }
-  }, 1000)  // Fallback polling at 1000ms interval
+  }, 5000)  // Fallback polling at 5000ms interval
 }
 
 /**
@@ -3715,9 +3727,9 @@ const viewSession = async (session) => {
       updateEpisodeHistory(detail.episode_history)
     }
     
-    // If running, start polling
+    // If running, connect SSE for real-time updates (not polling)
     if (session.status === 'running') {
-      startPolling()
+      connectTrainingStream(session.id)
     }
     
     ElMessage.success(`已加载会话 ${session.id} 的配置`)
