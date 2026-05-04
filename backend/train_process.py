@@ -1127,6 +1127,13 @@ def run_training(
             total_treynor_ratio = 0.0
             total_transaction_penalty = 0.0
             total_invalid_penalty = 0.0
+            total_holding_bonus = 0.0
+            total_drawdown_penalty = 0.0
+            total_flat_penalty = 0.0
+            total_terminal_reward = 0.0
+            total_terminal_diff_reward = 0.0
+            total_swing_pnl = 0.0
+            total_swing_alpha = 0.0
 
             # Track actual position changes for accurate trade frequency
             # Initialize with the actual initial stock owned from reset info
@@ -1307,6 +1314,13 @@ def run_training(
                     "transaction_penalty", 0
                 )
                 total_invalid_penalty += reward_components.get("invalid_penalty", 0)
+                total_holding_bonus += reward_components.get("holding_bonus", 0)
+                total_drawdown_penalty += reward_components.get("drawdown_penalty", 0)
+                total_flat_penalty += reward_components.get("flat_penalty", 0)
+                total_terminal_reward += reward_components.get("terminal_reward", 0)
+                total_terminal_diff_reward += reward_components.get("terminal_diff_reward", 0)
+                total_swing_pnl += reward_components.get("swing_pnl", 0)
+                total_swing_alpha += reward_components.get("swing_alpha", 0)
 
                 # Track actual position changes (not just action type)
                 current_stock_owned = step_info.get("stock_owned", 0)
@@ -1624,6 +1638,13 @@ def run_training(
                         "treynor_ratio": round(total_treynor_ratio, 2),
                         "transaction_penalty": round(total_transaction_penalty, 2),
                         "invalid_penalty": round(total_invalid_penalty, 2),
+                        "holding_bonus": round(total_holding_bonus, 2),
+                        "drawdown_penalty": round(total_drawdown_penalty, 2),
+                        "flat_penalty": round(total_flat_penalty, 2),
+                        "terminal_reward": round(total_terminal_reward, 2),
+                        "terminal_diff_reward": round(total_terminal_diff_reward, 2),
+                        "swing_pnl": round(total_swing_pnl, 2),
+                        "swing_alpha": round(total_swing_alpha, 2),
                     },
                     "has_details": (
                         is_best_reward or is_worst_reward or episode % 10 == 0
