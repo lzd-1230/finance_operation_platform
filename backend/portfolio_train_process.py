@@ -9,6 +9,7 @@ import os
 import sys
 import json
 import time
+import random
 import argparse
 import numpy as np
 from typing import Optional
@@ -47,6 +48,17 @@ STATE_DIR = get_state_dir()
 # Track how many metrics entries have been written to sidecar files,
 # so we only append new entries on each update_state() call.
 _metrics_written_count: dict = {}
+
+
+def set_seed(seed: int = 42):
+    """设置全局随机种子，确保实验可复现 (P2-9)"""
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    # 确保 CUDA 卷积确定性
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 def update_state(session_id: str, state: dict):
@@ -98,6 +110,11 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         resume: If True, resume training in same session (append data)
     """
     print(f"[{session_id}] Starting portfolio training process...")
+    # 设置随机种子 (P2-9)
+    seed = config_dict.get('seed', 42)
+    set_seed(seed)
+    print(f"[{session_id}] Random seed set to {seed}")
+
     # Clear stale stop signal at process bootstrap.
     clear_stop_signal(STATE_DIR, session_id)
 
@@ -109,6 +126,7 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             state = existing_state
             state['status'] = 'running'
             state['pid'] = os.getpid()
+            state['error_message'] = None
             # 修复：恢复训练时保留状态文件中保存的关键配置
             if "config" in existing_state and existing_state["config"]:
                 preserved_keys = ["num_episodes", "num_steps_per_episode"]  # 需要从旧状态保留的配置键
@@ -208,6 +226,9 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         gamma = 0.99
         gae_lambda = 0.95
         update_epochs = 10
+        ppo_mini_batch_size = 64  # (P1-3) Mini-batch 大小
+        dirichlet_conc_start = 5.0   # (P0-3) Dirichlet 初始浓度（高探索）
+        dirichlet_conc_end = 20.0    # (P0-3) Dirichlet 终止浓度（低探索）
 
         print(f"[{session_id}] Training config: episodes={num_episodes}, steps_per_episode={num_steps_per_episode}")
 
@@ -251,14 +272,19 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             # 4. Override Learning Rates from config (overrides stale LR from checkpoint)
             base_lr = 0.00001
             head_lr = 0.0001
-            if len(optimizer.param_groups) >= 1:
-                optimizer.param_groups[0]['lr'] = base_lr
-                optimizer.param_groups[1]['lr'] = head_lr
-                optimizer.param_groups[2]['lr'] = head_lr
-                if len(optimizer.param_groups) > 3:
-                    optimizer.param_groups[3]['lr'] = head_lr
-                optimizer.param_groups[-1]['lr'] = head_lr
-                print(f"[{session_id}] Overrode learning rates: base={base_lr}, head={head_lr}")
+            # (P2-10) 安全地访问 param_groups，添加边界检查
+            num_param_groups = len(optimizer.param_groups)
+            if num_param_groups >= 1:
+                optimizer.param_groups[0]['lr'] = base_lr  # backbone
+            if num_param_groups >= 2:
+                optimizer.param_groups[1]['lr'] = head_lr  # cross_attention
+            if num_param_groups >= 3:
+                optimizer.param_groups[2]['lr'] = head_lr  # actor_weight_head
+            if num_param_groups >= 4:
+                optimizer.param_groups[3]['lr'] = head_lr  # cash_logit
+            if num_param_groups >= 5:
+                optimizer.param_groups[4]['lr'] = head_lr  # critic_value_head
+            print(f"[{session_id}] Overrode learning rates (param_groups={num_param_groups}): base={base_lr}, head={head_lr}")
 
             # Restore start episode
             start_episode = state.get('episode', 0)
@@ -302,6 +328,10 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 # Reduce learning rate
                 for param_group in optimizer.param_groups:
                     param_group['lr'] *= config.portfolio.curriculum_phase_b_lr_factor
+
+            # (P0-3) 计算 Dirichlet 浓度参数（退火：从高探索到低探索）
+            progress = episode / max(num_episodes - 1, 1)
+            dirichlet_concentration = dirichlet_conc_start + (dirichlet_conc_end - dirichlet_conc_start) * progress
 
             # ========== Episode Start ==========
             print(f"[{session_id}] Episode {episode + 1}/{num_episodes} started | Phase {state.get('curriculum_phase', 'A')} | Initial cash: {config.portfolio.initial_cash:.2f}")
@@ -359,16 +389,15 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                     actor_logits, critic_values, cash_logits, action_std = policy(state_tensor)
                     value = critic_values.mean()
 
-                # Use softmax weights for stocks, append cash_logit
-                stock_weights = F.softmax(actor_logits, dim=-1)
-                cash_weight = torch.sigmoid(cash_logits)  # [0,1] range
-                action = torch.cat([stock_weights, cash_weight], dim=-1)  # (batch, N+1)
-
-                # Calculate log prob: joint density = sum over dimensions, mean over batch
-                stock_logp = torch.log(stock_weights + 1e-8)  # (batch, N)
-                cash_logp = cash_weight * torch.log(cash_weight + 1e-8) + \
-                            (1 - cash_weight) * torch.log(1 - cash_weight + 1e-8)  # (batch, 1)
-                log_prob = torch.cat([stock_logp, cash_logp], dim=-1).sum(dim=-1).mean()
+                # (P0-2, P0-3) 使用 Dirichlet 分布进行组合权重采样与探索
+                # 将股票 logits 和现金 logit 合并为完整的权重 logits
+                weight_logits = torch.cat([actor_logits, cash_logits], dim=-1)  # (batch, N+1)
+                # Dirichlet 浓度参数 = softmax(logits) * concentration_scale
+                concentration = F.softmax(weight_logits, dim=-1) * dirichlet_concentration
+                concentration = concentration.clamp(min=1e-3)  # 确保 > 0
+                dist = torch.distributions.Dirichlet(concentration)
+                action = dist.sample()  # 采样获得组合权重（含探索）
+                log_prob = dist.log_prob(action)  # 正确的 log 概率
 
                 # Store
                 states.append(state_env)
@@ -474,13 +503,17 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 state['current_weight_delta'] = {k: float(v) for k, v in weight_delta.items()}
                 state['current_uncertainty_exposure'] = float(uncertainty_exposure)
                 state['action_summary'] = action_summary
-                # Save state every step for real-time weight chart updates
-                update_state(session_id, state)
+                # (P1-5) 每 10 步才更新状态文件，减少 IO 开销
+                if step % 10 == 0:
+                    update_state(session_id, state)
 
                 state_env = next_state_env
 
                 if terminated or truncated:
                     break
+
+            # (P1-5) Episode 结束时强制更新状态文件
+            update_state(session_id, state)
 
             # Check if episode was collected
             if len(states) == 0:
@@ -490,6 +523,9 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             # Convert to tensors
             states = torch.FloatTensor(np.array(states)).to(device)
             actions = torch.FloatTensor(np.array(actions)).to(device)
+            # (P0-2) actions 形状: (num_steps, 1, N+1) → squeeze 为 (num_steps, N+1) 以匹配 Dirichlet log_prob
+            if actions.dim() == 3 and actions.shape[1] == 1:
+                actions = actions.squeeze(1)
             old_log_probs = torch.FloatTensor(log_probs).to(device)
             values_arr = np.array(values)
             dones_arr = np.array(dones)
@@ -511,57 +547,69 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             advantages = torch.FloatTensor(advantages).to(device)
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
-            # Compute returns
+            # Compute returns (GAE returns 用于 value loss)
             returns = advantages + torch.FloatTensor(values_arr).to(device)
 
-            # PPO update
+            # ========== (P0-1, P1-3) Mini-batch PPO 更新（使用 Dirichlet 分布） ==========
             total_loss = 0
             policy_losses = []
             value_losses = []
             entropy_losses = []
 
             eps_clip = 0.2
+            num_samples = states.shape[0]
+
             for epoch in range(update_epochs):
-                # Forward pass
-                actor_logits, critic_values_update, cash_logits_update, action_std_update = policy(states)
-                state_values = critic_values_update.mean(dim=-1)  # (batch,)
+                # (P1-3) 每个 epoch 打乱数据索引
+                perm = torch.randperm(num_samples, device=device)
 
-                # Current action distribution
-                current_stock_weights = F.softmax(actor_logits, dim=-1)  # (batch, N)
-                current_cash_weight = torch.sigmoid(cash_logits_update)  # (batch, 1)
+                for start_idx in range(0, num_samples, ppo_mini_batch_size):
+                    end_idx = min(start_idx + ppo_mini_batch_size, num_samples)
+                    mb_idx = perm[start_idx:end_idx]
 
-                # New log probs (same formula as data collection)
-                new_stock_logp = torch.log(current_stock_weights + 1e-8)  # (batch, N)
-                new_cash_logp = current_cash_weight * torch.log(current_cash_weight + 1e-8) + \
-                                (1 - current_cash_weight) * torch.log(1 - current_cash_weight + 1e-8)  # (batch, 1)
-                new_log_probs = torch.cat([new_stock_logp, new_cash_logp], dim=-1).sum(dim=-1)  # (batch,)
+                    mb_states = states[mb_idx]
+                    mb_actions = actions[mb_idx]
+                    mb_old_log_probs = old_log_probs[mb_idx]
+                    mb_advantages = advantages[mb_idx]
+                    mb_returns = returns[mb_idx]
 
-                # PPO-Clip surrogate
-                ratios = torch.exp(new_log_probs - old_log_probs)  # (batch,)
-                surr1 = ratios * advantages  # (batch,)
-                surr2 = torch.clamp(ratios, 1 - eps_clip, 1 + eps_clip) * advantages  # (batch,)
-                policy_loss = -torch.min(surr1, surr2).mean()
+                    # 前向传播
+                    actor_logits, critic_values_update, cash_logits_update, _ = policy(mb_states)
+                    state_values = critic_values_update.mean(dim=-1)  # (batch,)
 
-                # Value loss
-                value_loss = 0.5 * nn.MSELoss()(state_values, returns)
+                    # (P0-2) 使用 Dirichlet 分布计算新策略下的 log_prob
+                    weight_logits = torch.cat([actor_logits, cash_logits_update], dim=-1)  # (batch, N+1)
+                    concentration = F.softmax(weight_logits, dim=-1) * dirichlet_concentration
+                    concentration = concentration.clamp(min=1e-3)
+                    dist = torch.distributions.Dirichlet(concentration)
+                    new_log_probs = dist.log_prob(mb_actions)  # 在新策略下评估旧动作的 log 概率
 
-                # Entropy bonus (encourage exploration)
-                stock_entropy = -(current_stock_weights * new_stock_logp).sum(dim=-1).mean()
-                entropy_bonus = 0.01 * stock_entropy
+                    # (P0-1) PPO 裁剪代理目标
+                    ratio = torch.exp(new_log_probs - mb_old_log_probs)
+                    surr1 = ratio * mb_advantages
+                    surr2 = torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_clip) * mb_advantages
+                    policy_loss = -torch.min(surr1, surr2).mean()
 
-                # Total loss
-                loss = policy_loss + value_loss - entropy_bonus
+                    # 价值损失 (使用 GAE returns)
+                    value_loss = 0.5 * nn.MSELoss()(state_values, mb_returns)
 
-                # Backward
-                optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
-                optimizer.step()
+                    # 熵奖励（使用 Dirichlet 分布的熵）
+                    entropy = dist.entropy().mean()
+                    entropy_bonus = self.config.training.entropy_coef * entropy
 
-                total_loss += loss.item()
-                policy_losses.append(policy_loss.item())
-                value_losses.append(value_loss.item())
-                entropy_losses.append(-entropy_bonus.item())
+                    # 总损失
+                    loss = policy_loss + value_loss - entropy_bonus
+
+                    # 反向传播
+                    optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
+                    optimizer.step()
+
+                    total_loss += loss.item()
+                    policy_losses.append(policy_loss.item())
+                    value_losses.append(value_loss.item())
+                    entropy_losses.append(-entropy_bonus.item())
 
             # Update state
             state['episode'] = episode

@@ -42,13 +42,27 @@ class TrainingConfig:
     use_mhv: bool = True             # Enable multi-head value estimation
     num_value_heads: int = 5         # Number of value heads
     # Weights for each head (corresponds to reward component weights)
-    # Head 0: Return (annualized_return + terminal_reward) - weight w1=1.0
-    # Head 1: Risk (downside_penalty + drawdown_penalty) - weight w2=0.5
-    # Head 2: Alpha (differential_return + terminal_diff) - weight w3=5.0
-    # Head 3: Efficiency (treynor_ratio) - weight w4=0.3
-    # Head 4: Cost (transaction_penalty) - weight 1.0
-    value_head_weights: tuple = (1.0, 0.5, 5.0, 0.3, 1.0)
+    # Head 0: Return - weight 0.3
+    # Head 1: Risk - weight 0.5
+    # Head 2: Alpha - weight 10.0
+    # Head 3: Efficiency - weight 0.3
+    # Head 4: Cost - weight 1.0
+    value_head_weights: tuple = (0.3, 0.5, 10.0, 0.3, 1.0)
     mhv_head_names: tuple = ("Return", "Risk", "Alpha", "Efficiency", "Cost")
+
+    # Entropy coefficient with linear annealing
+    entropy_coef: float = 0.05           # Initial entropy coefficient (was hardcoded 0.01)
+    entropy_coef_end: float = 0.01       # Annealing target
+    entropy_decay_steps: int = 500000    # Total steps for annealing (based on total_updates)
+    
+    # Inaction penalty (penalize flat/empty position not trading)
+    inaction_penalty_strength: float = 0.01
+    inaction_penalty_warmup: int = 50     # Steps before penalty kicks in
+    inaction_penalty_max: float = 0.5     # Max penalty per step
+    
+    # Episode-level evaluation
+    eval_interval: int = 50              # Evaluate every N episodes (0=disabled)
+    eval_window: int = 100               # Steps to run evaluation
 
 
 @dataclass
@@ -436,9 +450,9 @@ class RewardConfig:
 
     # --- Default mode parameters (matching current hardcoded values) ---
     # Step-level weights (override the above when reward_mode="default")
-    default_weight_return: float = 1.0          # was w1
+    default_weight_return: float = 0.3          # was 1.0 — reduced dominance of holding return
     default_weight_downside: float = 0.5        # was w2
-    default_weight_differential: float = 5.0    # was w3
+    default_weight_differential: float = 10.0   # was 5.0 — strengthen excess return signal
     default_weight_treynor: float = 0.3         # was w4
     # Scale factors
     default_return_scale: float = 10.0          # was RETURN_SCALE

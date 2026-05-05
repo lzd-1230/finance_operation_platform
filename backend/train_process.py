@@ -562,7 +562,7 @@ def run_training(
                 use_mhv=config_dict.get("use_mhv", True),
                 num_value_heads=config_dict.get("num_value_heads", 5),
                 value_head_weights=tuple(
-                    config_dict.get("value_head_weights", (1.0, 0.5, 5.0, 0.3, 1.0))
+                    config_dict.get("value_head_weights", (0.3, 0.5, 10.0, 0.3, 1.0))
                 ),
                 mhv_head_names=tuple(
                     config_dict.get(
@@ -570,6 +570,17 @@ def run_training(
                         ("Return", "Risk", "Alpha", "Efficiency", "Cost"),
                     )
                 ),
+                # Entropy annealing
+                entropy_coef=float(config_dict.get("entropy_coef", 0.05)),
+                entropy_coef_end=float(config_dict.get("entropy_coef_end", 0.01)),
+                entropy_decay_steps=int(config_dict.get("entropy_decay_steps", 500000)),
+                # Inaction penalty
+                inaction_penalty_strength=float(config_dict.get("inaction_penalty_strength", 0.01)),
+                inaction_penalty_warmup=int(config_dict.get("inaction_penalty_warmup", 50)),
+                inaction_penalty_max=float(config_dict.get("inaction_penalty_max", 0.5)),
+                # Evaluation
+                eval_interval=int(config_dict.get("eval_interval", 50)),
+                eval_window=int(config_dict.get("eval_window", 100)),
             ),
             model=ModelConfig(
                 architecture=architecture,
