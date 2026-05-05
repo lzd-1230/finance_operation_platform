@@ -794,12 +794,159 @@ def get_rollback_config(mode: str, session_id: Optional[str] = None) -> Optional
     return None
 
 
+def generate_narrative(
+    session_info: Dict[str, Any],
+    diagnosis: Dict[str, Any],
+    action: str,
+    api_results: Dict[str, Any],
+    mode: str,
+    history_iterations: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Generate structured narrative text for this iteration: what we saw, what we did, why."""
+    config = session_info.get("config") if isinstance(session_info.get("config"), dict) else {}
+    episode = int(session_info.get("episode") or 0)
+    total = session_info.get("total_episodes") or "?"
+    best_reward = session_info.get("best_reward")
+    health = diagnosis.get("health_score", 100)
+    stops = diagnosis.get("stop_conditions", [])
+    warns = diagnosis.get("warnings", [])
+    protected = diagnosis.get("protected", False)
+    adjustments = api_results.get("adjustments") if isinstance(api_results, dict) else {}
+    backtest_summary = snapshot_backtest_summary(session_info.get("backtest"), mode)
+    mode_label = "Portfolio" if mode == "portfolio" else "单股RL"
+    sid = str(session_info.get("session_id", "?"))[:12]
+    new_sid = api_results.get("new_session_id") if isinstance(api_results, dict) else None
+    adjustments = adjustments or {}
+
+    narrative: Dict[str, Any] = {
+        "summary": "",
+        "observations": [],
+        "problems": [],
+        "decision_reason": "",
+        "changes": [],
+        "hypothesis": "",
+        "cross_session_note": "",
+    }
+
+    # --- Summary line ---
+    progress = f"{episode}/{total}"
+    reward_str = f"best_reward={best_reward:.1f}" if isinstance(best_reward, (int, float)) else "训练初期"
+    narrative["summary"] = f"{mode_label} {sid} ep {progress}，{reward_str}，健康分 {health}，决策: {action}"
+
+    # --- Observations ---
+    obs: List[str] = []
+    if protected:
+        obs.append(f"早训练保护期 (ep {episode} < {MIN_DIAGNOSIS_EPISODE})，仅采集不行动")
+    if isinstance(best_reward, (int, float)):
+        obs.append(f"best_reward = {best_reward:.2f}")
+    if backtest_summary:
+        tr = backtest_summary.get("total_return")
+        dd = backtest_summary.get("max_drawdown")
+        if tr is not None:
+            obs.append(f"回测总收益 = {tr:.2%}")
+        if dd is not None:
+            obs.append(f"最大回撤 = {dd:.2%}")
+        if mode == "portfolio":
+            hhi = backtest_summary.get("avg_hhi")
+            if hhi is not None:
+                obs.append(f"组合集中度 HHI = {hhi:.3f}")
+        if mode == "single":
+            exr = backtest_summary.get("excess_return")
+            astd = backtest_summary.get("action_std")
+            if exr is not None:
+                obs.append(f"超额收益 = {exr:.2%}")
+            if astd is not None:
+                obs.append(f"动作标准差 = {astd:.4f}")
+    narrative["observations"] = obs
+
+    # --- Problems (from stop conditions + warnings) ---
+    problems: List[str] = []
+    for sc in stops:
+        problem_map = {
+            "concentration_collapse": "策略坍缩：组合过度集中于单一资产，缺乏分散",
+            "no_convergence": "不收敛：reward 长期无改善，训练可能陷入局部最优",
+            "huge_loss": "严重亏损：回测总收益低于 -30%，策略表现极差",
+            "reward_instability": "动作不稳定：策略输出波动过大或只买/只卖",
+            "overfitting": "过拟合：过度交易，模型可能记住了训练数据的噪声",
+        }
+        problems.append(problem_map.get(sc, f"异常: {sc}"))
+    for w in warns[:3]:
+        if "早训练保护" not in w:
+            problems.append(w)
+    narrative["problems"] = problems
+
+    # --- Decision reason ---
+    reason_map = {
+        "CONTINUE": "训练正常进行中，无需干预" if health >= 60 else "健康分偏低但未触发 STOP 条件，继续观察",
+        "WARN_CONTINUE": f"健康分 {health} < 60，发出警告但暂不行动",
+        "WARN_CRITICAL": f"健康分 {health} < 40，严重告警，下次可能触发重启",
+        "STOP_AND_RESTART": "触发 STOP 条件，停止训练并调参重启",
+    }
+    narrative["decision_reason"] = reason_map.get(action, action)
+
+    # --- Changes (what was adjusted) ---
+    changes: List[str] = []
+    if adjustments:
+        for k, v in adjustments.items():
+            old_val = config.get(k, "default")
+            changes.append(f"{k}: {old_val} → {v}")
+    if new_sid:
+        changes.append(f"旧 session {sid} → 新 session {str(new_sid)[:12]}")
+    narrative["changes"] = changes
+
+    # --- Hypothesis (why we think this change will help) ---
+    hyp_parts: List[str] = []
+    if "no_convergence" in stops:
+        hyp_parts.append("降低学习率以减缓更新步伐，避免在 reward landscape 中震荡")
+    if "concentration_collapse" in stops:
+        hyp_parts.append("增加 weight_uncertainty 引入更多探索噪声，打破策略坍缩")
+    if "overfitting" in stops:
+        hyp_parts.append("增加 dropout 提高泛化能力，减少对训练数据噪声的记忆")
+    if "reward_instability" in stops:
+        hyp_parts.append("增加 K_epochs 提升 PPO 更新稳定性")
+    if "huge_loss" in stops:
+        hyp_parts.append("增大 buffer 积累更多经验再更新，减少方差")
+    if not hyp_parts and action == "CONTINUE":
+        hyp_parts.append("当前配置有效，继续训练等待更多数据")
+    narrative["hypothesis"] = "；".join(hyp_parts) if hyp_parts else "无"
+
+    # --- Cross-session comparison note ---
+    prev_iters = [it for it in history_iterations if it.get("session_id") != session_info.get("session_id")]
+    if prev_iters:
+        latest_prev = prev_iters[-1]
+        prev_best = latest_prev.get("best_reward")
+        prev_health = latest_prev.get("health_score", "?")
+        prev_summary = latest_prev.get("backtest_summary") or {}
+        prev_adj = latest_prev.get("adjustments") or {}
+        prev_narrative = latest_prev.get("narrative") or {}
+        note_parts: List[str] = []
+        if isinstance(prev_best, (int, float)) and isinstance(best_reward, (int, float)):
+            delta = best_reward - prev_best
+            direction = "↑" if delta > 0 else "↓"
+            note_parts.append(f"vs 上 session: best_reward {direction}{abs(delta):.1f}")
+        if prev_adj:
+            note_parts.append(f"上轮调参: {json.dumps(prev_adj, ensure_ascii=False)}")
+        if prev_summary:
+            prev_tr = prev_summary.get("total_return")
+            if prev_tr is not None:
+                note_parts.append(f"上轮回测 return={prev_tr:.2%}")
+        prev_hyp = prev_narrative.get("hypothesis", "")
+        if prev_hyp and prev_hyp != "无":
+            note_parts.append(f"上轮假设: {prev_hyp[:80]}")
+        narrative["cross_session_note"] = " | ".join(note_parts)
+    else:
+        narrative["cross_session_note"] = "首次迭代，无历史对比"
+
+    return narrative
+
+
 def build_iteration(
     session_info: Dict[str, Any],
     diagnosis: Dict[str, Any],
     action: str,
     api_results: Dict[str, Any],
     mode: str,
+    history_iterations: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     adjustments = api_results.get("adjustments") if isinstance(api_results, dict) else {}
     return {
@@ -817,6 +964,10 @@ def build_iteration(
         "adjustments": adjustments or {},
         "config_snapshot": snapshot_config(session_info, mode),
         "backtest_summary": snapshot_backtest_summary(session_info.get("backtest"), mode),
+        "narrative": generate_narrative(
+            session_info, diagnosis, action, api_results, mode,
+            history_iterations or [],
+        ),
         "backtest": compact_backtest(session_info.get("backtest"), mode),
         "old_session_id": session_info.get("session_id") if action == "STOP_AND_RESTART" else None,
         "new_session_id": api_results.get("new_session_id") if isinstance(api_results, dict) else None,
@@ -838,7 +989,24 @@ def render_session_line(iteration: Dict[str, Any], mode_label: str) -> str:
     stop_text = f"；STOP={','.join(stops)}" if stops else ""
     new_sid = iteration.get("new_session_id")
     new_text = f"；新 session={new_sid}" if new_sid else ""
-    return f"- {mode_label} {sid}: episode {episode}/{total}，健康分 {score}，动作 {action}{stop_text}{new_text}"
+    base = f"- {mode_label} {sid}: episode {episode}/{total}，健康分 {score}，动作 {action}{stop_text}{new_text}"
+    # Append narrative summary if available
+    narrative = iteration.get("narrative") or {}
+    summary = narrative.get("summary", "")
+    hypothesis = narrative.get("hypothesis", "")
+    problems = narrative.get("problems") or []
+    changes = narrative.get("changes") or []
+    cross = narrative.get("cross_session_note", "")
+    parts = [base]
+    if problems:
+        parts.append(f"  📋 问题: {'; '.join(problems)}")
+    if changes:
+        parts.append(f"  🔧 调整: {'; '.join(changes)}")
+    if hypothesis and hypothesis != "无":
+        parts.append(f"  💡 假设: {hypothesis}")
+    if cross and cross != "首次迭代，无历史对比":
+        parts.append(f"  📊 {cross}")
+    return "\n".join(parts)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -929,7 +1097,8 @@ def run(args: argparse.Namespace) -> int:
                 no_act=args.no_act,
                 api_available=api_available,
             )
-            iteration = build_iteration(session, diagnosis, action, api_results, mode="single")
+            iteration = build_iteration(session, diagnosis, action, api_results, mode="single",
+                                        history_iterations=iterations)
             iterations.append(iteration)
             new_iterations["single_rl"].append(iteration)
 
@@ -945,7 +1114,8 @@ def run(args: argparse.Namespace) -> int:
                 no_act=args.no_act,
                 api_available=api_available,
             )
-            iteration = build_iteration(session, diagnosis, action, api_results, mode="portfolio")
+            iteration = build_iteration(session, diagnosis, action, api_results, mode="portfolio",
+                                        history_iterations=iterations)
             iterations.append(iteration)
             new_iterations["portfolio"].append(iteration)
 
