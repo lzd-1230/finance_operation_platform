@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""
+RL 训练迭代编排器。
+
+五阶段流程:
+  1. COLLECT  读取本地 state，必要时快速回测
+  2. DIAGNOSE 诊断训练健康状态
+  3. DECIDE   决策继续、告警或停止重启
+  4. ACT      通过 API 停止旧 session 并按规则重启
+  5. REPORT   输出中文报告并原子更新历史
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import requests
+
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BACKEND_DIR))
+os.chdir(str(BACKEND_DIR))
+
+SINGLE_STATE_DIR = BACKEND_DIR / "training_state"
+PORTFOLIO_STATE_DIR = BACKEND_DIR / "portfolio_state"
+PORTFOLIO_MODEL_DIR = BACKEND_DIR / "model" / "portfolio"
+DATA_DIR = BACKEND_DIR / "database" / "stockData"
+HISTORY_FILE = BACKEND_DIR / "scripts" / "iteration_history.json"
+LOCK_FILE = BACKEND_DIR / "scripts" / ".orchestrator.lock"
+API_BASE = "http://localhost:8000"
+
+LOCK_MAX_AGE_SECONDS = 30 * 60
+REQUEST_TIMEOUT = 10
+MIN_DIAGNOSIS_EPISODE = 50
+HISTORY_VERSION = 1
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def acquire_lock() -> bool:
+    """Create lock file unless a fresh lock already exists."""
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if LOCK_FILE.exists():
+        age = time.time() - LOCK_FILE.stat().st_mtime
+        if age < LOCK_MAX_AGE_SECONDS:
+            print("⏳ 上次编排仍在运行，当前任务退出")
+            return False
+        log(f"⚠️ 发现 stale lock，已超过 {LOCK_MAX_AGE_SECONDS // 60} 分钟，删除后继续")
+        try:
+            LOCK_FILE.unlink()
+        except FileNotFoundError:
+            pass
+
+    try:
+        fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        print("⏳ 上次编排仍在运行，当前任务退出")
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"pid": os.getpid(), "created_at": now_iso()}, ensure_ascii=False))
+    return True
+
+
+def release_lock() -> None:
+    try:
+        LOCK_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def load_json_file(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        log(f"⚠️ 读取 JSON 失败 {path}: {exc}")
+        return None
+
+
+def load_history() -> Dict[str, Any]:
+    default = {
+        "version": HISTORY_VERSION,
+        "single_rl": {"iterations": []},
+        "portfolio": {"iterations": []},
+    }
+    if not HISTORY_FILE.exists():
+        return default
+    try:
+        with HISTORY_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return default
+        data.setdefault("version", HISTORY_VERSION)
+        data.setdefault("single_rl", {}).setdefault("iterations", [])
+        data.setdefault("portfolio", {}).setdefault("iterations", [])
+        return data
+    except Exception as exc:
+        log(f"⚠️ 历史文件读取失败，将创建新历史: {exc}")
+        return default
+
+
+def atomic_write_history(history: Dict[str, Any]) -> None:
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = HISTORY_FILE.with_suffix(HISTORY_FILE.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2, default=str)
+        f.write("\n")
+    tmp.replace(HISTORY_FILE)
+
+
+try:
+    import single_rl_monitor as single_monitor  # type: ignore
+except Exception as exc:  # pragma: no cover - fallback for broken optional deps
+    single_monitor = None
+    log(f"⚠️ single_rl_monitor 导入失败，单股回测降级跳过: {exc}")
+
+try:
+    import portfolio_monitor as portfolio_monitor  # type: ignore
+except Exception as exc:  # pragma: no cover - fallback for broken optional deps
+    portfolio_monitor = None
+    log(f"⚠️ portfolio_monitor 导入失败，组合回测降级跳过: {exc}")
+
+
+def normalize_stock_configs(value: Any) -> List[Dict[str, str]]:
+    normalized: List[Dict[str, str]] = []
+    if not isinstance(value, list):
+        return normalized
+    for item in value:
+        code = ""
+        dataset = "raw"
+        if isinstance(item, dict):
+            code = str(item.get("code", "")).strip()
+            dataset = str(item.get("dataset", "raw") or "raw")
+        elif isinstance(item, (list, tuple)) and item:
+            code = str(item[0]).strip()
+            if len(item) > 1:
+                dataset = str(item[1] or "raw")
+        elif isinstance(item, str):
+            code = item.strip()
+        if code:
+            normalized.append({"code": code, "dataset": dataset})
+    return normalized
+
+
+def normalize_stock_pool(value: Any) -> List[Dict[str, str]]:
+    normalized: List[Dict[str, str]] = []
+    if not isinstance(value, list):
+        return normalized
+    for item in value:
+        code = ""
+        dataset = "train"
+        if isinstance(item, dict):
+            code = str(item.get("code", "")).strip()
+            dataset = str(item.get("dataset", "train") or "train")
+        elif isinstance(item, (list, tuple)) and item:
+            code = str(item[0]).strip()
+            if len(item) > 1:
+                dataset = str(item[1] or "train")
+        elif isinstance(item, str):
+            code = item.strip()
+        if code:
+            normalized.append({"code": code, "dataset": dataset})
+    return normalized
+
+
+def latest_existing(paths: Iterable[Path]) -> Optional[Path]:
+    existing = [p for p in paths if p.exists()]
+    if not existing:
+        return None
+    return max(existing, key=lambda p: p.stat().st_mtime)
+
+
+def get_single_checkpoint(session_id: str) -> Optional[Path]:
+    if single_monitor is not None:
+        try:
+            path = single_monitor.get_latest_checkpoint(session_id)
+            if path:
+                return Path(path)
+        except Exception as exc:
+            log(f"⚠️ 单股 checkpoint 查找失败，使用 fallback: {exc}")
+    return latest_existing(
+        [
+            SINGLE_STATE_DIR / f"{session_id}_checkpoint.pth",
+            SINGLE_STATE_DIR / f"{session_id}_stage1_checkpoint.pth",
+        ]
+    )
+
+
+def get_portfolio_checkpoint(session_id: str) -> Optional[Path]:
+    return latest_existing(
+        [
+            PORTFOLIO_STATE_DIR / f"{session_id}_best.pt",
+            PORTFOLIO_STATE_DIR / f"{session_id}_checkpoint.pth",
+            PORTFOLIO_MODEL_DIR / f"{session_id}_best.pt",
+            PORTFOLIO_MODEL_DIR / f"{session_id}_checkpoint.pth",
+        ]
+    )
+
+
+def iter_state_files(state_dir: Path) -> Iterable[Path]:
+    if not state_dir.exists():
+        return []
+    return sorted(state_dir.glob("*.json"))
+
+
+def collect_single_rl(session_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    sessions: List[Dict[str, Any]] = []
+    for path in iter_state_files(SINGLE_STATE_DIR):
+        state = load_json_file(path)
+        if not state or state.get("status") != "running":
+            continue
+        sid = str(state.get("session_id") or path.stem)
+        if session_filter and sid != session_filter:
+            continue
+
+        config = state.get("config") if isinstance(state.get("config"), dict) else {}
+        episode = int(state.get("current_episode") or 0)
+        total = int(config.get("total_episodes") or state.get("total_episodes") or 0)
+        stock_code = str(config.get("stock_code") or state.get("stock_code") or "")
+        stock_configs = normalize_stock_configs(config.get("stock_configs", []))
+        checkpoint = get_single_checkpoint(sid)
+
+        info: Dict[str, Any] = {
+            "mode": "single",
+            "session_id": sid,
+            "status": state.get("status"),
+            "episode": episode,
+            "total_episodes": total,
+            "best_reward": state.get("best_reward"),
+            "config": config,
+            "stock_code": stock_code,
+            "stock_configs": stock_configs,
+            "checkpoint": str(checkpoint) if checkpoint else None,
+            "backtest": None,
+            "backtest_error": None,
+        }
+
+        if episode < MIN_DIAGNOSIS_EPISODE:
+            info["backtest_error"] = "早训练保护：episode < 50，跳过诊断和回测"
+        elif not checkpoint:
+            info["backtest_error"] = "没有 checkpoint，跳过回测"
+        else:
+            code = stock_code or (stock_configs[0]["code"] if stock_configs else "")
+            if not code:
+                info["backtest_error"] = "缺少 stock_code，跳过回测"
+            elif single_monitor is None:
+                info["backtest_error"] = "single_rl_monitor 不可用，跳过回测"
+            else:
+                try:
+                    log(f"📊 单股回测 {sid} @ {code}")
+                    info["backtest"] = single_monitor.run_quick_backtest_api(sid, str(checkpoint), code)
+                    if info["backtest"] is None:
+                        info["backtest_error"] = "回测无结果"
+                except Exception as exc:
+                    info["backtest_error"] = str(exc)
+                    log(f"❌ 单股回测失败 {sid}: {exc}")
+
+        sessions.append(info)
+    return sessions
+
+
+def collect_portfolio(session_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    sessions: List[Dict[str, Any]] = []
+    for path in iter_state_files(PORTFOLIO_STATE_DIR):
+        state = load_json_file(path)
+        if not state or state.get("status") != "running":
+            continue
+        sid = str(state.get("session_id") or path.stem)
+        if session_filter and sid != session_filter:
+            continue
+
+        config = state.get("config") if isinstance(state.get("config"), dict) else {}
+        episode = int(state.get("episode") or state.get("current_episode") or 0)
+        total = int(state.get("total_episodes") or config.get("num_episodes") or 0)
+        stock_pool = normalize_stock_pool(config.get("stock_pool", state.get("stock_pool", [])))
+        checkpoint = get_portfolio_checkpoint(sid)
+
+        info: Dict[str, Any] = {
+            "mode": "portfolio",
+            "session_id": sid,
+            "status": state.get("status"),
+            "episode": episode,
+            "total_episodes": total,
+            "best_reward": state.get("best_reward"),
+            "config": config,
+            "stock_pool": stock_pool,
+            "checkpoint": str(checkpoint) if checkpoint else None,
+            "backtest": None,
+            "backtest_error": None,
+        }
+
+        if episode < MIN_DIAGNOSIS_EPISODE:
+            info["backtest_error"] = "早训练保护：episode < 50，跳过诊断和回测"
+        elif not checkpoint:
+            info["backtest_error"] = "没有 checkpoint，跳过回测"
+        elif portfolio_monitor is None:
+            info["backtest_error"] = "portfolio_monitor 不可用，跳过回测"
+        else:
+            stock_codes = [item["code"] for item in stock_pool] or ["601919", "518880", "513130"]
+            try:
+                log(f"📊 组合回测 {sid} @ {','.join(stock_codes)}")
+                model = portfolio_monitor.load_model_for_backtest(
+                    str(checkpoint),
+                    max_stocks=len(stock_codes),
+                )
+                if model is None:
+                    info["backtest_error"] = "模型加载失败"
+                else:
+                    initial_cash = float(config.get("initial_cash") or state.get("initial_cash") or 1000000.0)
+                    info["backtest"] = portfolio_monitor.run_quick_backtest(
+                        model,
+                        stock_codes,
+                        initial_cash=initial_cash,
+                    )
+                    if info["backtest"] is None:
+                        info["backtest_error"] = "回测无结果"
+            except Exception as exc:
+                info["backtest_error"] = str(exc)
+                log(f"❌ 组合回测失败 {sid}: {exc}")
+
+        sessions.append(info)
+    return sessions
+
+
+def recent_iterations(history_iterations: List[Dict[str, Any]], session_id: str, limit: int = 5) -> List[Dict[str, Any]]:
+    filtered = [it for it in history_iterations if it.get("session_id") == session_id]
+    return filtered[-limit:]
+
+
+def rewards_stalled(current_reward: Optional[float], previous: List[Dict[str, Any]]) -> bool:
+    if current_reward is None or len(previous) < 3:
+        return False
+    values = [it.get("best_reward") for it in previous[-3:]] + [current_reward]
+    numeric: List[float] = []
+    for value in values:
+        try:
+            numeric.append(float(value))
+        except (TypeError, ValueError):
+            return False
+    span = max(numeric) - min(numeric)
+    scale = max(abs(max(numeric)), 1.0)
+    return span / scale < 0.01
+
+
+def backtest_anomalies(backtest_results: Optional[Dict[str, Any]], session_info: Dict[str, Any], mode: str) -> List[Dict[str, Any]]:
+    if backtest_results is None:
+        return []
+    try:
+        if mode == "single" and single_monitor is not None:
+            anomalies = single_monitor.detect_anomalies(backtest_results, session_info)
+        elif mode == "portfolio" and portfolio_monitor is not None:
+            anomalies = portfolio_monitor.detect_anomalies(backtest_results, session_info)
+        else:
+            anomalies = []
+        return anomalies if isinstance(anomalies, list) else []
+    except Exception as exc:
+        log(f"⚠️ 异常检测函数失败，使用保守 fallback: {exc}")
+        return [{"level": "WARNING", "type": "anomaly_detection_failed", "message": str(exc)}]
+
+
+def diagnose(
+    session_info: Dict[str, Any],
+    backtest_results: Optional[Dict[str, Any]],
+    history_iterations: List[Dict[str, Any]],
+    mode: str = "single",
+) -> Dict[str, Any]:
+    episode = int(session_info.get("episode") or 0)
+    diagnosis: Dict[str, Any] = {
+        "health_score": 100,
+        "stop_conditions": [],
+        "warnings": [],
+        "anomalies": [],
+        "protected": episode < MIN_DIAGNOSIS_EPISODE,
+    }
+
+    if episode < MIN_DIAGNOSIS_EPISODE:
+        diagnosis["warnings"].append("早训练保护：episode < 50，仅采集记录，不诊断不行动")
+        return diagnosis
+
+    score = 100
+    warnings: List[str] = []
+    stop_conditions: List[str] = []
+
+    if session_info.get("checkpoint") is None:
+        score -= 10
+        warnings.append("没有 checkpoint，已跳过回测")
+
+    if backtest_results is None:
+        if session_info.get("checkpoint"):
+            score -= 15
+            warnings.append("checkpoint 存在但回测未成功")
+    else:
+        anomalies = backtest_anomalies(backtest_results, session_info, mode)
+        diagnosis["anomalies"] = anomalies
+        for anomaly in anomalies:
+            level = anomaly.get("level")
+            anomaly_type = str(anomaly.get("type") or "unknown")
+            message = str(anomaly.get("message") or anomaly_type)
+            if level == "CRITICAL":
+                score -= 30
+            elif level == "WARNING":
+                score -= 12
+            else:
+                score -= 6
+            warnings.append(message)
+
+            if mode == "single":
+                if anomaly_type in {"huge_loss"}:
+                    stop_conditions.append("huge_loss")
+                elif anomaly_type in {"static_output", "only_buy", "only_sell"}:
+                    stop_conditions.append("reward_instability")
+                elif anomaly_type == "overtrading":
+                    stop_conditions.append("overfitting")
+            else:
+                if anomaly_type in {"concentration_collapse", "static_policy"}:
+                    stop_conditions.append("concentration_collapse")
+
+        total_return = safe_float(backtest_results.get("total_return"))
+        max_drawdown = safe_float(backtest_results.get("max_drawdown"))
+        if total_return is not None and total_return < -0.30:
+            stop_conditions.append("huge_loss" if mode == "single" else "no_convergence")
+        if max_drawdown is not None and max_drawdown > 0.40:
+            warnings.append(f"最大回撤过大: {max_drawdown:.1%}")
+            score -= 8
+
+        if mode == "single":
+            action_std = safe_float(backtest_results.get("action_std"))
+            excess_return = safe_float(backtest_results.get("excess_return"))
+            if action_std is not None and action_std > 0.75:
+                stop_conditions.append("reward_instability")
+                warnings.append(f"动作波动过大: action_std={action_std:.4f}")
+                score -= 15
+            if excess_return is not None and excess_return < -0.20:
+                warnings.append(f"严重跑输 B&H: excess_return={excess_return:.1%}")
+                score -= 10
+        else:
+            max_hhi = safe_float(backtest_results.get("max_hhi"))
+            avg_hhi = safe_float(backtest_results.get("avg_hhi"))
+            if max_hhi is not None and max_hhi > 0.80:
+                stop_conditions.append("concentration_collapse")
+            if avg_hhi is not None and avg_hhi > 0.70:
+                warnings.append(f"组合集中度偏高: avg_hhi={avg_hhi:.3f}")
+                score -= 10
+
+    previous = recent_iterations(history_iterations, str(session_info.get("session_id")), limit=5)
+    if rewards_stalled(safe_float(session_info.get("best_reward")), previous):
+        stop_conditions.append("no_convergence")
+        warnings.append("best_reward 连续多次采集几乎无改善")
+        score -= 20
+
+    diagnosis["health_score"] = max(0, min(100, int(round(score))))
+    diagnosis["stop_conditions"] = sorted(set(stop_conditions))
+    diagnosis["warnings"] = warnings
+    return diagnosis
+
+
+def decide(diagnosis: Dict[str, Any], session_info: Dict[str, Any]) -> str:
+    if diagnosis.get("protected"):
+        return "CONTINUE"
+    if diagnosis["stop_conditions"]:
+        return "STOP_AND_RESTART"
+    if diagnosis["health_score"] < 40:
+        return "WARN_CRITICAL"
+    if diagnosis["health_score"] < 60:
+        return "WARN_CONTINUE"
+    return "CONTINUE"
+
+
+def safe_float(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def api_get(path: str) -> Any:
+    response = requests.get(f"{API_BASE}{path}", timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+def api_post(path: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+    response = requests.post(f"{API_BASE}{path}", json=payload, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+def check_api_available() -> Tuple[bool, Optional[str]]:
+    try:
+        single_sessions = api_get("/api/training/sessions")
+        if not isinstance(single_sessions, list):
+            return False, "单股 sessions API 响应不是 list"
+        portfolio_sessions = api_get("/api/portfolio/training/sessions")
+        if not isinstance(portfolio_sessions, dict) or not isinstance(portfolio_sessions.get("sessions"), list):
+            return False, "Portfolio sessions API 响应不是 {'sessions': [...]}"
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
+def adjust_single_config(config: Dict[str, Any], stop_conditions: List[str]) -> Dict[str, Any]:
+    adjusted: Dict[str, Any] = {}
+    lr_actor = float(config.get("lr_actor", 0.0001))
+    lr_critic = float(config.get("lr_critic", 0.0001))
+    k_epochs = int(config.get("K_epochs", 20))
+    dropout = float(config.get("dropout", 0.2))
+    buffer_size = int(config.get("buffer_size", 2048))
+
+    if "no_convergence" in stop_conditions:
+        adjusted["lr_actor"] = max(lr_actor * 0.5, 1e-5)
+        adjusted["lr_critic"] = max(lr_critic * 0.5, 1e-5)
+    if "overfitting" in stop_conditions:
+        adjusted["dropout"] = min(dropout + 0.1, 0.5)
+    if "reward_instability" in stop_conditions:
+        adjusted["K_epochs"] = min(k_epochs + 4, 20)
+    if "huge_loss" in stop_conditions:
+        adjusted["buffer_size"] = min(buffer_size * 2, 8192)
+
+    return adjusted
+
+
+def adjust_portfolio_config(config: Dict[str, Any], stop_conditions: List[str]) -> Dict[str, Any]:
+    adjusted: Dict[str, Any] = {}
+    weight_uncertainty = float(config.get("weight_uncertainty", 0.1))
+    steps = int(config.get("num_steps_per_episode", config.get("step_num", 1000)))
+
+    if "concentration_collapse" in stop_conditions:
+        adjusted["weight_uncertainty"] = min(weight_uncertainty * 2, 0.5)
+    if "no_convergence" in stop_conditions:
+        adjusted["num_steps_per_episode"] = min(steps + 200, 2000)
+
+    return adjusted
+
+
+def build_single_payload(session_info: Dict[str, Any], adjustments: Dict[str, Any]) -> Dict[str, Any]:
+    config = session_info.get("config") if isinstance(session_info.get("config"), dict) else {}
+    stock_configs = normalize_stock_configs(config.get("stock_configs", session_info.get("stock_configs", [])))
+    stock_code = str(config.get("stock_code") or session_info.get("stock_code") or "")
+    if not stock_code and stock_configs:
+        stock_code = stock_configs[0]["code"]
+
+    payload = {
+        "lr_actor": float(config.get("lr_actor", 0.0001)),
+        "lr_critic": float(config.get("lr_critic", 0.0001)),
+        "K_epochs": int(config.get("K_epochs", 20)),
+        "dropout": float(config.get("dropout", 0.2)),
+        "hidden_dim": int(config.get("hidden_dim", 256)),
+        "buffer_size": int(config.get("buffer_size", 2048)),
+        "mini_batch_size": int(config.get("mini_batch_size", 64)),
+        "episode_num": int(config.get("total_episodes") or session_info.get("total_episodes") or config.get("episode_num") or 1),
+        "step_num": int(config.get("step_num", 6000)),
+        "architecture": str(config.get("architecture", "itransformer")),
+        "reward_mode": str(config.get("reward_mode", "default")),
+        "resume_from": session_info.get("checkpoint"),
+        "stock_code": stock_code,
+        "stock_configs": stock_configs,
+    }
+    payload.update(adjustments)
+    return payload
+
+
+def build_portfolio_payload(session_info: Dict[str, Any], adjustments: Dict[str, Any]) -> Dict[str, Any]:
+    config = session_info.get("config") if isinstance(session_info.get("config"), dict) else {}
+    stock_pool = normalize_stock_pool(config.get("stock_pool", session_info.get("stock_pool", [])))
+    payload = {
+        "stock_pool": stock_pool,
+        "num_episodes": int(session_info.get("total_episodes") or config.get("num_episodes") or 1000),
+        "num_steps_per_episode": int(config.get("num_steps_per_episode", 1000)),
+        "initial_cash": float(config.get("initial_cash", 1000000.0)),
+        "use_curriculum": bool(config.get("use_curriculum", True)),
+        "variable_context": bool(config.get("variable_context", False)),
+        "weight_uncertainty": float(config.get("weight_uncertainty", 0.1)),
+        "uncertainty_threshold": float(config.get("uncertainty_threshold", 0.5)),
+        "pretrained_model_path": session_info.get("checkpoint"),
+    }
+    payload.update(adjustments)
+    return payload
+
+
+def execute_action(
+    action: str,
+    session_info: Dict[str, Any],
+    diagnosis: Dict[str, Any],
+    mode: str = "single",
+    no_act: bool = False,
+    api_available: bool = True,
+) -> Dict[str, Any]:
+    result = {
+        "stop_success": None,
+        "start_success": None,
+        "error": None,
+        "response": None,
+    }
+    if action != "STOP_AND_RESTART":
+        return result
+    if no_act:
+        result["error"] = "--no-act：行动阶段已跳过"
+        return result
+    if not api_available:
+        result["error"] = "API不可达，行动阶段已跳过"
+        return result
+
+    sid = str(session_info.get("session_id"))
+    config = session_info.get("config") if isinstance(session_info.get("config"), dict) else {}
+    stop_conditions = list(diagnosis.get("stop_conditions", []))
+
+    if mode == "single":
+        adjustments = adjust_single_config(config, stop_conditions)
+        payload = build_single_payload(session_info, adjustments)
+        stop_path = f"/api/training/{sid}/stop"
+        start_path = "/api/training/start"
+    else:
+        adjustments = adjust_portfolio_config(config, stop_conditions)
+        payload = build_portfolio_payload(session_info, adjustments)
+        stop_path = f"/api/portfolio/training/{sid}/stop"
+        start_path = "/api/portfolio/training/start"
+
+    result["adjustments"] = adjustments
+    try:
+        log(f"🛑 停止旧 session: {sid}")
+        api_post(stop_path)
+        result["stop_success"] = True
+    except Exception as exc:
+        result["stop_success"] = False
+        result["error"] = f"停止旧 session 失败: {exc}"
+        log(f"❌ {result['error']}")
+        return result
+
+    try:
+        log(f"🚀 启动新 session: mode={mode}")
+        response = api_post(start_path, payload)
+        new_sid = response.get("session_id") if isinstance(response, dict) else None
+        result["start_success"] = bool(new_sid)
+        result["new_session_id"] = new_sid
+        result["response"] = response
+        if not new_sid:
+            result["error"] = "启动 API 未返回 session_id"
+    except Exception as exc:
+        result["start_success"] = False
+        result["error"] = f"启动新 session 失败: {exc}"
+        log(f"❌ {result['error']}")
+
+    return result
+
+
+def compact_backtest(backtest: Optional[Dict[str, Any]], mode: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(backtest, dict):
+        return None
+    keys = ["total_return", "max_drawdown"]
+    if mode == "single":
+        keys.extend(["action_std", "buy_hold_return", "excess_return", "trade_count", "win_rate"])
+    else:
+        keys.extend(["avg_hhi", "max_hhi", "avg_cash_ratio", "min_cash_ratio", "num_steps"])
+    return {key: backtest.get(key) for key in keys if key in backtest}
+
+
+def build_iteration(
+    session_info: Dict[str, Any],
+    diagnosis: Dict[str, Any],
+    action: str,
+    api_results: Dict[str, Any],
+    mode: str,
+) -> Dict[str, Any]:
+    adjustments = api_results.get("adjustments") if isinstance(api_results, dict) else {}
+    return {
+        "timestamp": now_iso(),
+        "session_id": session_info.get("session_id"),
+        "episode": session_info.get("episode"),
+        "total_episodes": session_info.get("total_episodes"),
+        "best_reward": session_info.get("best_reward"),
+        "health_score": diagnosis.get("health_score"),
+        "diagnosis": {
+            "stop_conditions": diagnosis.get("stop_conditions", []),
+            "warnings": diagnosis.get("warnings", []),
+        },
+        "action": action,
+        "adjustments": adjustments or {},
+        "backtest": compact_backtest(session_info.get("backtest"), mode),
+        "old_session_id": session_info.get("session_id") if action == "STOP_AND_RESTART" else None,
+        "new_session_id": api_results.get("new_session_id") if isinstance(api_results, dict) else None,
+        "api_results": {
+            "stop_success": api_results.get("stop_success") if isinstance(api_results, dict) else None,
+            "start_success": api_results.get("start_success") if isinstance(api_results, dict) else None,
+            "error": api_results.get("error") if isinstance(api_results, dict) else None,
+        },
+    }
+
+
+def render_session_line(iteration: Dict[str, Any], mode_label: str) -> str:
+    sid = iteration.get("session_id")
+    episode = iteration.get("episode")
+    total = iteration.get("total_episodes") or "?"
+    score = iteration.get("health_score")
+    action = iteration.get("action")
+    stops = iteration.get("diagnosis", {}).get("stop_conditions", [])
+    stop_text = f"；STOP={','.join(stops)}" if stops else ""
+    new_sid = iteration.get("new_session_id")
+    new_text = f"；新 session={new_sid}" if new_sid else ""
+    return f"- {mode_label} {sid}: episode {episode}/{total}，健康分 {score}，动作 {action}{stop_text}{new_text}"
+
+
+def run(args: argparse.Namespace) -> int:
+    if not acquire_lock():
+        return 0
+
+    try:
+        history = load_history()
+        api_available, api_error = check_api_available()
+        api_unreachable = not api_available
+
+        single_sessions = collect_single_rl(args.session_id)
+        portfolio_sessions = collect_portfolio(args.session_id)
+
+        all_sessions = single_sessions + portfolio_sessions
+        if not all_sessions:
+            print("📭 当前无活跃训练 session")
+            if api_unreachable:
+                print("⚠️ API不可达，行动阶段已跳过")
+            return 0
+
+        if api_unreachable:
+            log(f"⚠️ API 不可达: {api_error}")
+
+        new_iterations: Dict[str, List[Dict[str, Any]]] = {"single_rl": [], "portfolio": []}
+
+        for session in single_sessions:
+            iterations = history["single_rl"]["iterations"]
+            diagnosis = diagnose(session, session.get("backtest"), iterations, mode="single")
+            action = decide(diagnosis, session)
+            api_results = execute_action(
+                action,
+                session,
+                diagnosis,
+                mode="single",
+                no_act=args.no_act,
+                api_available=api_available,
+            )
+            iteration = build_iteration(session, diagnosis, action, api_results, mode="single")
+            iterations.append(iteration)
+            new_iterations["single_rl"].append(iteration)
+
+        for session in portfolio_sessions:
+            iterations = history["portfolio"]["iterations"]
+            diagnosis = diagnose(session, session.get("backtest"), iterations, mode="portfolio")
+            action = decide(diagnosis, session)
+            api_results = execute_action(
+                action,
+                session,
+                diagnosis,
+                mode="portfolio",
+                no_act=args.no_act,
+                api_available=api_available,
+            )
+            iteration = build_iteration(session, diagnosis, action, api_results, mode="portfolio")
+            iterations.append(iteration)
+            new_iterations["portfolio"].append(iteration)
+
+        atomic_write_history(history)
+
+        print("RL 迭代编排报告")
+        print(f"时间: {now_iso()}")
+        if args.no_act:
+            print("模式: --no-act，仅采集诊断，不执行行动")
+        if api_unreachable:
+            print("⚠️ API不可达，行动阶段已跳过")
+        print(f"历史文件: {HISTORY_FILE}")
+        print("")
+
+        for iteration in new_iterations["single_rl"]:
+            print(render_session_line(iteration, "单股"))
+            warnings = iteration.get("diagnosis", {}).get("warnings", [])
+            if warnings:
+                print(f"  告警: {'；'.join(warnings[:3])}")
+        for iteration in new_iterations["portfolio"]:
+            print(render_session_line(iteration, "组合"))
+            warnings = iteration.get("diagnosis", {}).get("warnings", [])
+            if warnings:
+                print(f"  告警: {'；'.join(warnings[:3])}")
+
+        return 0
+    finally:
+        release_lock()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="RL 训练迭代编排器")
+    parser.add_argument("--no-act", action="store_true", help="只采集诊断，不执行停止/重启动作")
+    parser.add_argument("--session-id", help="只检查特定 session")
+    return parser.parse_args()
+
+
+def main() -> None:
+    raise SystemExit(run(parse_args()))
+
+
+if __name__ == "__main__":
+    main()
