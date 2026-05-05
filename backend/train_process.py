@@ -289,6 +289,68 @@ def _make_stage1_sampling_progress_cb(
     return _callback
 
 
+def run_evaluation(agent, config, stock_list, primary_code, eval_window=100):
+    """Run evaluation on test data without gradient computation.
+    
+    Args:
+        agent: PPOAgent with loaded policy
+        config: SystemConfig
+        stock_list: list of (code, dataset) tuples  
+        primary_code: primary stock code
+        eval_window: number of steps to evaluate
+    
+    Returns:
+        dict with eval metrics or {'eval_skipped_reason': '...'}
+    """
+    import torch
+    
+    try:
+        # Create independent eval env using test split
+        eval_stock_list = [(code, "test") for code, _ in stock_list]
+        eval_config = config
+        eval_config.env.train_mode = False
+        
+        from envs.stock_day_env import SingleStockDayEnv
+        eval_env = SingleStockDayEnv(eval_config)
+        eval_env.train_mode = False
+        
+        state = eval_env.reset()
+        
+        # Check if enough data
+        max_steps = min(eval_window, len(eval_env.dates) - eval_env.current_step - 1)
+        if max_steps < eval_config.env.seq_length + 10:
+            return {'eval_skipped_reason': f'Insufficient eval data: {max_steps} steps'}
+        
+        agent.policy.eval()
+        total_return = 0.0
+        actions = []
+        
+        with torch.no_grad():
+            for _ in range(max_steps):
+                state_tensor = torch.FloatTensor(state).unsqueeze(0).to(agent.device)
+                # Use deterministic action (mean, no noise)
+                action = agent.policy_old.actor(state_tensor).cpu().numpy()[0]
+                
+                state, reward, done, info = eval_env.step(action)
+                total_return += reward
+                actions.append(float(action))
+                
+                if done:
+                    break
+        
+        agent.policy.train()
+        
+        import numpy as np
+        return {
+            'eval_return': float(total_return),
+            'eval_excess': float(total_return - getattr(eval_env, '_benchmark_return', 0)),
+            'eval_action_mean': float(np.mean(actions)) if actions else 0.0,
+            'eval_action_std': float(np.std(actions)) if len(actions) > 1 else 0.0,
+        }
+    except Exception as e:
+        return {'eval_skipped_reason': str(e)}
+
+
 def run_training(
     session_id: str, config_dict: dict, resume_from: str = None, resume: bool = False
 ):
@@ -1611,6 +1673,17 @@ def run_training(
                 except Exception as e:
                     print(f"[{session_id}] Failed to save episode details: {e}")
 
+            # Episode-level evaluation
+            eval_summary = {}
+            if config.training.eval_interval > 0 and episode % config.training.eval_interval == 0:
+                eval_summary = run_evaluation(
+                    agent, config, stock_list, primary_code,
+                    eval_window=config.training.eval_window
+                )
+                eval_metrics_str = ", ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" 
+                                             for k, v in eval_summary.items())
+                print(f"[{session_id}] [Eval] Episode {episode}: {eval_metrics_str}")
+
             # 确定用于 total_reward 的值
             # Dual-Layer 模式下使用 learned_r 累加值，否则使用环境奖励
             display_total_reward = (
@@ -1660,6 +1733,12 @@ def run_training(
                     "has_details": (
                         is_best_reward or is_worst_reward or episode % 10 == 0
                     ),  # Flag for frontend
+                    # Embed eval results in episode record
+                    **(
+                        {"eval_summary": eval_summary}
+                        if eval_summary
+                        else {}
+                    ),
                     # === Dual-Layer 相关信息（条件性添加） ===
                     **(
                         {
