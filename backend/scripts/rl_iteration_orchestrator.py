@@ -670,6 +670,130 @@ def compact_backtest(backtest: Optional[Dict[str, Any]], mode: str) -> Optional[
     return {key: backtest.get(key) for key in keys if key in backtest}
 
 
+def snapshot_config(session_info: Dict[str, Any], mode: str) -> Dict[str, Any]:
+    """Extract a structured config snapshot for reproducibility and rollback."""
+    config = session_info.get("config") if isinstance(session_info.get("config"), dict) else {}
+    snap: Dict[str, Any] = {}
+
+    # --- Common training hyperparams ---
+    snap["lr_actor"] = config.get("lr_actor")
+    snap["lr_critic"] = config.get("lr_critic")
+    snap["K_epochs"] = config.get("K_epochs")
+    snap["dropout"] = config.get("dropout")
+    snap["gamma"] = config.get("gamma")
+    snap["hidden_dim"] = config.get("hidden_dim")
+    snap["architecture"] = config.get("architecture", "lstm_base")
+    snap["buffer_size"] = config.get("buffer_size")
+    snap["mini_batch_size"] = config.get("mini_batch_size")
+    snap["episode_num"] = config.get("episode_num") or config.get("total_episodes")
+
+    # --- Entropy & exploration ---
+    snap["entropy_coef"] = config.get("entropy_coef")
+    snap["entropy_coef_end"] = config.get("entropy_coef_end")
+    snap["entropy_decay_steps"] = config.get("entropy_decay_steps")
+
+    # --- Reward composition (single RL) ---
+    if mode == "single":
+        snap["reward_mode"] = config.get("reward_mode", "default")
+        snap["reward_weights"] = {
+            "weight_return": config.get("default_weight_return"),
+            "weight_downside": config.get("default_weight_downside"),
+            "weight_differential": config.get("default_weight_differential"),
+            "weight_treynor": config.get("default_weight_treynor"),
+        }
+        snap["reward_scales"] = {
+            "return_scale": config.get("default_return_scale"),
+            "diff_scale": config.get("default_diff_scale"),
+            "risk_free_rate": config.get("default_risk_free_rate_annual"),
+        }
+        snap["inaction_penalty"] = {
+            "strength": config.get("inaction_penalty_strength"),
+            "warmup": config.get("inaction_penalty_warmup"),
+            "max": config.get("inaction_penalty_max"),
+        }
+        snap["stock_configs"] = normalize_stock_configs(
+            config.get("stock_configs", session_info.get("stock_configs", []))
+        )
+
+    # --- Portfolio-specific config ---
+    if mode == "portfolio":
+        snap["reward_weights"] = {
+            "weight_return": config.get("weight_return"),
+            "weight_downside": config.get("weight_downside"),
+            "weight_differential": config.get("weight_differential"),
+            "weight_uncertainty": config.get("weight_uncertainty"),
+        }
+        snap["portfolio_params"] = {
+            "initial_cash": config.get("initial_cash"),
+            "use_curriculum": config.get("use_curriculum"),
+            "weight_uncertainty": config.get("weight_uncertainty"),
+            "uncertainty_threshold": config.get("uncertainty_threshold"),
+            "num_steps_per_episode": config.get("num_steps_per_episode"),
+        }
+        snap["stock_pool"] = normalize_stock_pool(
+            config.get("stock_pool", session_info.get("stock_pool", []))
+        )
+
+    # Clean up None values for readability
+    return {k: v for k, v in snap.items() if v is not None}
+
+
+def snapshot_backtest_summary(backtest: Optional[Dict[str, Any]], mode: str) -> Optional[Dict[str, Any]]:
+    """Create a structured summary of backtest results for the history record."""
+    if backtest is None:
+        return None
+    summary: Dict[str, Any] = {}
+
+    # Core performance
+    for key in ["total_return", "annualized_return", "max_drawdown", "sharpe_ratio",
+                "sortino_ratio", "win_rate", "total_trades", "calmar_ratio"]:
+        if key in backtest:
+            summary[key] = backtest[key]
+
+    if mode == "single":
+        for key in ["excess_return", "action_std", "buy_ratio", "sell_ratio", "hold_ratio",
+                    "avg_holding_period", "profit_factor"]:
+            if key in backtest:
+                summary[key] = backtest[key]
+    else:
+        for key in ["avg_hhi", "max_hhi", "final_value", "final_cash_ratio",
+                    "per_stock_return", "rebalance_count"]:
+            if key in backtest:
+                summary[key] = backtest[key]
+
+    return summary if summary else None
+
+
+def get_rollback_config(mode: str, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Retrieve the last known good config snapshot from iteration history for rollback."""
+    if not HISTORY_FILE.exists():
+        return None
+    try:
+        history = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    key = "portfolio" if mode == "portfolio" else "single_rl"
+    iterations = history.get(key, {}).get("iterations", [])
+
+    # If session_id specified, find the latest non-restart iteration for that session
+    candidates = iterations
+    if session_id:
+        candidates = [it for it in iterations if it.get("session_id") == session_id]
+
+    # Walk backwards to find an iteration with a config_snapshot
+    for it in reversed(candidates):
+        snap = it.get("config_snapshot")
+        if snap and it.get("action") != "STOP_AND_RESTART":
+            return snap
+    # Fallback: any iteration with a snapshot
+    for it in reversed(candidates):
+        snap = it.get("config_snapshot")
+        if snap:
+            return snap
+    return None
+
+
 def build_iteration(
     session_info: Dict[str, Any],
     diagnosis: Dict[str, Any],
@@ -691,6 +815,8 @@ def build_iteration(
         },
         "action": action,
         "adjustments": adjustments or {},
+        "config_snapshot": snapshot_config(session_info, mode),
+        "backtest_summary": snapshot_backtest_summary(session_info.get("backtest"), mode),
         "backtest": compact_backtest(session_info.get("backtest"), mode),
         "old_session_id": session_info.get("session_id") if action == "STOP_AND_RESTART" else None,
         "new_session_id": api_results.get("new_session_id") if isinstance(api_results, dict) else None,
@@ -716,6 +842,58 @@ def render_session_line(iteration: Dict[str, Any], mode_label: str) -> str:
 
 
 def run(args: argparse.Namespace) -> int:
+    # --- Rollback mode: print last good config and exit ---
+    if args.rollback:
+        snap = get_rollback_config(args.rollback)
+        if snap:
+            print(json.dumps(snap, indent=2, ensure_ascii=False))
+        else:
+            print(f"❌ 未找到 {args.rollback} 的历史配置快照")
+        return 0
+
+    # --- History mode: print iteration history summary ---
+    if args.history:
+        if not HISTORY_FILE.exists():
+            print("📭 无迭代历史记录")
+            return 0
+        try:
+            hist = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"❌ 读取历史失败: {exc}")
+            return 1
+        for label, key in [("单股 RL", "single_rl"), ("Portfolio", "portfolio")]:
+            iters = hist.get(key, {}).get("iterations", [])
+            if not iters:
+                print(f"\n{label}: 无记录")
+                continue
+            print(f"\n{'='*60}")
+            print(f"{label} 迭代历史 ({len(iters)} 条记录)")
+            print(f"{'='*60}")
+            for i, it in enumerate(iters):
+                ts = it.get("timestamp", "?")
+                sid = it.get("session_id", "?")[:12]
+                ep = it.get("episode", "?")
+                total = it.get("total_episodes") or "?"
+                best = it.get("best_reward")
+                best_str = f"{best:.1f}" if isinstance(best, (int, float)) else "N/A"
+                score = it.get("health_score", "?")
+                act = it.get("action", "?")
+                adj = it.get("adjustments", {})
+                adj_str = f" | 调参: {json.dumps(adj, ensure_ascii=False)}" if adj else ""
+                new_sid = it.get("new_session_id")
+                new_str = f" → {new_sid[:12]}" if new_sid else ""
+                summary = it.get("backtest_summary") or {}
+                perf_str = ""
+                if summary:
+                    tr = summary.get("total_return")
+                    dd = summary.get("max_drawdown")
+                    if tr is not None:
+                        perf_str = f" | return={tr:.1%}"
+                    if dd is not None:
+                        perf_str += f" dd={dd:.1%}"
+                print(f"  [{i+1}] {ts} | {sid} ep={ep}/{total} best={best_str} 健康={score} {act}{adj_str}{new_str}{perf_str}")
+        return 0
+
     if not acquire_lock():
         return 0
 
@@ -802,6 +980,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="RL 训练迭代编排器")
     parser.add_argument("--no-act", action="store_true", help="只采集诊断，不执行停止/重启动作")
     parser.add_argument("--session-id", help="只检查特定 session")
+    parser.add_argument("--rollback", choices=["single", "portfolio"], metavar="MODE",
+                        help="回退到上一轮已知良好的配置并打印 JSON（single/portfolio）")
+    parser.add_argument("--history", action="store_true", help="打印完整迭代历史摘要")
     return parser.parse_args()
 
 
