@@ -247,6 +247,23 @@ class PPOAgent:
         # Training state
         self.total_steps = 0
         self.total_updates = 0
+
+        # Entropy coefficient with annealing (from TrainingConfig)
+        if training_config is not None:
+            self.entropy_coef = training_config.entropy_coef
+            self.entropy_coef_end = training_config.entropy_coef_end
+            self.entropy_decay_steps = training_config.entropy_decay_steps
+        else:
+            self.entropy_coef = 0.05
+            self.entropy_coef_end = 0.01
+            self.entropy_decay_steps = 500000
+    
+    def _get_current_entropy_coef(self) -> float:
+        """Get current entropy coefficient with linear annealing based on total_updates."""
+        if self.entropy_decay_steps <= 0:
+            return self.entropy_coef
+        progress = min(1.0, self.total_updates / self.entropy_decay_steps)
+        return self.entropy_coef_end + (self.entropy_coef - self.entropy_coef_end) * (1.0 - progress)
     
     def add_callback(self, callback: TrainingCallback) -> None:
         """Add a training callback."""
@@ -572,7 +589,7 @@ class PPOAgent:
                 value_loss = 0.5 * self.MseLoss(state_values, returns).mean()
             # =====================================================
 
-            entropy_loss = -0.01 * dist_entropy  # Entropy coefficient unified to 0.01
+            entropy_loss = -self._get_current_entropy_coef() * dist_entropy
 
             # ========== Return Prediction Auxiliary Loss ==========
             return_pred_loss = torch.tensor(0.0, device=self.device)
@@ -1141,7 +1158,7 @@ class PPOAgent:
                 # =====================================================
 
                 # Entropy Loss
-                entropy_loss = -0.01 * dist_entropy.mean()
+                entropy_loss = -self._get_current_entropy_coef() * dist_entropy.mean()
 
                 # ========== Return Prediction Auxiliary Loss ==========
                 return_pred_loss = torch.tensor(0.0, device=self.device)
@@ -1395,7 +1412,7 @@ class PPOAgent:
             # Policy and value losses (element-wise for IS weighting)
             policy_loss = -torch.min(surr1, surr2)
             value_loss = self.MseLoss(state_values, td_targets)
-            entropy_loss = -0.01 * dist_entropy
+            entropy_loss = -self._get_current_entropy_coef() * dist_entropy
             
             # Apply importance sampling weights
             weighted_policy_loss = (policy_loss * is_weights).mean()
