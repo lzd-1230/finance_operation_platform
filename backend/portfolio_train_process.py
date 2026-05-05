@@ -593,9 +593,18 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                     # 价值损失 (使用 GAE returns)
                     value_loss = 0.5 * nn.MSELoss()(state_values, mb_returns)
 
-                    # 熵奖励（使用 Dirichlet 分布的熵）
+                    # 熵奖励（使用 Dirichlet 分布的熵，带线性退火）
                     entropy = dist.entropy().mean()
-                    entropy_bonus = self.config.training.entropy_coef * entropy
+                    # P0 退火: entropy_coef 从 0.05 退火到 0.01，同 PPO
+                    _ec_start = getattr(config.training, 'entropy_coef', 0.05)
+                    _ec_end = getattr(config.training, 'entropy_coef_end', 0.01)
+                    _ec_decay = getattr(config.training, 'entropy_decay_steps', 0)
+                    if _ec_decay > 0:
+                        _progress = min(1.0, episode / max(num_episodes - 1, 1))
+                        _ec = _ec_end + (_ec_start - _ec_end) * (1.0 - _progress)
+                    else:
+                        _ec = _ec_start
+                    entropy_bonus = _ec * entropy
 
                     # 总损失
                     loss = policy_loss + value_loss - entropy_bonus

@@ -200,7 +200,18 @@ class PortfolioTrainingSession:
                     # If last_updated is more than 10 minutes ago, mark as stale (increased from 5 minutes)
                     import time
                     last_updated = state.get('last_updated', 0)
-                    if last_updated > 0 and (time.time() - last_updated) > 600:  # 10 minutes
+                    if last_updated:
+                        try:
+                            # Parse ISO string to timestamp for comparison with time.time()
+                            if isinstance(last_updated, str):
+                                last_updated_ts = datetime.fromisoformat(last_updated).timestamp()
+                            else:
+                                last_updated_ts = float(last_updated)
+                        except (ValueError, TypeError):
+                            last_updated_ts = 0
+                    else:
+                        last_updated_ts = 0
+                    if last_updated_ts > 0 and (time.time() - last_updated_ts) > 600:  # 10 minutes
                         # State file hasn't been updated for 10+ minutes, likely a zombie session
                         self.status = PortfolioTrainingStatus.STALE
                         self.error_message = "Session appears to be stale (no updates for 10+ minutes)"
@@ -212,25 +223,11 @@ class PortfolioTrainingSession:
 
     def _check_process_alive(self, pid: int) -> bool:
         """Check if a process is still alive."""
-        import subprocess
         try:
-            # Windows-compatible process check using tasklist
-            result = subprocess.run(
-                ['tasklist', '/FI', f'PID eq {pid}'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-            # If PID not in output, process is dead
-            return str(pid) in result.stdout
-        except (subprocess.TimeoutExpired, FileNotFoundError, Exception):
-            # Fallback: try to import psutil or assume alive if check fails
-            try:
-                import psutil
-                return psutil.pid_exists(pid)
-            except ImportError:
-                # If we can't determine, assume it's alive to avoid false positives
-                return True
+            os.kill(pid, 0)
+            return True
+        except (OSError, PermissionError):
+            return False
 
     def _update_state_status(self, status: PortfolioTrainingStatus, error_message: str = None):
         """Update the status in the state file (database or JSON)."""
@@ -500,12 +497,22 @@ class PortfolioTrainingManager:
             log_file = log_dir / f"{session_id}.log"
             log_fh = open(log_file, 'w', encoding='utf-8')
 
+            # Fix cuDNN version conflict: remove ROS/CUDA paths from LD_LIBRARY_PATH
+            _clean_env = os.environ.copy()
+            _cuda_lib = _clean_env.get('LD_LIBRARY_PATH', '')
+            if '/usr/local/cuda' in _cuda_lib or '/opt/ros' in _cuda_lib:
+                _clean_env['LD_LIBRARY_PATH'] = ':'.join(
+                    p for p in _cuda_lib.split(':')
+                    if '/usr/local/cuda' not in p and '/opt/ros' not in p
+                )
+
             process = subprocess.Popen(
                 cmd,
                 cwd=os.path.dirname(script_path),
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env=_clean_env,
                 **kwargs
             )
 
@@ -513,6 +520,7 @@ class PortfolioTrainingManager:
 
             session.pid = process.pid
             session.status = PortfolioTrainingStatus.RUNNING
+            session.error_message = None
             session.start_time = datetime.now()
 
             print(f"[PortfolioTrainingManager] Started training process for session {session_id} (PID: {process.pid})")
@@ -577,12 +585,22 @@ class PortfolioTrainingManager:
             log_file = log_dir / f"{session_id}.log"
             log_fh = open(log_file, 'a', encoding='utf-8')
 
+            # Fix cuDNN version conflict (same as start_training)
+            _clean_env = os.environ.copy()
+            _cuda_lib = _clean_env.get('LD_LIBRARY_PATH', '')
+            if '/usr/local/cuda' in _cuda_lib or '/opt/ros' in _cuda_lib:
+                _clean_env['LD_LIBRARY_PATH'] = ':'.join(
+                    p for p in _cuda_lib.split(':')
+                    if '/usr/local/cuda' not in p and '/opt/ros' not in p
+                )
+
             process = subprocess.Popen(
                 cmd,
                 cwd=os.path.dirname(script_path),
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env=_clean_env,
                 **kwargs
             )
 
@@ -590,6 +608,7 @@ class PortfolioTrainingManager:
 
             session.pid = process.pid
             session.status = PortfolioTrainingStatus.RUNNING
+            session.error_message = None
             session.start_time = datetime.now()
 
             print(f"[PortfolioTrainingManager] Resumed training process for session {session_id} (PID: {process.pid})")

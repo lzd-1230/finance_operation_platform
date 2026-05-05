@@ -410,12 +410,23 @@ class TrainingManager:
             log_file = log_dir / f"{session_id}.log"
             log_fh = open(log_file, 'w', encoding='utf-8')
 
+            # Fix cuDNN version conflict: remove ROS/CUDA paths from LD_LIBRARY_PATH
+            # PyTorch bundles its own cuDNN; system CUDA libs cause version mismatch
+            _clean_env = os.environ.copy()
+            _cuda_lib = _clean_env.get('LD_LIBRARY_PATH', '')
+            if '/usr/local/cuda' in _cuda_lib or '/opt/ros' in _cuda_lib:
+                _clean_env['LD_LIBRARY_PATH'] = ':'.join(
+                    p for p in _cuda_lib.split(':')
+                    if '/usr/local/cuda' not in p and '/opt/ros' not in p
+                )
+
             process = subprocess.Popen(
                 cmd,
                 cwd=os.path.dirname(script_path),
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env=_clean_env,
                 **kwargs
             )
 
@@ -530,12 +541,22 @@ class TrainingManager:
             log_file = log_dir / f"{session_id}.log"
             log_fh = open(log_file, 'a', encoding='utf-8')  # Append mode for resume
 
+            # Fix cuDNN version conflict (same as start_training)
+            _clean_env = os.environ.copy()
+            _cuda_lib = _clean_env.get('LD_LIBRARY_PATH', '')
+            if '/usr/local/cuda' in _cuda_lib or '/opt/ros' in _cuda_lib:
+                _clean_env['LD_LIBRARY_PATH'] = ':'.join(
+                    p for p in _cuda_lib.split(':')
+                    if '/usr/local/cuda' not in p and '/opt/ros' not in p
+                )
+
             process = subprocess.Popen(
                 cmd,
                 cwd=os.path.dirname(script_path),
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env=_clean_env,
                 **kwargs
             )
 
