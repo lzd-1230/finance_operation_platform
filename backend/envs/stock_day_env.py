@@ -126,6 +126,15 @@ class SingleStockDayEnv:
         # Episode tracking for cumulative differential return (Formula 4 compliance)
         self.episode_excess_returns = []
 
+        # Inaction penalty tracking
+        self._flat_inaction_steps = 0  # empty position, no trading
+        self._position_hold_steps = 0  # holding position (not penalized)
+
+        # Inaction penalty config
+        self.inaction_penalty_strength = self.config.training.inaction_penalty_strength
+        self.inaction_penalty_warmup = self.config.training.inaction_penalty_warmup
+        self.inaction_penalty_max = self.config.training.inaction_penalty_max
+
         # Uncertainty estimation (initialized via set_policy_for_uncertainty)
         self.uncertainty_estimator: Optional['UncertaintyEstimator'] = None
         self.uncertainty_enabled = getattr(self.env_config, 'uncertainty_enabled', True)
@@ -531,6 +540,10 @@ class SingleStockDayEnv:
         # Reset cumulative differential return tracking
         self.episode_excess_returns = []
 
+        # Reset inaction penalty tracking
+        self._flat_inaction_steps = 0
+        self._position_hold_steps = 0
+
         # 新增：记录收盘价资产用于差分收益计算（与市场基准保持一致）
         # 使用收盘价计算策略收益，确保与市场基准使用相同的价格类型
         if self.date > 0:
@@ -647,6 +660,17 @@ class SingleStockDayEnv:
             # This indicates a bug - log it but prevent crash
             print(f"WARNING: Negative asset detected! balance={self.balance}, stock={self.stock_owned}, price={current_price}")
             self.asset = max(0, self.balance)  # At minimum, asset = cash balance
+        
+        # Track inaction for penalty: use actual position change (not raw action)
+        # _filter_continuous_action() may suppress the action, so check stock_owned delta
+        action_taken = (self.stock_owned != prev_stock)
+        if action_taken:  # position changed (buy/sell executed)
+            self._flat_inaction_steps = 0
+            self._position_hold_steps = 0
+        elif self.stock_owned > 0:  # holding position
+            self._position_hold_steps += 1
+        else:  # flat and no trade
+            self._flat_inaction_steps += 1
         
         # ========== COMPOSITE REWARD FUNCTION (Based on Risk-Aware RL Paper) ==========
         # R = w1 * R_ann - w2 * σ_down + w3 * D_ret + w4 * T_ry
@@ -956,6 +980,17 @@ class SingleStockDayEnv:
                 terminal_diff_reward = rc.default_terminal_diff_scale * np.tanh(final_excess_pct / rc.default_terminal_diff_scale)
                 reward += terminal_diff_reward
         
+        # Inaction penalty: penalize flat+no-trading (not holding position)
+        inaction_penalty = 0.0
+        if self._flat_inaction_steps > self.inaction_penalty_warmup:
+            import math
+            excess = self._flat_inaction_steps - self.inaction_penalty_warmup
+            inaction_penalty = min(
+                self.inaction_penalty_strength * math.log(1 + excess),
+                self.inaction_penalty_max
+            )
+            reward -= inaction_penalty
+        
         # Get next state
         if terminated:
             next_state = np.zeros((self.seq_length, self.df.shape[1] + 3))
@@ -1005,6 +1040,7 @@ class SingleStockDayEnv:
                 "swing_alpha_weighted": (
                     w3 * differential_return if rc.reward_mode == "swing" else 0.0
                 ),
+                "inaction_penalty": -inaction_penalty,  # negative value for logging
             },
             # MHV (Multi-Head Value) reward vector - 5 heads matching config
             # Head 0: Return (annualized_return + terminal_reward)
@@ -1022,7 +1058,9 @@ class SingleStockDayEnv:
             "date": self.dates[date_idx] if date_idx >= 0 else "Unknown",
             "trade_amount": sum(t['amount'] for t in self.recent_trades) if hasattr(self, 'recent_trades') else 0,
             "flat_steps": self._flat_steps,
-            "flat_penalty": flat_penalty
+            "flat_penalty": flat_penalty,
+            "flat_inaction_steps": self._flat_inaction_steps,
+            "inaction_penalty": inaction_penalty,
         }
 
         # 添加收益率预测标签 (辅助任务)
