@@ -987,7 +987,6 @@ class SingleStockDayEnv:
         # Inaction penalty: penalize flat+no-trading (not holding position)
         inaction_penalty = 0.0
         if self._flat_inaction_steps > self.inaction_penalty_warmup:
-            import math
             excess = self._flat_inaction_steps - self.inaction_penalty_warmup
             inaction_penalty = min(
                 self.inaction_penalty_strength * math.log(1 + excess),
