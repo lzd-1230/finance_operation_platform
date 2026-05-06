@@ -4,11 +4,14 @@ Stock trading environment for daily trading simulation.
 
 import os
 import sys
+import math
 from typing import Tuple, Dict, Any, Optional, List
 import numpy as np
 import pandas as pd
 # Fixed scaling constants (replacing MinMaxScaler)
 # Removed: from sklearn.preprocessing import MinMaxScaler
+
+DD_PENALTY_SCALE = 3.0
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -931,7 +934,8 @@ class SingleStockDayEnv:
             drawdown_penalty = 0.0
             if self.asset < reward_denominator * rc.default_drawdown_threshold:
                 drawdown = (reward_denominator - self.asset) / reward_denominator
-                drawdown_penalty = drawdown * rc.default_drawdown_penalty_scale
+                raw_dd = max(0.0, drawdown * rc.default_drawdown_penalty_scale)
+                drawdown_penalty = DD_PENALTY_SCALE * math.tanh(raw_dd / DD_PENALTY_SCALE)
 
             # Normalize components to comparable scales (paper recommendation)
             # 修复后的范围:
