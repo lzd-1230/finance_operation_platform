@@ -14,7 +14,7 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning, sse_test, health, benchmark
+from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning, sse_test, health, benchmark, rule_backtest
 from backtest.manager import get_process_manager
 from prompt_tuning.session_manager import get_tuning_session_manager
 
@@ -94,6 +94,7 @@ def create_app() -> FastAPI:
     app.include_router(portfolio.router, prefix="/api/portfolio", tags=["Portfolio Trading"])
     app.include_router(prompt_tuning.router, prefix="/api/tuning", tags=["Prompt Tuning"])
     app.include_router(benchmark.router, prefix="/api/benchmark", tags=["Benchmark"])
+    app.include_router(rule_backtest.router, prefix="/api/rule-backtest", tags=["Rule Backtest"])
     app.include_router(sse_test.router, prefix="/api/sse", tags=["SSE Test"])
     app.include_router(health.router, tags=["Health Check"])
 
