@@ -11,7 +11,7 @@ import pandas as pd
 # Fixed scaling constants (replacing MinMaxScaler)
 # Removed: from sklearn.preprocessing import MinMaxScaler
 
-DD_PENALTY_SCALE = 3.0
+DD_PENALTY_SCALE = 1.0
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

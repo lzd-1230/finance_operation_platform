@@ -463,7 +463,7 @@ class RewardConfig:
     default_terminal_diff_scale: float = 15.0
     # Drawdown
     default_drawdown_threshold: float = 0.8
-    default_drawdown_penalty_scale: float = 10.0
+    default_drawdown_penalty_scale: float = 1.0
     # Transaction
     default_transaction_multiplier: float = 2.0
     default_transaction_cap: float = 1.0
