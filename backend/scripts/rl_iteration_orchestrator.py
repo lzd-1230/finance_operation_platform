@@ -408,6 +408,208 @@ def collect_portfolio(session_filter: Optional[str] = None) -> List[Dict[str, An
     return sessions
 
 
+# ---------------------------------------------------------------------------
+# Dead session recovery: detect failed / completed sessions for auto-restart
+# ---------------------------------------------------------------------------
+
+# Default configs for auto-restart (used when no previous config available)
+DEFAULT_SINGLE_RESTART_CONFIG: Dict[str, Any] = {
+    "stock_configs": [
+        {"code": "300750", "dataset": "raw"},
+        {"code": "600177", "dataset": "raw"},
+        {"code": "601919", "dataset": "raw"},
+        {"code": "510300", "dataset": "raw"},
+        {"code": "518880", "dataset": "raw"},
+        {"code": "513130", "dataset": "raw"},
+        {"code": "159819", "dataset": "raw"},
+    ],
+    "stock_code": "300750",
+    "episode_num": 5000,
+    "lr_actor": 0.0003,
+    "lr_critic": 0.003,
+    "K_epochs": 10,
+    "eps_clip": 0.2,
+    "gamma": 0.99,
+    "buffer_size": 2048,
+    "mini_batch_size": 64,
+    "hidden_dim": 256,
+    "dropout": 0.2,
+    "architecture": "lstm_base",
+    "use_gae": True,
+    "normalize_advantage": True,
+    "random_init": True,
+    "use_mhv": True,
+}
+
+DEFAULT_PORTFOLIO_RESTART_CONFIG: Dict[str, Any] = {
+    "stock_pool": [
+        {"code": "601919", "dataset": "raw"},
+        {"code": "518880", "dataset": "raw"},
+        {"code": "513130", "dataset": "raw"},
+    ],
+    "initial_cash": 1000000,
+    "num_episodes": 1000,
+    "num_steps_per_episode": 1000,
+    "hidden_dim": 256,
+    "dropout": 0.2,
+    "use_curriculum": True,
+}
+
+
+def _find_latest_session(state_dir: Path, prefix: str = "") -> Optional[Dict[str, Any]]:
+    """Find the most recently modified session state file in a directory."""
+    candidates = []
+    for path in iter_state_files(state_dir):
+        state = load_json_file(path)
+        if state and state.get("session_id"):
+            candidates.append(state)
+    if not candidates:
+        return None
+    # Sort by last_updated or start_time descending
+    def _sort_key(s: Dict[str, Any]) -> str:
+        return str(s.get("last_updated") or s.get("start_time") or "")
+    candidates.sort(key=_sort_key, reverse=True)
+    return candidates[0]
+
+
+def diagnose_dead_session(dead_state: Dict[str, Any], mode: str) -> Dict[str, Any]:
+    """Diagnose why a session ended (failed or completed) and decide what to do.
+
+    Returns:
+        {
+            "action": "RESTART" | "RESTART_ADJUSTED" | "SKIP",
+            "reason": str,
+            "adjustments": dict,
+            "progress_pct": float,
+        }
+    """
+    status = str(dead_state.get("status", "unknown"))
+    error_msg = str(dead_state.get("error_message", ""))
+    episode = int(dead_state.get("current_episode") or dead_state.get("episode") or 0)
+    total = int(dead_state.get("total_episodes") or
+                (dead_state.get("config", {}).get("episode_num") or
+                 dead_state.get("config", {}).get("num_episodes") or 1))
+    progress = episode / max(total, 1)
+
+    result: Dict[str, Any] = {
+        "action": "SKIP",
+        "reason": "",
+        "adjustments": {},
+        "progress_pct": round(progress * 100, 1),
+    }
+
+    if status == "completed":
+        # Normal completion - restart with same config for next iteration
+        best = dead_state.get("best_reward")
+        result["action"] = "RESTART"
+        result["reason"] = f"正常完成 {episode}/{total} ep, best_reward={best}"
+        return result
+
+    # status == "failed" or other abnormal
+    # Classify error
+    error_lower = error_msg.lower()
+
+    if "killed" in error_lower or "signal" in error_lower:
+        result["action"] = "RESTART"
+        result["reason"] = f"进程被杀 (进度 {progress:.0%}): {error_msg[:100]}"
+    elif "out of memory" in error_lower or "cuda" in error_lower:
+        result["action"] = "RESTART_ADJUSTED"
+        result["reason"] = f"内存/GPU错误 (进度 {progress:.0%}): {error_msg[:100]}"
+        result["adjustments"] = {"buffer_size": 1024}
+    elif "unboundlocal" in error_lower or "import" in error_lower or "syntax" in error_lower:
+        # Code error - don't restart, need human fix
+        result["action"] = "SKIP"
+        result["reason"] = f"代码错误，需人工修复: {error_msg[:100]}"
+    elif progress < 0.05:
+        # Failed very early - probably config/env issue
+        result["action"] = "RESTART"
+        result["reason"] = f"极早期失败 ({episode}ep): {error_msg[:100]}"
+    else:
+        # Failed mid-training - restart with same config
+        result["action"] = "RESTART"
+        result["reason"] = f"训练中途失败 (进度 {progress:.0%}): {error_msg[:100]}"
+
+    return result
+
+
+def execute_restart(
+    dead_state: Dict[str, Any],
+    diagnosis: Dict[str, Any],
+    mode: str,
+    api_available: bool = True,
+) -> Dict[str, Any]:
+    """Start a new training session to replace a dead/completed one.
+
+    Returns:
+        {"success": bool, "new_session_id": str|None, "error": str|None}
+    """
+    result: Dict[str, Any] = {"success": False, "new_session_id": None, "error": None}
+
+    if not api_available:
+        result["error"] = "API不可达，无法启动新训练"
+        return result
+
+    # Build payload from dead session's config, with adjustments
+    config = dead_state.get("config") if isinstance(dead_state.get("config"), dict) else {}
+    adjustments = diagnosis.get("adjustments", {})
+
+    if mode == "single":
+        payload = _build_single_restart_payload(config, adjustments)
+        start_path = "/api/training/start"
+    else:
+        payload = _build_portfolio_restart_payload(config, adjustments)
+        start_path = "/api/portfolio/training/start"
+
+    try:
+        log(f"🚀 启动新 {mode} 训练 (替代已结束的 session)")
+        response = api_post(start_path, payload)
+        new_sid = response.get("session_id") if isinstance(response, dict) else None
+        result["success"] = bool(new_sid)
+        result["new_session_id"] = new_sid
+        result["payload_used"] = payload
+        if not new_sid:
+            result["error"] = f"API未返回session_id: {response}"
+    except Exception as exc:
+        result["error"] = f"启动新训练失败: {exc}"
+        log(f"❌ {result['error']}")
+
+    return result
+
+
+def _build_single_restart_payload(
+    old_config: Dict[str, Any], adjustments: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Build API payload for restarting a single-stock RL training."""
+    base = dict(DEFAULT_SINGLE_RESTART_CONFIG)
+    # Override with old config values where available
+    for key in [
+        "stock_configs", "stock_code", "episode_num", "lr_actor", "lr_critic",
+        "K_epochs", "eps_clip", "gamma", "buffer_size", "mini_batch_size",
+        "hidden_dim", "dropout", "architecture", "use_gae", "normalize_advantage",
+        "random_init", "use_mhv",
+    ]:
+        if key in old_config and old_config[key] is not None:
+            base[key] = old_config[key]
+    # Apply adjustments
+    base.update(adjustments)
+    return base
+
+
+def _build_portfolio_restart_payload(
+    old_config: Dict[str, Any], adjustments: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Build API payload for restarting a portfolio training."""
+    base = dict(DEFAULT_PORTFOLIO_RESTART_CONFIG)
+    for key in [
+        "stock_pool", "initial_cash", "num_episodes", "num_steps_per_episode",
+        "hidden_dim", "dropout", "use_curriculum",
+    ]:
+        if key in old_config and old_config[key] is not None:
+            base[key] = old_config[key]
+    base.update(adjustments)
+    return base
+
+
 def recent_iterations(history_iterations: List[Dict[str, Any]], session_id: str, limit: int = 5) -> List[Dict[str, Any]]:
     filtered = [it for it in history_iterations if it.get("session_id") == session_id]
     return filtered[-limit:]
@@ -1158,10 +1360,62 @@ def run(args: argparse.Namespace) -> int:
         portfolio_sessions = collect_portfolio(args.session_id)
 
         all_sessions = single_sessions + portfolio_sessions
+
+        # --- Recovery layer: check for dead/completed sessions ---
+        recovery_log: List[str] = []
+
+        if not single_sessions:
+            dead = _find_latest_session(SINGLE_STATE_DIR)
+            if dead and str(dead.get("status", "")) in ("failed", "completed"):
+                diag = diagnose_dead_session(dead, "single")
+                recovery_log.append(
+                    f"单股 RL 无活跃session — 最近 {dead.get('session_id','?')} "
+                    f"状态={dead.get('status')} 进度={diag['progress_pct']}% — {diag['reason']}"
+                )
+                if diag["action"] != "SKIP":
+                    restart_result = execute_restart(dead, diag, "single", api_available=api_available)
+                    if restart_result.get("success"):
+                        recovery_log.append(
+                            f"  ✅ 已启动新单股训练: {restart_result['new_session_id']}"
+                        )
+                        # Re-collect to include the new session
+                        single_sessions = collect_single_rl(args.session_id)
+                    else:
+                        recovery_log.append(
+                            f"  ❌ 启动失败: {restart_result.get('error', 'unknown')}"
+                        )
+
+        if not portfolio_sessions:
+            dead = _find_latest_session(PORTFOLIO_STATE_DIR, prefix="portfolio_")
+            if dead and str(dead.get("status", "")) in ("failed", "completed"):
+                diag = diagnose_dead_session(dead, "portfolio")
+                recovery_log.append(
+                    f"Portfolio 无活跃session — 最近 {dead.get('session_id','?')} "
+                    f"状态={dead.get('status')} 进度={diag['progress_pct']}% — {diag['reason']}"
+                )
+                if diag["action"] != "SKIP":
+                    restart_result = execute_restart(dead, diag, "portfolio", api_available=api_available)
+                    if restart_result.get("success"):
+                        recovery_log.append(
+                            f"  ✅ 已启动新Portfolio训练: {restart_result['new_session_id']}"
+                        )
+                        portfolio_sessions = collect_portfolio(args.session_id)
+                    else:
+                        recovery_log.append(
+                            f"  ❌ 启动失败: {restart_result.get('error', 'unknown')}"
+                        )
+
+        # Re-check after recovery attempts
+        all_sessions = single_sessions + portfolio_sessions
         if not all_sessions:
             print("📭 当前无活跃训练 session")
             if api_unreachable:
                 print("⚠️ API不可达，行动阶段已跳过")
+            if recovery_log:
+                print("")
+                print("🔄 恢复尝试:")
+                for line in recovery_log:
+                    print(f"  {line}")
             return 0
 
         if api_unreachable:
@@ -1213,6 +1467,12 @@ def run(args: argparse.Namespace) -> int:
             print("⚠️ API不可达，行动阶段已跳过")
         print(f"历史文件: {HISTORY_FILE}")
         print("")
+
+        if recovery_log:
+            print("")
+            print("🔄 恢复操作:")
+            for line in recovery_log:
+                print(f"  {line}")
 
         for iteration in new_iterations["single_rl"]:
             print(render_session_line(iteration, "单股"))
