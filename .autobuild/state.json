@@ -1,13 +1,13 @@
 {
   "version": 2,
-  "status": "ready",
+  "status": "running",
   "spec": ".planning/strategy-backtest-plan.md",
   "created_at": "2026-05-07T03:10:00Z",
   "phases": [
     {
       "id": "phase-1",
       "name": "策略引擎核心 + 单股票回测后端",
-      "status": "pending",
+      "status": "running",
       "files": [
         "backend/rule_backtest/__init__.py",
         "backend/rule_backtest/schemas.py",
@@ -23,17 +23,19 @@
       ],
       "test_files": [],
       "depends_on": [],
-      "parallel_with": ["phase-2"],
+      "parallel_with": [
+        "phase-2"
+      ],
       "branch": "phase/1-strategy-engine",
       "prompt_file": ".autobuild/prompts/phase-1.txt",
-      "started_at": null,
+      "started_at": "2026-05-07T03:15:00Z",
       "finished_at": null,
-      "process_id": null
+      "process_id": "proc_606b23068292"
     },
     {
       "id": "phase-2",
       "name": "前端: 传统策略回测页面",
-      "status": "pending",
+      "status": "running",
       "files": [
         "frontend/src/views/RuleBacktest.vue",
         "frontend/src/components/rule-backtest/StrategyTemplatePanel.vue",
@@ -46,12 +48,14 @@
       ],
       "test_files": [],
       "depends_on": [],
-      "parallel_with": ["phase-1"],
+      "parallel_with": [
+        "phase-1"
+      ],
       "branch": "phase/2-rule-backtest-frontend",
       "prompt_file": ".autobuild/prompts/phase-2.txt",
-      "started_at": null,
+      "started_at": "2026-05-07T03:15:00Z",
       "finished_at": null,
-      "process_id": null
+      "process_id": "proc_b00c74ef51d3"
     },
     {
       "id": "phase-3",
@@ -67,7 +71,9 @@
         "backend/rule_backtest/storage/strategy_store.py"
       ],
       "test_files": [],
-      "depends_on": ["phase-1"],
+      "depends_on": [
+        "phase-1"
+      ],
       "parallel_with": [],
       "branch": "phase/3-llm-translator",
       "prompt_file": ".autobuild/prompts/phase-3.txt",
@@ -89,7 +95,9 @@
         "backend/api/routes/strategy_radar.py"
       ],
       "test_files": [],
-      "depends_on": ["phase-1"],
+      "depends_on": [
+        "phase-1"
+      ],
       "parallel_with": [],
       "branch": "phase/4-strategy-radar",
       "prompt_file": ".autobuild/prompts/phase-4.txt",
@@ -110,7 +118,11 @@
         "frontend/src/components/rule-backtest/DistributionCharts.vue"
       ],
       "test_files": [],
-      "depends_on": ["phase-2", "phase-3", "phase-4"],
+      "depends_on": [
+        "phase-2",
+        "phase-3",
+        "phase-4"
+      ],
       "parallel_with": [],
       "branch": "phase/5-radar-frontend-integration",
       "prompt_file": ".autobuild/prompts/phase-5.txt",

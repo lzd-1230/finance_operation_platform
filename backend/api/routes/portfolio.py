@@ -358,11 +358,6 @@ async def list_training_sessions():
         s_copy["session_id"] = s_copy.pop("id")
         s_copy["episode"] = s_copy.pop("current_episode")
 
-        # Normalize status: if not 'completed', treat as 'running'
-        status = s_copy.get("status", "pending")
-        if status != "completed":
-            s_copy["status"] = "running"
-
         converted_sessions.append(s_copy)
 
     return {"sessions": converted_sessions}

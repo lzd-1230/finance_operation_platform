@@ -4,6 +4,7 @@ RiskMetrics - 金融风险指标计算（共享层）
 从 stock_day_env.py 提取的风险指标计算功能。
 """
 
+import math
 import numpy as np
 from typing import List, Optional
 
@@ -51,7 +52,7 @@ class RiskMetrics:
             return 1.0
 
         # Calculate variance of market returns
-        market_variance = np.var(m_returns)
+        market_variance = np.var(m_returns, ddof=1)
         if market_variance < 1e-10:
             return 1.0
 
@@ -86,12 +87,12 @@ class RiskMetrics:
         if len(returns) < 2:
             return 0.0
 
-        # Convert to percentage
-        returns_pct = np.array(returns) * 100
+        # Work in decimal form (same magnitude as input returns)
+        returns_arr = np.array(returns)
 
         # Calculate squared negatives
         squared_negatives = []
-        for r in returns_pct:
+        for r in returns_arr:
             if r < threshold:
                 squared_negatives.append(r ** 2)
             else:
@@ -270,11 +271,11 @@ class RiskMetrics:
         # Calculate downside deviation
         downside_returns = returns[returns < 0]
         if len(downside_returns) == 0:
-            return float('inf') if excess_return > 0 else 0.0
+            return math.copysign(1e6, excess_return)
 
         downside_std = np.std(downside_returns)
         if downside_std < 1e-10:
-            return float('inf') if excess_return > 0 else 0.0
+            return math.copysign(1e6, excess_return)
 
         return excess_return / downside_std * np.sqrt(252)
 

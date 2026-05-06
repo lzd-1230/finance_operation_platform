@@ -288,7 +288,7 @@ class ContinuousActorCritic(nn.Module):
         num_residual_lstm: int = 3,
         num_residual_fc: int = 3,
         dropout: float = 0.2,
-        init_log_std: float = 0.0,
+        init_log_std: float = -2.0,
         architecture: str = "lstm_base",
         seq_len: int = 10,
         n_heads: int = 8,
@@ -358,8 +358,8 @@ class ContinuousActorCritic(nn.Module):
 
         # Learnable log standard deviation with bounds to prevent exploration collapse
         self.log_std = nn.Parameter(torch.ones(1) * init_log_std)
-        self.min_log_std = -1.0  # min std = exp(-1) ≈ 0.368
-        self.max_log_std = 0.5  # max std = exp(0.5) ≈ 1.65
+        self.min_log_std = -4.0  # min std = exp(-4) ≈ 0.018
+        self.max_log_std = -1.0  # max std = exp(-1) ≈ 0.368
 
         # ==================== Critic (独立 backbone) ====================
         if architecture == "itransformer":
@@ -544,13 +544,15 @@ class ContinuousActorCritic(nn.Module):
         dist = Normal(mean, std)
 
         if deterministic:
-            action = mean
+            z = mean
         else:
-            action = dist.sample()
-            action = action.clamp(-1, 1)  # Ensure within bounds
+            # tanh-squashed Normal: naturally maps samples into (-1, 1)
+            z = dist.sample()
+        action = torch.tanh(z)
 
-        # Log prob with correction for tanh squashing
-        log_prob = dist.log_prob(action).sum(dim=-1)
+        # Correct log_prob with tanh correction.
+        log_prob = dist.log_prob(z) - torch.log(1 - action.pow(2) + 1e-6)
+        log_prob = log_prob.sum(dim=-1) if log_prob.dim() > 1 else log_prob
 
         # Critic forward
         state_value = self.critic_forward(state)
@@ -571,13 +573,17 @@ class ContinuousActorCritic(nn.Module):
         # Actor forward
         _, mean, std = self.actor_forward(state)
 
-        dist = Normal(mean, std)
-
         # Ensure action has correct shape for log_prob
         if action.dim() == 1:
             action = action.unsqueeze(-1)
 
-        log_prob = dist.log_prob(action).sum(dim=-1)
+        # Recover pre-squash action z = atanh(action) for tanh-squashed Normal.
+        z = torch.log((1 + action) / (1 - action + 1e-6)) / 2
+        z = z.clamp(-5.0, 5.0)
+
+        dist = Normal(mean, std)
+        log_prob = dist.log_prob(z) - torch.log(1 - action.pow(2) + 1e-6)
+        log_prob = log_prob.sum(dim=-1) if log_prob.dim() > 1 else log_prob
         entropy = dist.entropy().sum(dim=-1)
 
         # Critic forward

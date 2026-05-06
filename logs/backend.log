@@ -1,0 +1,179 @@
+/home/lzd-wsl/.local/lib/python3.10/site-packages/py_mini_racer/py_mini_racer.py:15: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  import pkg_resources
+INFO:     Started server process [295895]
+INFO:     Waiting for application startup.
+Database not available: PyMySQL and DBUtils are required for MySQL support. Install them with: pip install pymysql dbutils, JSON fallback=True
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+[ModelRegistry] Registered architecture: itransformer
+[API] Server starting up...
+[BacktestStateManager] Started periodic cleanup thread
+[BacktestStateManager] Initialized. State directory: /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/backtest_state
+[BacktestProcessManager] Initialized
+INFO:     127.0.0.1:45360 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45412 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45426 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48004 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48670 - "GET /api/training/4f3c43a3/detail HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48672 - "GET /api/training/4f3c43a3/detail HTTP/1.1" 200 OK
+Database not available: PyMySQL and DBUtils are required for MySQL support. Install them with: pip install pymysql dbutils, JSON fallback=True
+Error loading test_updating_session.json from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading portfolio_7e5f48da_stop.json from JSON: Expecting value: line 1 column 1 (char 0)
+Database not available: PyMySQL and DBUtils are required for MySQL support. Install them with: pip install pymysql dbutils, JSON fallback=True
+Error loading test_updating_session.json from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading portfolio_7e5f48da_stop.json from JSON: Expecting value: line 1 column 1 (char 0)
+Error loading state test_updating_session from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading state portfolio_7e5f48da_stop from JSON: Expecting value: line 1 column 1 (char 0)
+[Portfolio Recovery] Loaded session portfolio_0b16d7cb from database: failed
+[Portfolio Recovery] Loaded session portfolio_7e5f48da from database: stopped
+[Portfolio Recovery] Loaded session portfolio_c2afd1ad from database: completed
+[Portfolio Recovery] Loaded session portfolio_0d72f140 from database: completed
+[Portfolio Recovery] Loaded session portfolio_b9a124d6 from database: failed
+[Portfolio Recovery] Loaded session portfolio_c5f89dfe from database: failed
+[test_updating_session] WARNING: State file unreadable after 6 attempts: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+[portfolio_7e5f48da_stop] WARNING: State file unreadable after 6 attempts: Expecting value: line 1 column 1 (char 0)
+INFO:     127.0.0.1:48092 - "GET /api/portfolio/training/sessions HTTP/1.1" 200 OK
+Error loading test_updating_session.json from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading portfolio_7e5f48da_stop.json from JSON: Expecting value: line 1 column 1 (char 0)
+Error loading state test_updating_session from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading state portfolio_7e5f48da_stop from JSON: Expecting value: line 1 column 1 (char 0)
+[test_updating_session] WARNING: State file unreadable after 6 attempts: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+[portfolio_7e5f48da_stop] WARNING: State file unreadable after 6 attempts: Expecting value: line 1 column 1 (char 0)
+INFO:     127.0.0.1:47320 - "GET /api/portfolio/training/sessions HTTP/1.1" 200 OK
+[PortfolioTrainingManager] Resume training log file: /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/portfolio_state/logs/portfolio_0b16d7cb.log
+[PortfolioTrainingManager] Resumed training process for session portfolio_0b16d7cb (PID: 296335)
+INFO:     127.0.0.1:48148 - "POST /api/portfolio/training/portfolio_0b16d7cb/resume HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48154 - "GET /api/health HTTP/1.1" 200 OK
+Error loading test_updating_session.json from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading portfolio_7e5f48da_stop.json from JSON: Expecting value: line 1 column 1 (char 0)
+Error loading state test_updating_session from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading state portfolio_7e5f48da_stop from JSON: Expecting value: line 1 column 1 (char 0)
+[test_updating_session] WARNING: State file unreadable after 6 attempts: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+[portfolio_7e5f48da_stop] WARNING: State file unreadable after 6 attempts: Expecting value: line 1 column 1 (char 0)
+INFO:     127.0.0.1:48638 - "GET /api/portfolio/training/sessions HTTP/1.1" 200 OK
+Error loading test_updating_session.json from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading portfolio_7e5f48da_stop.json from JSON: Expecting value: line 1 column 1 (char 0)
+Error loading state test_updating_session from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading state portfolio_7e5f48da_stop from JSON: Expecting value: line 1 column 1 (char 0)
+[test_updating_session] WARNING: State file unreadable after 6 attempts: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+[portfolio_7e5f48da_stop] WARNING: State file unreadable after 6 attempts: Expecting value: line 1 column 1 (char 0)
+INFO:     127.0.0.1:46786 - "GET /api/portfolio/training/sessions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46098 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45124 - "GET /api/health HTTP/1.1" 200 OK
+Error loading test_updating_session.json from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading portfolio_7e5f48da_stop.json from JSON: Expecting value: line 1 column 1 (char 0)
+Error loading state test_updating_session from JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+Error loading state portfolio_7e5f48da_stop from JSON: Expecting value: line 1 column 1 (char 0)
+[test_updating_session] WARNING: State file unreadable after 6 attempts: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+[portfolio_7e5f48da_stop] WARNING: State file unreadable after 6 attempts: Expecting value: line 1 column 1 (char 0)
+INFO:     127.0.0.1:46902 - "GET /api/portfolio/training/sessions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48660 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48402 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47370 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45894 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45280 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48406 - "GET /api/health HTTP/1.1" 200 OK
+[BacktestStateManager] Cleaned dead-process lock (PID=301247): /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/backtest_state/llm/0587950a.lock
+[BacktestStateManager] Periodic cleanup: cleaned 1 stale locks
+INFO:     127.0.0.1:47024 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47210 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47658 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45102 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48628 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45046 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48532 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45524 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45036 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45496 - "GET /api/health HTTP/1.1" 200 OK
+[BacktestStateManager] Cleaned invalid lock: /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/backtest_state/llm/4a28a519.lock
+[BacktestStateManager] Periodic cleanup: cleaned 1 stale locks
+INFO:     127.0.0.1:48466 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47270 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45084 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46284 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46690 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48576 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47000 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47218 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47386 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:45166 - "GET /api/health HTTP/1.1" 200 OK
+[BacktestStateManager] Cleaned dead-process lock (PID=312357): /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/backtest_state/llm/4a28a519.lock
+[BacktestStateManager] Periodic cleanup: cleaned 1 stale locks
+INFO:     127.0.0.1:48228 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48376 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46282 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48658 - "GET /api/health HTTP/1.1" 200 OK
+[Backtest Range] 使用 SingleStockDayEnv 环境类运行回测...
+[Backtest Range] model_path=/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/model/PPO_10d600019L5F5R2H256U100K20DP0.2_unfixed_ex_1.pth
+[Backtest Range] stock_code=601919
+[Backtest Range] start_date=2026-04-04, end_date=2026-05-04
+[BacktestEnv] stock_data_path: /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/database/stockData
+[BacktestEnv] stock_code: 601919
+[BacktestEnv] file exists: True
+[ENV] Return Prediction: enabled=False, horizons=(), threshold=0.05
+Traceback (most recent call last):
+  File "/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/api/routes/backtest.py", line 1594, in _run_range_backtest_with_env
+    next_state, reward, terminated, truncated, info = env.step_for_backtest(
+  File "/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/envs/stock_day_env.py", line 1738, in step_for_backtest
+    next_state, reward, terminated, truncated, info = self.step(action)
+  File "/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/envs/stock_day_env.py", line 1024, in step
+    "flat_steps": self._flat_steps,
+AttributeError: 'SingleStockDayEnv' object has no attribute '_flat_steps'
+[Env] Loading 601919 from raw data (1531 rows)...
+[Env] Adding technical indicators to 601919...
+[Env] Dropped 119 warmup rows, 1412 rows remaining
+[Env] Loaded stock 601919 (raw): 1412 rows, 32 features
+[Env]   Columns: ['开盘', '收盘', '最高', '最低', '成交量', '成交额', '振幅', '涨跌幅', '涨跌额', '换手率', 'macd', 'macd_signal', 'macd_hist', 'boll_ub', 'boll_lb', 'boll_mb', 'rsi_30', 'cci_30', 'dx_30', 'close_30_sma', 'close_60_sma', 'close_120_sma', 'rsi_14', 'kdj_k', 'kdj_d', 'kdj_j', 'wr', 'atr', 'obv', 'ma5', 'ma10', 'ma20']
+[BacktestEnv] Set backtest range: 1395 to 1411
+[BacktestEnv] Dates: 2026-04-04 to 2026-05-04
+Device: NVIDIA GeForce RTX 4090
+[PPOAgent] Loading actor only from /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/model/PPO_10d600019L5F5R2H256U100K20DP0.2_unfixed_ex_1.pth
+Model loaded from /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/model/PPO_10d600019L5F5R2H256U100K20DP0.2_unfixed_ex_1.pth
+[Env] Uncertainty estimation enabled: perturbation=0.01, shrink_factor=1.5, num_perturbations=10
+[Backtest] Warning: Failed to build raw OHLC map: [Errno 2] No such file or directory: './database/stockData/601919.csv'
+INFO:     127.0.0.1:48674 - "POST /api/backtest/run-range HTTP/1.1" 500 Internal Server Error
+[Backtest Range] 使用 SingleStockDayEnv 环境类运行回测...
+[Backtest Range] model_path=/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/model/PPO_10d600019L5F5R2H256U100K20DP0.2_unfixed_ex_1.pth
+[Backtest Range] stock_code=510300
+[Backtest Range] start_date=2026-04-04, end_date=2026-05-04
+[BacktestEnv] stock_data_path: /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/database/stockData
+[BacktestEnv] stock_code: 510300
+[BacktestEnv] file exists: True
+[ENV] Return Prediction: enabled=False, horizons=(), threshold=0.05
+Traceback (most recent call last):
+  File "/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/api/routes/backtest.py", line 1594, in _run_range_backtest_with_env
+    next_state, reward, terminated, truncated, info = env.step_for_backtest(
+  File "/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/envs/stock_day_env.py", line 1738, in step_for_backtest
+    next_state, reward, terminated, truncated, info = self.step(action)
+  File "/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/envs/stock_day_env.py", line 1024, in step
+    "flat_steps": self._flat_steps,
+AttributeError: 'SingleStockDayEnv' object has no attribute '_flat_steps'
+[Env] Loading 510300 from raw data (1531 rows)...
+[Env] Adding technical indicators to 510300...
+[Env] Dropped 119 warmup rows, 1412 rows remaining
+[Env] Loaded stock 510300 (raw): 1412 rows, 32 features
+[Env]   Columns: ['开盘', '收盘', '最高', '最低', '成交量', '成交额', '振幅', '涨跌幅', '涨跌额', '换手率', 'macd', 'macd_signal', 'macd_hist', 'boll_ub', 'boll_lb', 'boll_mb', 'rsi_30', 'cci_30', 'dx_30', 'close_30_sma', 'close_60_sma', 'close_120_sma', 'rsi_14', 'kdj_k', 'kdj_d', 'kdj_j', 'wr', 'atr', 'obv', 'ma5', 'ma10', 'ma20']
+[BacktestEnv] Set backtest range: 1395 to 1411
+[BacktestEnv] Dates: 2026-04-04 to 2026-05-04
+Device: NVIDIA GeForce RTX 4090
+[PPOAgent] Loading actor only from /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/model/PPO_10d600019L5F5R2H256U100K20DP0.2_unfixed_ex_1.pth
+Model loaded from /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/model/PPO_10d600019L5F5R2H256U100K20DP0.2_unfixed_ex_1.pth
+[Env] Uncertainty estimation enabled: perturbation=0.01, shrink_factor=1.5, num_perturbations=10
+[Backtest] Warning: Failed to build raw OHLC map: [Errno 2] No such file or directory: './database/stockData/510300.csv'
+INFO:     127.0.0.1:48682 - "POST /api/backtest/run-range HTTP/1.1" 500 Internal Server Error
+[BacktestStateManager] Cleaned dead-process lock (PID=321689): /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/backtest_state/llm/51791db4.lock
+[BacktestStateManager] Periodic cleanup: cleaned 1 stale locks
+[BacktestStateManager] Cleaned dead-process lock (PID=325212): /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/backtest_state/llm/11dfc415.lock
+[BacktestStateManager] Periodic cleanup: cleaned 1 stale locks
+[Recovery] Loaded session test-complete-fix: completed
+[Recovery] Loaded session 4f3c43a3: failed
+[TrainingManager] Process terminated for session 4f3c43a3 (PID: 273284)
+[TrainingManager] Stop requested for session 4f3c43a3, killed=True
+INFO:     127.0.0.1:47996 - "POST /api/training/4f3c43a3/stop HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46688 - "GET /api/training/4f3c43a3/detail HTTP/1.1" 200 OK
+INFO:     127.0.0.1:47824 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48378 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [295895]

@@ -96,13 +96,19 @@ import { checkApiHealth } from './api/index'
 
 const isConnected = ref(false)
 let healthInterval = null
+let consecutiveFailures = 0
+const FAILURE_THRESHOLD = 3
 
 async function checkHealth() {
   try {
     await checkApiHealth()
+    consecutiveFailures = 0
     isConnected.value = true
   } catch {
-    isConnected.value = false
+    consecutiveFailures++
+    if (consecutiveFailures >= FAILURE_THRESHOLD) {
+      isConnected.value = false
+    }
   }
 }
 

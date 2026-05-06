@@ -145,7 +145,31 @@ class DataManager:
                 traceback.print_exc()
 
         if not self._cache:
-            raise ValueError("No stock data could be loaded!")
+            # 增强错误日志: 诊断数据加载失败原因
+            error_msg = "No stock data could be loaded!\n\n"
+            error_msg += f"=== Diagnostics ===\n"
+            error_msg += f"Stock list requested ({len(stock_list)} stocks):\n"
+            for code, dataset in stock_list:
+                raw_path = os.path.join(self.stock_data_path, f"{code}.csv")
+                exists = os.path.exists(raw_path)
+                error_msg += f"  - {code} ({dataset}): {'✓ Found' if exists else '✗ Not found'}\n"
+                if exists:
+                    size = os.path.getsize(raw_path) if os.path.isfile(raw_path) else 0
+                    error_msg += f"    Path: {raw_path} ({size} bytes)\n"
+                else:
+                    error_msg += f"    Path: {raw_path}\n"
+            
+            error_msg += f"\nStock data path: {self.stock_data_path}\n"
+            error_msg += f"Path exists: {os.path.exists(self.stock_data_path)}\n"
+            
+            if os.path.exists(self.stock_data_path):
+                import glob
+                csv_files = glob.glob(os.path.join(self.stock_data_path, "*.csv"))
+                error_msg += f"Available CSV files in directory: {len(csv_files)}\n"
+                if csv_files:
+                    error_msg += f"Examples: {', '.join([os.path.basename(f) for f in csv_files[:5]])}\n"
+            
+            raise ValueError(error_msg)
 
         # Validate that all stocks have the same feature count
         if len(set(feature_counts.values())) > 1:

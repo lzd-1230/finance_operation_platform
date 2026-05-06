@@ -208,16 +208,8 @@ class PortfolioEnv:
         # 获取初始价格
         prices = self._get_current_prices()
 
-        # 初始化 B&H 基准
-        self.benchmark.init_equal_weight(self.initial_value, prices)
-        # Handle empty position (all cash)
-        if len(prices) > 0:
-            self.benchmark_positions = {
-                code: self.initial_value / len(prices) / price
-                for code, price in prices.items() if price > 0
-            }
-        else:
-            self.benchmark_positions = {}
+        # 初始化 B&H 基准（使用 benchmark 返回的 positions 作为唯一来源）
+        self.benchmark_positions = self.benchmark.init_equal_weight(self.initial_value, prices)
 
         # 构建初始状态
         state = self._build_state()
@@ -262,14 +254,25 @@ class PortfolioEnv:
         positions = {code: self.portfolio_state.positions.get(code, 0)
                     for code in self.active_stocks}
 
+        # 计算每只股票的持仓权重（position_value / total_value）用于差异化账户特征
+        total_value = self.portfolio_state.total_value
+        prices_for_weight = self._get_current_prices()
+
         # 获取基础state（含2个账户特征：stock_owned, balance）
+        # 使用持仓权重代替原始 stock_owned 数量，使不同股票具有不同的账户特征
         base_states = []
         for code in self.active_stocks:
+            if total_value > 0 and prices_for_weight.get(code, 0) > 0:
+                position_value = positions[code] * prices_for_weight[code]
+                position_weight = position_value / total_value
+            else:
+                position_weight = 0.0
+
             base_state = self.state_builder.build_single_stock_state(
                 stock_code=code,
                 date_idx=self.current_date_idx,
                 seq_length=self.current_seq_length,
-                stock_owned=positions[code],
+                stock_owned=position_weight,
                 balance=self.portfolio_state.cash,
                 dataset_type="raw"  # 始终使用 raw 数据
             )  # (seq_len, features+2)
@@ -405,15 +408,13 @@ class PortfolioEnv:
             self.initial_value,
             exposure_uncertainty=uncertainty_exposure,
             terminated=terminated,
+            weights=np.array(list(actual_weights.values())) if actual_weights else None,
         )
 
         # 11. 构建新状态
         if terminated:
-            next_state = np.zeros((
-                max(len(self.active_stocks), 1),  # At least 1 to avoid (0,) shape issues
-                self.current_seq_length,
-                self._get_num_features() + 5
-            ), dtype=np.float32)  # +2账户 +3预测
+            # 终止时返回实际最后状态，而非全零状态
+            next_state = self._build_state()
         else:
             next_state = self._build_state()
 

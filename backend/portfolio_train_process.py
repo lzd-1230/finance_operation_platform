@@ -704,6 +704,23 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                     # Get serializable steps data
                     serializable_steps = convert_to_json_serializable(episode_steps) if 'episode_steps' in locals() else []
 
+                    # Lightweight episode details (避免 OOM: 移除完整 states/actions/reward_vectors)
+                    # 原因: 完整保存 trajectory 数据导致磁盘和内存爆炸
+                    # - states: ~600K floats × 8 bytes = 4.8MB per episode
+                    # - reward_vectors: 5K floats = 40KB per episode
+                    # - actions: 4K floats = 32KB per episode
+                    # 1000 episodes × 每 10 保存 1 次 = 100 个文件 × 5MB = 500MB+
+                    # 修复: 仅保存轻量级摘要数据
+
+                    # 提取轻量级指标 (如果数据存在)
+                    step_rewards = []
+                    step_portfolio_values = []
+                    if 'episode_steps' in locals() and episode_steps:
+                        for step_info in episode_steps:
+                            if isinstance(step_info, dict):
+                                step_rewards.append(float(step_info.get('reward', 0)))
+                                step_portfolio_values.append(float(step_info.get('portfolio_value', 0)))
+
                     episode_details = {
                         'episode': episode,
                         'curriculum_phase': state.get('curriculum_phase', 'A'),
@@ -712,10 +729,14 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                         'portfolio_return': float(portfolio_return),
                         'cash_ratio': float(cash_ratio),
                         'episode_length': episode_length,
-                        'reward_vectors': convert_to_json_serializable(reward_vectors) if 'reward_vectors' in locals() else [],
-                        'actions': convert_to_json_serializable(actions) if 'actions' in locals() else [],
-                        'states': convert_to_json_serializable(states) if 'states' in locals() else [],
-                        'steps': serializable_steps,  # Step-by-step portfolio holdings
+                        # 轻量级数据: 仅保存 reward 和 portfolio_value 时序
+                        'step_rewards': step_rewards,
+                        'step_portfolio_values': step_portfolio_values,
+                        # 移除完整数据以节省 99.9% 磁盘空间和内存
+                        # 'reward_vectors': ...,  # 已移除 (可从 metrics_history 重建)
+                        # 'actions': ...,         # 已移除 (通常不需要)
+                        # 'states': ...,          # 已移除 (最大内存占用源)
+                        # 'steps': ...,           # 已移除 (太大)
                     }
 
                     with open(details_file, 'w', encoding='utf-8') as f:

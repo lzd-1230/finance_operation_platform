@@ -157,8 +157,8 @@
               <div class="card-header">
                 <div class="header-left">
                   <h3>训练状态</h3>
-                  <span v-if="currentSession" class="status-badge" :class="currentSession.status === 'completed' ? 'completed' : 'running'">
-                    {{ currentSession.status === 'completed' ? '已完成' : '运行中' }}
+                  <span v-if="currentSession" class="status-badge" :class="getStatusClass(currentSession.status)">
+                    {{ getStatusText(currentSession.status) }}
                   </span>
                   <span v-else class="status-badge pending">未开始</span>
                 </div>
@@ -512,8 +512,8 @@
             </el-table-column>
             <el-table-column label="状态" width="100">
               <template #default="{ row }">
-                <span class="status-badge" :class="row.status === 'completed' ? 'completed' : 'running'">
-                  {{ row.status === 'completed' ? '已完成' : '运行中' }}
+                <span class="status-badge" :class="getStatusClass(row.status)">
+                  {{ getStatusText(row.status) }}
                 </span>
               </template>
             </el-table-column>
@@ -1311,15 +1311,12 @@ const statusMap = {
 
 // Get status CSS class - ALWAYS return a valid class
 const getStatusClass = (status) => {
-  // 简化逻辑：只区分completed和failed，其他都返回running（蓝色）
-  if (status === 'completed') return 'completed'
-  if (status === 'failed') return 'failed'
-  return 'running'
+  return statusMap[status] ? status : 'pending'
 }
 
 // Get status display text - NEVER return '失败' for running states
 const getStatusText = (status) => {
-  return STATUS_TEXT_MAP[status] || '未知'
+  return statusMap[status] || '未知'
 }
 
 // Get backtest status display text

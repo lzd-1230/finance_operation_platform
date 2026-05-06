@@ -6,7 +6,7 @@ const api = axios.create({
 })
 
 const SHORT_REQUEST_TIMEOUT = 10000
-const HEALTH_REQUEST_TIMEOUT = 3000
+const HEALTH_REQUEST_TIMEOUT = 8000
 
 // Lightweight in-memory cache for deduping frequent GET requests.
 const responseCache = new Map()

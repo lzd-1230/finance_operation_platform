@@ -73,10 +73,11 @@ class PortfolioActorCritic(nn.Module):
                 batch_first=True
             ) for _ in range(n_attention_layers)
         ])
+        # Per-stock actor head: input is per-stock feature (hidden_dim), output is 1 logit per stock
         self.actor_weight_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
-            nn.Linear(hidden_dim, self.action_dim)
+            nn.Linear(hidden_dim, 1)  # 1 logit per stock (applied independently to each stock)
         )
         self.critic_value_head = ReturnPredictionHead(hidden_dim, return_pred_horizons)
         self.cash_logit = nn.Linear(hidden_dim, 1)
@@ -89,8 +90,8 @@ class PortfolioActorCritic(nn.Module):
             states: [batch, seq_len, features] 或 [batch, stocks, seq_len, features]
 
         Returns:
-            actor_logits: 策略分布 [batch, max_stocks]
-            critic_values: 价值估计 [batch, n_horizons]
+            actor_logits: 策略分布 [batch, num_stocks] (per-stock logits)
+            critic_values: 价值估计 [batch, 1]
             cash_logits: 现金权重 [batch, 1]
             action_std: 固定的标准差 [batch, 1] (占位符，保持接口兼容)
         """
@@ -106,8 +107,20 @@ class PortfolioActorCritic(nn.Module):
             for layer in self.cross_attention:
                 x = layer(x)  # [B, N, hidden_dim]
 
-            # 对 stocks 维度取均值
-            x = x.mean(dim=1)  # [B, hidden_dim]
+            # (P1-2) Per-stock actor head: keep stock dimension, apply head independently
+            batch_size, num_stocks, feat_dim = x.shape
+            x_flat = x.reshape(batch_size * num_stocks, feat_dim)
+            weight_logits_flat = self.actor_weight_head(x_flat)  # (B*N, 1)
+            actor_logits = weight_logits_flat.reshape(batch_size, num_stocks)  # (B, N)
+
+            # Critic head — use mean-pooled representation for global value estimate
+            x_pooled = x.mean(dim=1)  # [B, hidden_dim]
+            critic_raw = self.critic_value_head(x_pooled)  # [batch, n_horizons]
+            critic_values = critic_raw.mean(dim=-1, keepdim=True)  # [batch, 1]
+
+            # Cash logit — use mean-pooled representation for cash allocation
+            cash_logits = self.cash_logit(x_pooled)  # [batch, 1]
+
         elif states.dim() == 3:
             # 单股票模式: [B, T, F]
             backbone_out = self.backbone(states)  # [B, hidden_dim]
@@ -115,17 +128,18 @@ class PortfolioActorCritic(nn.Module):
             for layer in self.cross_attention:
                 x = layer(x)
             x = x.squeeze(1)  # [B, hidden_dim]
+
+            # Actor head: single stock, output (B, 1)
+            actor_logits = self.actor_weight_head(x)  # (B, 1)
+
+            # Critic head — always output (batch, 1)
+            critic_raw = self.critic_value_head(x)  # [batch, n_horizons]
+            critic_values = critic_raw.mean(dim=-1, keepdim=True)  # [batch, 1]
+
+            # Cash logit
+            cash_logits = self.cash_logit(x)  # [batch, 1]
         else:
             raise ValueError(f"Unexpected states dim: {states.dim()}, shape: {states.shape}")
-
-        # Actor head
-        actor_logits = self.actor_weight_head(x)  # [batch, max_stocks]
-
-        # Critic head
-        critic_values = self.critic_value_head(x)  # [batch, n_horizons]
-
-        # Cash logit
-        cash_logits = self.cash_logit(x)  # [batch, 1]
 
         # 固定标准差（占位符，用于PPO接口兼容）
         action_std = torch.ones(cash_logits.shape[0], 1, device=cash_logits.device)
@@ -193,18 +207,22 @@ class PortfolioActorCritic(nn.Module):
                 cash_dict = {k[len('cash_logit.'):]: v for k, v in checkpoint.items() if k.startswith('cash_logit.')}
                 self.cash_logit.load_state_dict(cash_dict, strict=strict)
 
+            # (P2-5) Return optimizer state dict if available (caller is responsible for loading)
+            self._loaded_optimizer_state = checkpoint.get('optimizer_state_dict', None)
+
             return True
 
         except Exception as e:
             print(f"加载checkpoint失败: {e}")
             return False
 
-    def save_checkpoint(self, checkpoint_path: str):
+    def save_checkpoint(self, checkpoint_path: str, optimizer=None):
         """
         保存checkpoint
 
         Args:
             checkpoint_path: 保存路径
+            optimizer: 优化器实例（可选，用于保存优化器状态）
         """
         checkpoint = {
             'backbone': self.backbone.state_dict(),
@@ -213,6 +231,9 @@ class PortfolioActorCritic(nn.Module):
             'critic_value_head': self.critic_value_head.state_dict(),
             'cash_logit': self.cash_logit.state_dict()
         }
+        # (P2-5) Save optimizer state if provided
+        if optimizer is not None:
+            checkpoint['optimizer_state_dict'] = optimizer.state_dict()
         torch.save(checkpoint, checkpoint_path)
 
     def load_pretrained_backbone(self, checkpoint_path: str) -> None:
@@ -255,16 +276,26 @@ class PortfolioActorCritic(nn.Module):
         print(f"[PortfolioActorCritic] Loaded backbone from {checkpoint_path} ({len(backbone_state_dict)} keys)")
 
     def freeze_backbone(self) -> None:
-        """冻结backbone参数（课程学习Phase A）"""
+        """冻结backbone和cross_attention参数（课程学习Phase A）"""
         for param in self.backbone.parameters():
             param.requires_grad = False
-        print(f"[PortfolioActorCritic] Backbone frozen ({sum(p.numel() for p in self.backbone.parameters())} params)")
+        # (P2-6) Also freeze cross_attention in Phase A
+        for param in self.cross_attention.parameters():
+            param.requires_grad = False
+        total_frozen = (
+            sum(p.numel() for p in self.backbone.parameters()) +
+            sum(p.numel() for p in self.cross_attention.parameters())
+        )
+        print(f"[PortfolioActorCritic] Backbone + CrossAttention frozen ({total_frozen} params)")
 
     def unfreeze_backbone(self) -> None:
-        """解冻backbone参数（课程学习Phase B）"""
+        """解冻backbone和cross_attention参数（课程学习Phase B）"""
         for param in self.backbone.parameters():
             param.requires_grad = True
-        print(f"[PortfolioActorCritic] Backbone unfrozen")
+        # (P2-6) Also unfreeze cross_attention in Phase B
+        for param in self.cross_attention.parameters():
+            param.requires_grad = True
+        print(f"[PortfolioActorCritic] Backbone + CrossAttention unfrozen")
 
     @classmethod
     def load_from_checkpoint(cls, checkpoint_path: str, strict: bool = False) -> 'PortfolioActorCritic':
