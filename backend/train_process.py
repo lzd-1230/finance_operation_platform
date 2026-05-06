@@ -607,7 +607,7 @@ def run_training(
                 eps_clip=config_dict.get("eps_clip", 0.2),
                 gamma=config_dict.get("gamma", 0.99),
                 lr_actor=float(config_dict.get("lr_actor", 0.0001)),
-                lr_critic=float(config_dict.get("lr_critic", 0.0001)),
+                lr_critic=float(config_dict.get("lr_critic", 0.003)),
                 update_num=config_dict.get("update_num", 100),
                 episode_num=config_dict.get("episode_num", 1),
                 step_num=config_dict.get("step_num", 6000),
@@ -624,7 +624,7 @@ def run_training(
                 use_mhv=config_dict.get("use_mhv", True),
                 num_value_heads=config_dict.get("num_value_heads", 5),
                 value_head_weights=tuple(
-                    config_dict.get("value_head_weights", (0.3, 0.5, 10.0, 0.3, 1.0))
+                    config_dict.get("value_head_weights", (1.0, 1.0, 3.0, 0.5, 1.0))
                 ),
                 mhv_head_names=tuple(
                     config_dict.get(

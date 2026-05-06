@@ -103,7 +103,7 @@ class TrainingRequest(BaseModel):
     eps_clip: float = 0.2
     gamma: float = 0.99
     lr_actor: float = 0.0001
-    lr_critic: float = 0.0001
+    lr_critic: float = 0.003
     update_num: int = 100
     episode_num: int = 1
     step_num: int = 6000
@@ -917,4 +917,3 @@ async def push_output(request: PushOutputRequest):
         "event_type": request.event_type,
         "message": "Output pushed successfully"
     }
-
