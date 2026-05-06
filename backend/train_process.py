@@ -13,6 +13,8 @@ import signal
 import atexit
 import numpy as np
 import torch
+# WSL cuDNN 兼容：避免 cudnn RNN backward 错误
+torch.backends.cudnn.enabled = False
 from datetime import datetime
 from pathlib import Path
 
@@ -317,7 +319,7 @@ def run_evaluation(agent, config, stock_list, primary_code, eval_window=100):
         state = eval_env.reset()
         
         # Check if enough data
-        max_steps = min(eval_window, len(eval_env.dates) - eval_env.current_step - 1)
+        max_steps = min(eval_window, len(eval_env.dates) - eval_env.date - 1)
         if max_steps < eval_config.env.seq_length + 10:
             return {'eval_skipped_reason': f'Insufficient eval data: {max_steps} steps'}
         
@@ -633,7 +635,7 @@ def run_training(
                     )
                 ),
                 # Entropy annealing
-                entropy_coef=float(config_dict.get("entropy_coef", 0.05)),
+                entropy_coef=float(config_dict.get("entropy_coef", 0.005)),
                 entropy_coef_end=float(config_dict.get("entropy_coef_end", 0.01)),
                 entropy_decay_steps=int(config_dict.get("entropy_decay_steps", 500000)),
                 # Inaction penalty
@@ -648,7 +650,7 @@ def run_training(
                 architecture=architecture,
                 hidden_dim=hidden_dim,
                 dropout=config_dict.get(
-                    "dropout", config_dict.get("dropout_lstm", 0.2)
+                    "dropout", config_dict.get("dropout_lstm", 0.15)
                 ),
                 residual_num_lstm=residual_num_lstm,
                 residual_num_fc=residual_num_fc,
@@ -661,7 +663,8 @@ def run_training(
                 code=primary_code,  # Backward compatibility
                 seq_length=seq_length,
                 initial_balance=config_dict.get("initial_balance", 100000),
-                initial_stock_owned=config_dict.get("initial_stock_owned", 5000),
+                initial_stock_owned=config_dict.get("initial_stock_owned", 0),
+                random_initial_position=config_dict.get("random_initial_position", False),
             ),
             reward=RewardConfig(
                 reward_mode=config_dict.get("reward_mode", "default"),
@@ -807,7 +810,7 @@ def run_training(
                     # Access log_std from policy (ContinuousActorCritic)
                     # Path: agent.policy.log_std (Parameter)
                     if hasattr(agent.policy, "log_std"):
-                        target_log_std = getattr(config.model, "init_log_std", -0.7)
+                        target_log_std = getattr(config.model, "init_log_std", -2.0)
                         with torch.no_grad():
                             # Only reset if we want to enforce the new config
                             # But since user specifically asked if it works, we should enforce it
@@ -1139,13 +1142,13 @@ def run_training(
         end_episode = start_episode + episode_num  # Train additional episodes
 
         # === Log_std Annealing Configuration ===
-        # Gradually reduce exploration noise in the last 20% of training
+        # Gradually reduce exploration noise after the first 20% of training
         # This helps bridge the gap between stochastic training and deterministic inference
-        annealing_start_ratio = 0.8  # Start annealing at 80% of training
+        annealing_start_ratio = 0.2  # Start annealing at 20% of training
         min_log_std = -2.0  # Final log_std value (std ≈ 0.14)
         initial_log_std = getattr(
-            config.model, "init_log_std", -0.7
-        )  # Initial log_std (std ≈ 0.5)
+            config.model, "init_log_std", -2.0
+        )  # Initial log_std (std ≈ 0.14)
 
         for episode in range(start_episode, end_episode):
             # === Log_std Annealing Logic ===
@@ -1200,6 +1203,8 @@ def run_training(
             total_treynor_ratio = 0.0
             total_transaction_penalty = 0.0
             total_invalid_penalty = 0.0
+            total_position_loss_penalty = 0.0
+            total_position_profit_bonus = 0.0
             total_holding_bonus = 0.0
             total_drawdown_penalty = 0.0
             total_flat_penalty = 0.0
@@ -1387,6 +1392,8 @@ def run_training(
                     "transaction_penalty", 0
                 )
                 total_invalid_penalty += reward_components.get("invalid_penalty", 0)
+                total_position_loss_penalty += reward_components.get("position_loss_penalty", 0)
+                total_position_profit_bonus += reward_components.get("position_profit_bonus", 0)
                 total_holding_bonus += reward_components.get("holding_bonus", 0)
                 total_drawdown_penalty += reward_components.get("drawdown_penalty", 0)
                 total_flat_penalty += reward_components.get("flat_penalty", 0)
@@ -1722,6 +1729,8 @@ def run_training(
                         "treynor_ratio": round(total_treynor_ratio, 2),
                         "transaction_penalty": round(total_transaction_penalty, 2),
                         "invalid_penalty": round(total_invalid_penalty, 2),
+                        "position_loss_penalty": round(total_position_loss_penalty, 2),
+                        "position_profit_bonus": round(total_position_profit_bonus, 2),
                         "holding_bonus": round(total_holding_bonus, 2),
                         "drawdown_penalty": round(total_drawdown_penalty, 2),
                         "flat_penalty": round(total_flat_penalty, 2),

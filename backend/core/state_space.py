@@ -236,7 +236,10 @@ class StateNormalizer:
                                df: pd.DataFrame,
                                stock_owned: int,
                                balance: float,
-                               gap: Optional[float] = None) -> np.ndarray:
+                               gap: Optional[float] = None,
+                               avg_cost_price: float = 0.0,
+                               current_price: float = 0.0,
+                               asset: float = 0.0) -> np.ndarray:
         """
         Normalize DataFrame and append account state features and gap feature.
 
@@ -250,8 +253,7 @@ class StateNormalizer:
 
         Returns:
             Normalized numpy array with shape:
-            - (seq_length, num_features + 2) if gap is None
-            - (seq_length, num_features + 3) if gap is provided
+            - (seq_length, num_features + 6)  # 2 account + 1 gap + 3 position features
         """
         # Normalize features
         state_array = self.normalize_array(df)
@@ -270,15 +272,32 @@ class StateNormalizer:
         # Append account features
         state_with_account = np.hstack([state_array, account_features])
 
-        # If gap is provided, add it as the last feature
-        if gap is not None:
-            # Gap已经过tanh归一化，直接广播到所有时间步
-            gap_feature = np.full(
-                (state_array.shape[0], 1),
-                gap,
-                dtype=np.float32
-            )
-            state_with_account = np.hstack([state_with_account, gap_feature])
+        # Add gap feature as a stable column; use 0 when gap is disabled.
+        gap_value = 0.0 if gap is None else gap
+        gap_feature = np.full(
+            (state_array.shape[0], 1),
+            gap_value,
+            dtype=np.float32
+        )
+        state_with_account = np.hstack([state_with_account, gap_feature])
+
+        # 新增：持仓成本相关特征（3个）
+        position_value = stock_owned * current_price
+        position_ratio = min(max(position_value / max(asset, 1e-8), 0.0), 1.0) if asset > 0 else 0.0
+
+        if avg_cost_price > 0 and current_price > 0:
+            unrealized_pnl_pct = np.tanh((current_price / avg_cost_price - 1.0) * 5.0)  # tanh压缩到[-1,1]
+        else:
+            unrealized_pnl_pct = 0.0
+
+        cash_ratio = min(max(balance / max(asset, 1e-8), 0.0), 1.0) if asset > 0 else 1.0
+
+        position_features = np.full(
+            (state_with_account.shape[0], 3),
+            [position_ratio, unrealized_pnl_pct, cash_ratio],
+            dtype=np.float32
+        )
+        state_with_account = np.hstack([state_with_account, position_features])
 
         return state_with_account
 
@@ -347,7 +366,7 @@ class ActionSpaceConfig:
     """
 
     # Dead zone threshold - actions within this range are treated as "hold"
-    HOLD_THRESHOLD: float = 0.05
+    HOLD_THRESHOLD: float = 0.10
 
     # Ignore tiny same-direction deltas to reduce over-trading.
     MIN_EFFECTIVE_DELTA: float = 0.10

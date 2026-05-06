@@ -51,7 +51,7 @@ class TrainingConfig:
     mhv_head_names: tuple = ("Return", "Risk", "Alpha", "Efficiency", "Cost")
 
     # Entropy coefficient with linear annealing
-    entropy_coef: float = 0.05           # Initial entropy coefficient (was hardcoded 0.01)
+    entropy_coef: float = 0.005          # Initial entropy coefficient (was hardcoded 0.01)
     entropy_coef_end: float = 0.01       # Annealing target
     entropy_decay_steps: int = 500000    # Total steps for annealing (based on total_updates)
     
@@ -73,7 +73,7 @@ class ModelConfig:
     
     # Common parameters
     hidden_dim: int = 256           # Hidden dimension / d_model
-    dropout: float = 0.2            # Dropout rate
+    dropout: float = 0.15           # Dropout rate
     
     # LSTM-Base specific parameters
     residual_num_lstm: int = 5      # Number of residual LSTM layers
@@ -85,7 +85,7 @@ class ModelConfig:
     e_layers: int = 3               # Number of encoder layers
     
     # Exploration settings
-    init_log_std: float = -0.7      # Initial log_std (approx 0.5 std)
+    init_log_std: float = -2.0      # Initial log_std (approx 0.14 std)
     
     # Legacy alias
     @property
@@ -123,6 +123,7 @@ class EnvConfig:
     
     # Random initialization settings
     random_init: bool = True        # Enable random episode start date
+    random_initial_position: bool = False  # Enable random initial position during reset
     balance_range_low: float = 0.5  # Min balance multiplier
     balance_range_high: float = 1.5 # Max balance multiplier
     stock_range_low: float = 0.0    # Min stock ratio
@@ -451,8 +452,8 @@ class RewardConfig:
     # --- Default mode parameters (matching current hardcoded values) ---
     # Step-level weights (override the above when reward_mode="default")
     default_weight_return: float = 1.0          # was w1
-    default_weight_downside: float = 1.0        # was w2
-    default_weight_differential: float = 3.0    # was w3
+    default_weight_downside: float = 0.0        # was w2
+    default_weight_differential: float = 1.5    # was w3
     default_weight_treynor: float = 0.5         # was w4
     # Scale factors
     default_return_scale: float = 10.0          # was RETURN_SCALE
@@ -465,8 +466,16 @@ class RewardConfig:
     default_drawdown_threshold: float = 0.8
     default_drawdown_penalty_scale: float = 1.0
     # Transaction
-    default_transaction_multiplier: float = 2.0
+    default_transaction_multiplier: float = 5.0
     default_transaction_cap: float = 1.0
+
+    # --- Default mode: position-based loss/profit ---
+    default_loss_tolerance_pct: float = 10.0       # 浮亏容忍度（%）
+    default_position_loss_scale: float = 10.0      # 亏损惩罚 tanh scale（越大越平滑）
+    default_profit_hold_bonus: float = 0.10        # 盈利持仓正激励幅度
+    default_profit_bonus_scale: float = 10.0       # 盈利激励 tanh scale
+    default_invalid_action_penalty: float = 0.05   # 最低无效操作惩罚
+    default_invalid_action_scale: float = 0.3      # 无效操作按动作幅度缩放
 
     # --- Swing mode parameters ---
     # Swing reward: pnl + alpha - costs/risks + terminal absolute/alpha rewards

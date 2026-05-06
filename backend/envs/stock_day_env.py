@@ -103,9 +103,9 @@ class SingleStockDayEnv:
 
         # Define action and observation spaces (Gymnasium-compatible interface)
         self.action_space = ActionSpace(n=21)
-        # +3 for stock_owned, balance, and gap columns
+        # +6 for stock_owned, balance, gap, and position-cost columns
         self.observation_space = ObservationSpace(
-            shape=(self.seq_length, self.df.shape[1] + 3)
+            shape=(self.seq_length, self.df.shape[1] + 6)
         )
 
         self.fixed_quantity = self.env_config.fixed_quantity
@@ -132,6 +132,9 @@ class SingleStockDayEnv:
         # Inaction penalty tracking
         self._flat_inaction_steps = 0  # empty position, no trading
         self._position_hold_steps = 0  # holding position (not penalized)
+        self._flat_steps = 0  # flat position penalty tracker (Phase 2)
+        self.avg_cost_price = 0.0
+        self._random_initial_position = self.env_config.get('random_initial_position', False) if isinstance(self.env_config, dict) else getattr(self.env_config, 'random_initial_position', False)
 
         # Inaction penalty config
         self.inaction_penalty_strength = self.config.training.inaction_penalty_strength
@@ -391,7 +394,31 @@ class SingleStockDayEnv:
                 print(f"[Env] WARNING: Raw stock data not found: {raw_path}")
 
         if not self.stock_data_cache:
-            raise ValueError("No stock data could be loaded!")
+            # 增强错误日志: 诊断数据加载失败原因
+            error_msg = "No stock data could be loaded!\n\n"
+            error_msg += f"=== Diagnostics ===\n"
+            error_msg += f"Stock list requested ({len(self.stock_list)} stocks):\n"
+            for code, dataset in self.stock_list:
+                raw_path = os.path.join(self.config.paths.stock_data_path, f"{code}.csv")
+                exists = os.path.exists(raw_path)
+                error_msg += f"  - {code} ({dataset}): {'✓ Found' if exists else '✗ Not found'}\n"
+                if exists:
+                    size = os.path.getsize(raw_path) if os.path.isfile(raw_path) else 0
+                    error_msg += f"    Path: {raw_path} ({size} bytes)\n"
+                else:
+                    error_msg += f"    Path: {raw_path}\n"
+            
+            error_msg += f"\nStock data path: {self.config.paths.stock_data_path}\n"
+            error_msg += f"Path exists: {os.path.exists(self.config.paths.stock_data_path)}\n"
+            
+            if os.path.exists(self.config.paths.stock_data_path):
+                import glob
+                csv_files = glob.glob(os.path.join(self.config.paths.stock_data_path, "*.csv"))
+                error_msg += f"Available CSV files in directory: {len(csv_files)}\n"
+                if csv_files:
+                    error_msg += f"Examples: {', '.join([os.path.basename(f) for f in csv_files[:5]])}\n"
+            
+            raise ValueError(error_msg)
 
         # Validate that all stocks have the same feature count
         if len(set(feature_counts.values())) > 1:
@@ -436,7 +463,7 @@ class SingleStockDayEnv:
 
         # Update observation_space if feature count differs
         self.observation_space = ObservationSpace(
-            shape=(self.seq_length, self.df.shape[1] + 3)
+            shape=(self.seq_length, self.df.shape[1] + 6)
         )
     
     def _load_data(self) -> pd.DataFrame:
@@ -509,6 +536,8 @@ class SingleStockDayEnv:
             self.balance = self.initial_balance
             self.stock_owned = self.initial_stock_owned
 
+        self.avg_cost_price = 0.0
+
         # Get initial price (handle edge case when date=0)
         if self.date > 0:
             initial_price = self._get_price_value(self.date - 1, "close")
@@ -516,6 +545,28 @@ class SingleStockDayEnv:
             # For test dataset starting at position 0, use first available price
             initial_price = self._get_price_value(0, "close") if self.end_date >= 0 else 0.01
         self.asset = self.balance + self.stock_owned * initial_price
+
+        # 随机初始仓位（训练探索）
+        if self._random_initial_position:
+            import random
+            rand_pct = random.uniform(0.0, 0.8)
+            init_close = self._get_price_value(self.date if self.date > 0 else 0, "close")
+            if init_close > 0:
+                target_value = self.initial_balance * rand_pct
+                init_shares = int(target_value / (init_close * (1 + self.transaction_fee)))
+                if init_shares > 0:
+                    cost = init_shares * init_close * (1 + self.transaction_fee)
+                    self.balance = self.initial_balance - cost
+                    self.stock_owned = init_shares
+                    self.avg_cost_price = init_close * (1 + self.transaction_fee)
+                    self.asset = self.balance + self.stock_owned * init_close
+
+        # avg_cost_price: 有初始持仓时保持，无持仓时清零
+        if self.stock_owned == 0:
+            self.avg_cost_price = 0.0
+        elif self.avg_cost_price <= 0:
+            self.avg_cost_price = initial_price * (1 + self.transaction_fee)
+
         self.initial_asset = self.asset  # Store for terminal reward calculation
         self._sync_reward_denominator()
 
@@ -606,6 +657,7 @@ class SingleStockDayEnv:
         # Apply uncertainty estimation to continuous actions before execution
         # This shrinks action magnitude when policy output is uncertain
         original_action = action
+        raw_action = float(np.asarray(action).squeeze()) if np.asarray(action).size == 1 else action
         uncertainty = 0.0
 
         # Detect continuous vs discrete action
@@ -672,8 +724,10 @@ class SingleStockDayEnv:
             self._position_hold_steps = 0
         elif self.stock_owned > 0:  # holding position
             self._position_hold_steps += 1
-        else:  # flat and no trade
+        elif action_is_trade:  # flat and non-hold action had no trade effect
             self._flat_inaction_steps += 1
+        else:  # explicit hold while flat
+            self._flat_inaction_steps = 0
         
         # ========== COMPOSITE REWARD FUNCTION (Based on Risk-Aware RL Paper) ==========
         # R = w1 * R_ann - w2 * σ_down + w3 * D_ret + w4 * T_ry
@@ -690,6 +744,8 @@ class SingleStockDayEnv:
         # 公用变量：收盘价资产、reward denominator
         asset_at_close = self.balance + self.stock_owned * curr_close
         reward_denominator = self._get_reward_denominator()
+        position_loss_penalty = 0.0
+        position_profit_bonus = 0.0
         if curr_close <= 0:
             print(
                 f"WARNING: Close price non-positive during reward calculation! "
@@ -865,7 +921,30 @@ class SingleStockDayEnv:
 
             # 2. Downside Risk - Formula (3): σ_down = sqrt(1/T * Σ max(0, -R_t)^2)
             # Uses sliding window for proper statistical calculation
-            downside_penalty = self._calculate_downside_risk()
+            downside_penalty = 0.0  # 停用 rolling downside
+
+            # === 新增: 基于持仓浮亏/浮盈的惩罚和激励 ===
+            position_loss_penalty = 0.0
+            position_profit_bonus = 0.0
+
+            if self.stock_owned > 0 and self.avg_cost_price > 0:
+                position_value = self.stock_owned * curr_close
+                position_ratio = min(position_value / max(asset_at_close, 1e-8), 1.0)
+                unrealized_pnl_pct = (curr_close / self.avg_cost_price - 1.0) * 100
+
+                if unrealized_pnl_pct < -rc.default_loss_tolerance_pct:
+                    loss_excess = -unrealized_pnl_pct - rc.default_loss_tolerance_pct
+                    position_loss_penalty = (
+                        position_ratio
+                        * rc.default_position_loss_scale
+                        * math.tanh(loss_excess / rc.default_position_loss_scale)
+                    )
+                elif unrealized_pnl_pct > 0:
+                    position_profit_bonus = (
+                        rc.default_profit_hold_bonus
+                        * position_ratio
+                        * math.tanh(unrealized_pnl_pct / rc.default_profit_bonus_scale)
+                    )
 
             # 3. Calculate Beta for Treynor and Differential Return
             # β_p = Cov(R_p, R_m) / Var(R_m)
@@ -930,6 +1009,19 @@ class SingleStockDayEnv:
                 transaction_penalty = fee_percentage * rc.default_transaction_multiplier
                 transaction_penalty = min(rc.default_transaction_cap, transaction_penalty)
 
+            # 添加 hold 正激励
+            holding_bonus = 0.0
+            if abs(raw_action) < ActionSpaceConfig.HOLD_THRESHOLD:
+                if self.stock_owned > 0:
+                    holding_bonus = 0.02  # 持仓时 hold 给小正奖励
+                # 空仓时不惩罚（不再触发 inaction_penalty）
+
+            # 无效操作惩罚
+            invalid_penalty = 0.0
+            if punishment < 0:
+                invalid_penalty = max(rc.default_invalid_action_penalty,
+                                      rc.default_invalid_action_scale * abs(punishment))
+
             # 7. 改进: 资产回撤惩罚 - 当资产跌破初始资金80%时施加额外惩罚
             drawdown_penalty = 0.0
             if self.asset < reward_denominator * rc.default_drawdown_threshold:
@@ -949,13 +1041,14 @@ class SingleStockDayEnv:
             # Reward = w1*AnnRet - w2*Downside + w3*DiffRet + w4*Treynor - Cost - DrawdownPenalty
             reward = (w1 * normalized_return) - (w2 * downside_penalty) + \
                      (w3 * differential_return) + (w4 * treynor_component) - \
-                     transaction_penalty - drawdown_penalty
+                     transaction_penalty - drawdown_penalty + holding_bonus + \
+                     position_profit_bonus - position_loss_penalty - invalid_penalty
 
             # Track components for logging
             risk_penalty = downside_penalty
-            invalid_penalty = 0.0      # Penalty removed
+            # risk_penalty = downside_penalty（保留，始终为 0）
+            # invalid_penalty 已在上面计算
             frequency_penalty = 0.0
-            holding_bonus = 0.0
             flat_penalty = 0.0
 
             # Advance date
@@ -986,7 +1079,7 @@ class SingleStockDayEnv:
         
         # Inaction penalty: penalize flat+no-trading (not holding position)
         inaction_penalty = 0.0
-        if self._flat_inaction_steps > self.inaction_penalty_warmup:
+        if action_is_trade and self._flat_inaction_steps > self.inaction_penalty_warmup:
             excess = self._flat_inaction_steps - self.inaction_penalty_warmup
             inaction_penalty = min(
                 self.inaction_penalty_strength * math.log(1 + excess),
@@ -996,7 +1089,7 @@ class SingleStockDayEnv:
         
         # Get next state
         if terminated:
-            next_state = np.zeros((self.seq_length, self.df.shape[1] + 3))
+            next_state = np.zeros((self.seq_length, self.df.shape[1] + 6))
         else:
             next_state = self._get_state(self.date)
         
@@ -1021,6 +1114,8 @@ class SingleStockDayEnv:
                 "treynor_ratio": w4 * treynor_component,
                 "transaction_penalty": -transaction_penalty,
                 "drawdown_penalty": -drawdown_penalty,  # Show as negative penalty
+                "position_loss_penalty": position_loss_penalty,
+                "position_profit_bonus": position_profit_bonus,
                 "invalid_penalty": invalid_penalty,
                 "terminal_reward": terminal_reward,
                 "terminal_diff_reward": terminal_diff_reward,  # 终端超额收益奖惩
@@ -1101,6 +1196,12 @@ class SingleStockDayEnv:
                     if actual_cost <= self.balance:
                         self.stock_owned += actual_buy
                         self.balance -= actual_cost
+                        # 更新 avg_cost_price（买入时）
+                        if self.stock_owned > 0:
+                            old_shares = self.stock_owned - actual_buy
+                            old_cost = self.avg_cost_price * old_shares
+                            new_cost = actual_buy * current_price * (1 + self.transaction_fee)
+                            self.avg_cost_price = (old_cost + new_cost) / self.stock_owned
                     else:
                         is_invalid = True
                 else:
@@ -1117,6 +1218,9 @@ class SingleStockDayEnv:
                 if actual_sell > 0:
                     self.stock_owned -= actual_sell
                     self.balance += current_price * actual_sell * (1 - self.transaction_fee)
+                    # 全部卖出时重置 avg_cost_price
+                    if self.stock_owned == 0:
+                        self.avg_cost_price = 0.0
                 else:
                     is_invalid = True
 
@@ -1155,6 +1259,12 @@ class SingleStockDayEnv:
                 self.stock_owned += buy_amount
                 actual_cost = current_price * buy_amount * (1 + self.transaction_fee)
                 self.balance -= actual_cost
+                # 更新 avg_cost_price（买入时）
+                if self.stock_owned > 0:
+                    old_shares = self.stock_owned - buy_amount
+                    old_cost = self.avg_cost_price * old_shares
+                    new_cost = buy_amount * current_price * (1 + self.transaction_fee)
+                    self.avg_cost_price = (old_cost + new_cost) / self.stock_owned
                 # Ensure balance never goes negative
                 if self.balance < 0:
                     self.balance = 0
@@ -1168,6 +1278,9 @@ class SingleStockDayEnv:
             if sell_amount > 0:
                 self.stock_owned -= sell_amount
                 self.balance += current_price * sell_amount * (1 - self.transaction_fee)
+                # 全部卖出时重置 avg_cost_price
+                if self.stock_owned == 0:
+                    self.avg_cost_price = 0.0
             else:
                 is_invalid = True
 
@@ -1255,6 +1368,12 @@ class SingleStockDayEnv:
                     trade_cost = buy_amount * current_price * self.transaction_fee
                     self.stock_owned += buy_amount
                     self.balance -= actual_cost
+                    # 更新 avg_cost_price（买入时）
+                    if self.stock_owned > 0:
+                        old_shares = self.stock_owned - buy_amount
+                        old_cost = self.avg_cost_price * old_shares
+                        new_cost = buy_amount * current_price * (1 + self.transaction_fee)
+                        self.avg_cost_price = (old_cost + new_cost) / self.stock_owned
                     self._last_executed_continuous_action = action
 
                     if hasattr(self, 'recent_trades'):
@@ -1290,6 +1409,9 @@ class SingleStockDayEnv:
                     trade_cost = sell_amount * current_price * self.transaction_fee
                     self.stock_owned -= sell_amount
                     self.balance += current_price * sell_amount * (1 - self.transaction_fee)
+                    # 全部卖出时重置 avg_cost_price
+                    if self.stock_owned == 0:
+                        self.avg_cost_price = 0.0
                     self._last_executed_continuous_action = action
 
                     if hasattr(self, 'recent_trades'):
@@ -1325,7 +1447,7 @@ class SingleStockDayEnv:
             n: Current date index
 
         Returns:
-            Normalized state array with shape (seq_length, num_features + 3)
+            Normalized state array with shape (seq_length, num_features + 6)
         """
         def get_data_with_fallback(n: int, seq_len: int):
             """Try to get seq_length days of data, supplement from history if needed.
@@ -1397,11 +1519,15 @@ class SingleStockDayEnv:
                 price_offset=self.current_price_offset
             )
 
+        curr_price = self._get_price_value(n, "close")
         return normalizer.normalize_with_account(
             state_df,
             self.stock_owned,
             self.balance,
-            gap=gap
+            gap=gap,
+            avg_cost_price=self.avg_cost_price,
+            current_price=curr_price,
+            asset=self.asset
         )
 
     def get_state(self, n: int) -> np.ndarray:
@@ -1504,7 +1630,7 @@ class SingleStockDayEnv:
 
         # 更新观察空间
         self.observation_space = ObservationSpace(
-            shape=(self.seq_length, df.shape[1] + 3)
+            shape=(self.seq_length, df.shape[1] + 6)
         )
 
         print(f"[Env] 已注入实时数据: {len(df)} 行, {df.shape[1]} 特征, price_offset={price_offset}")
@@ -1702,6 +1828,7 @@ class SingleStockDayEnv:
         # 重置账户状态
         self.balance = self.initial_balance
         self.stock_owned = self.initial_stock_owned or 0
+        self.avg_cost_price = 0.0
 
         # 计算初始资产
         if start_idx > 0:
@@ -1709,6 +1836,8 @@ class SingleStockDayEnv:
         else:
             initial_price = self._get_price_value(0, "close")
         self.asset = self.balance + self.stock_owned * initial_price
+        if self.stock_owned > 0:
+            self.avg_cost_price = initial_price * (1 + self.transaction_fee)
         self.initial_asset = self.asset
         self.max_total_asset = self.asset
         self.min_total_asset = self.asset
@@ -1744,6 +1873,7 @@ class SingleStockDayEnv:
         self.date = index
         self.balance = self.initial_balance
         self.stock_owned = self.initial_stock_owned or 0
+        self.avg_cost_price = 0.0
 
         # 重置收益相关变量
         self.recent_trades = []
@@ -1751,10 +1881,13 @@ class SingleStockDayEnv:
         self.portfolio_returns_history = []
         self.market_returns_history = []
         self.episode_excess_returns = []
+        self._flat_steps = 0  # Reset flat position tracker
 
         # 初始化Buy&Hold基准
         initial_price = self._get_price_value(index - 1, "close") if index > 0 else self._get_price_value(0, "close")
         self.asset = self.balance + self.stock_owned * initial_price
+        if self.stock_owned > 0:
+            self.avg_cost_price = initial_price * (1 + self.transaction_fee)
         self.initial_asset = self.asset
         self._sync_reward_denominator()
         self.benchmark_shares = self.initial_asset / initial_price
