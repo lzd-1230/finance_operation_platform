@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import statistics
 import sys
 import time
 from datetime import datetime
@@ -26,6 +27,7 @@ import requests
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
+sys.path.insert(0, str(BACKEND_DIR / "scripts"))
 os.chdir(str(BACKEND_DIR))
 
 SINGLE_STATE_DIR = BACKEND_DIR / "training_state"
@@ -217,6 +219,48 @@ def iter_state_files(state_dir: Path) -> Iterable[Path]:
     return sorted(state_dir.glob("*.json"))
 
 
+def read_episode_best_reward(session_id: str, window: Optional[int] = None) -> Optional[float]:
+    """从 episode_history.jsonl 读取最佳 reward。
+
+    Args:
+        session_id: 训练 session ID
+        window: 只看最近 N 条记录。None 表示全历史。
+
+    Returns:
+        best (max) total_reward，文件不存在或空返回 None
+    """
+    jsonl_path = SINGLE_STATE_DIR / f"{session_id}_episode_history.jsonl"
+    if not jsonl_path.exists():
+        log(f"⚠️ episode_history 不存在: {jsonl_path}")
+        return None
+
+    rewards = []
+    try:
+        with open(jsonl_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ep = json.loads(line)
+                    tr = ep.get("total_reward")
+                    if tr is not None:
+                        rewards.append(float(tr))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+    except Exception as exc:
+        log(f"⚠️ 读取 episode_history 失败: {exc}")
+        return None
+
+    if not rewards:
+        return None
+
+    if window is not None and window > 0:
+        rewards = rewards[-window:]
+
+    return max(rewards)
+
+
 def collect_single_rl(session_filter: Optional[str] = None) -> List[Dict[str, Any]]:
     sessions: List[Dict[str, Any]] = []
     for path in iter_state_files(SINGLE_STATE_DIR):
@@ -248,6 +292,34 @@ def collect_single_rl(session_filter: Optional[str] = None) -> List[Dict[str, An
             "backtest": None,
             "backtest_error": None,
         }
+
+        # 从 episode_history 回填 best_reward
+        if info.get("best_reward") is None:
+            info["best_reward"] = read_episode_best_reward(sid)
+
+        # 诊断用：最近 30 条 episode 的 reward 统计
+        _recent_rewards = []
+        jsonl_path = SINGLE_STATE_DIR / f"{sid}_episode_history.jsonl"
+        if jsonl_path.exists():
+            try:
+                with open(jsonl_path, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                for line in lines[-30:]:
+                    try:
+                        ep = json.loads(line.strip())
+                        tr = ep.get("total_reward")
+                        if tr is not None:
+                            _recent_rewards.append(float(tr))
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        continue
+            except Exception:
+                pass
+        if _recent_rewards:
+            info["avg_recent_reward"] = statistics.mean(_recent_rewards)
+            info["max_abs_reward"] = max(abs(r) for r in _recent_rewards)
+        else:
+            info["avg_recent_reward"] = None
+            info["max_abs_reward"] = None
 
         if episode < MIN_DIAGNOSIS_EPISODE:
             info["backtest_error"] = "早训练保护：episode < 50，跳过诊断和回测"
@@ -456,6 +528,13 @@ def diagnose(
                 warnings.append(f"组合集中度偏高: avg_hhi={avg_hhi:.3f}")
                 score -= 10
 
+    # reward 极端值检测
+    max_abs = safe_float(session_info.get("max_abs_reward"))
+    if max_abs is not None and max_abs > 500:
+        stop_conditions.append("reward_extreme")
+        warnings.append(f"reward 绝对值过大: max_abs={max_abs:.0f}")
+        score -= 20
+
     previous = recent_iterations(history_iterations, str(session_info.get("session_id")), limit=5)
     if rewards_stalled(safe_float(session_info.get("best_reward")), previous):
         stop_conditions.append("no_convergence")
@@ -516,21 +595,26 @@ def check_api_available() -> Tuple[bool, Optional[str]]:
 
 def adjust_single_config(config: Dict[str, Any], stop_conditions: List[str]) -> Dict[str, Any]:
     adjusted: Dict[str, Any] = {}
-    lr_actor = float(config.get("lr_actor", 0.0001))
-    lr_critic = float(config.get("lr_critic", 0.0001))
-    k_epochs = int(config.get("K_epochs", 20))
+    lr_actor = float(config.get("lr_actor", 0.0003))
+    lr_critic = float(config.get("lr_critic", 0.003))
+    k_epochs = int(config.get("K_epochs", 10))
     dropout = float(config.get("dropout", 0.2))
     buffer_size = int(config.get("buffer_size", 2048))
 
     if "no_convergence" in stop_conditions:
-        adjusted["lr_actor"] = max(lr_actor * 0.5, 1e-5)
-        adjusted["lr_critic"] = max(lr_critic * 0.5, 1e-5)
+        # Critic 不收敛：加大 lr_critic，小幅降低 lr_actor
+        adjusted["lr_critic"] = min(lr_critic * 2.0, 0.01)
+        adjusted["lr_actor"] = max(lr_actor * 0.8, 1e-5)
     if "overfitting" in stop_conditions:
         adjusted["dropout"] = min(dropout + 0.1, 0.5)
     if "reward_instability" in stop_conditions:
         adjusted["K_epochs"] = min(k_epochs + 4, 20)
     if "huge_loss" in stop_conditions:
         adjusted["buffer_size"] = min(buffer_size * 2, 8192)
+    if "reward_extreme" in stop_conditions:
+        # reward 极端值：加大 lr_critic 帮助 Critic 追踪
+        adjusted["lr_critic"] = min(lr_critic * 3.0, 0.01)
+        adjusted["dropout"] = min(dropout + 0.05, 0.5)
 
     return adjusted
 
