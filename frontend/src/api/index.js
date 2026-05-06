@@ -684,4 +684,11 @@ export const createPortfolioSSE = (sessionId, callbacks = {}) => {
     }
 }
 
+// Rule Backtest API
+export const ruleBacktestApi = {
+    listTemplates: () => api.get('/rule-backtest/templates'),
+    getTemplate: (templateId) => api.get(`/rule-backtest/templates/${templateId}`),
+    run: (payload) => api.post('/rule-backtest/run', payload, { timeout: 300000 }),
+}
+
 export default api

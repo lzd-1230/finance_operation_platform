@@ -52,6 +52,18 @@ const routes = [
         name: 'Portfolio',
         component: () => import('../views/Portfolio.vue'),
         meta: { title: '组合交易' }
+    },
+    {
+        path: '/rule-backtest',
+        name: 'RuleBacktest',
+        component: () => import('../views/RuleBacktest.vue'),
+        meta: { title: '策略回测' }
+    },
+    {
+        path: '/strategy-radar',
+        name: 'StrategyRadar',
+        component: () => import('../views/StrategyRadar.vue'),
+        meta: { title: '策略雷达' }
     }
 ]
 

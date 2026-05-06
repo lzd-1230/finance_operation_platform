@@ -34,6 +34,18 @@
             </router-link>
           </li>
           <li>
+            <router-link to="/rule-backtest">
+              <el-icon class="icon"><DataAnalysis /></el-icon>
+              <span>策略回测</span>
+            </router-link>
+          </li>
+          <li>
+            <router-link to="/strategy-radar">
+              <el-icon class="icon"><Aim /></el-icon>
+              <span>策略雷达</span>
+            </router-link>
+          </li>
+          <li>
             <router-link to="/models">
               <el-icon class="icon"><Box /></el-icon>
               <span>模型管理</span>
