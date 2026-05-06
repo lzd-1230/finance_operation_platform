@@ -639,7 +639,7 @@ class PPOAgent:
                 torch.nn.utils.clip_grad_norm_(self.policy.get_actor_parameters(), max_norm=0.5)
                 self.optimizer_actor.step()
                 if not (stage1_active and self.return_pred_stage1_freeze_critic):
-                    torch.nn.utils.clip_grad_norm_(self.policy.get_critic_parameters(), max_norm=0.5)
+                    torch.nn.utils.clip_grad_norm_(self.policy.get_critic_parameters(), max_norm=5.0)
                     self.optimizer_critic.step()
                     loss = actor_loss + critic_loss  # For logging
                 else:
@@ -1226,7 +1226,7 @@ class PPOAgent:
                     torch.nn.utils.clip_grad_norm_(self.policy.get_actor_parameters(), max_norm=0.5)
                     self.optimizer_actor.step()
                     if not (stage1_active and self.return_pred_stage1_freeze_critic):
-                        torch.nn.utils.clip_grad_norm_(self.policy.get_critic_parameters(), max_norm=0.5)
+                        torch.nn.utils.clip_grad_norm_(self.policy.get_critic_parameters(), max_norm=5.0)
                         self.optimizer_critic.step()
                         # 计算总损失用于日志
                         total_step_loss = actor_loss + critic_loss
