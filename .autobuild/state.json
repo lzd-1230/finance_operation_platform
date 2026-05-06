@@ -1,0 +1,124 @@
+{
+  "version": 2,
+  "status": "ready",
+  "spec": ".planning/strategy-backtest-plan.md",
+  "created_at": "2026-05-07T03:10:00Z",
+  "phases": [
+    {
+      "id": "phase-1",
+      "name": "策略引擎核心 + 单股票回测后端",
+      "status": "pending",
+      "files": [
+        "backend/rule_backtest/__init__.py",
+        "backend/rule_backtest/schemas.py",
+        "backend/rule_backtest/data_loader.py",
+        "backend/rule_backtest/strategy_base.py",
+        "backend/rule_backtest/strategy_templates.py",
+        "backend/rule_backtest/signal_engine.py",
+        "backend/rule_backtest/execution_engine.py",
+        "backend/rule_backtest/metrics_adapter.py",
+        "backend/rule_backtest/backtest_engine.py",
+        "backend/rule_backtest/indicators.py",
+        "backend/api/routes/rule_backtest.py"
+      ],
+      "test_files": [],
+      "depends_on": [],
+      "parallel_with": ["phase-2"],
+      "branch": "phase/1-strategy-engine",
+      "prompt_file": ".autobuild/prompts/phase-1.txt",
+      "started_at": null,
+      "finished_at": null,
+      "process_id": null
+    },
+    {
+      "id": "phase-2",
+      "name": "前端: 传统策略回测页面",
+      "status": "pending",
+      "files": [
+        "frontend/src/views/RuleBacktest.vue",
+        "frontend/src/components/rule-backtest/StrategyTemplatePanel.vue",
+        "frontend/src/components/rule-backtest/StrategyParamForm.vue",
+        "frontend/src/components/rule-backtest/BacktestConfigPanel.vue",
+        "frontend/src/components/rule-backtest/BacktestMetricCards.vue",
+        "frontend/src/components/rule-backtest/TradeListTable.vue",
+        "frontend/src/components/rule-backtest/EquityCurveChart.vue",
+        "frontend/src/components/rule-backtest/SignalKlineChart.vue"
+      ],
+      "test_files": [],
+      "depends_on": [],
+      "parallel_with": ["phase-1"],
+      "branch": "phase/2-rule-backtest-frontend",
+      "prompt_file": ".autobuild/prompts/phase-2.txt",
+      "started_at": null,
+      "finished_at": null,
+      "process_id": null
+    },
+    {
+      "id": "phase-3",
+      "name": "LLM翻译器 + 安全校验 + 策略保存",
+      "status": "pending",
+      "files": [
+        "backend/rule_backtest/codegen/__init__.py",
+        "backend/rule_backtest/codegen/llm_translator.py",
+        "backend/rule_backtest/codegen/prompt_templates.py",
+        "backend/rule_backtest/codegen/validator.py",
+        "backend/rule_backtest/codegen/sandbox.py",
+        "backend/rule_backtest/storage/__init__.py",
+        "backend/rule_backtest/storage/strategy_store.py"
+      ],
+      "test_files": [],
+      "depends_on": ["phase-1"],
+      "parallel_with": [],
+      "branch": "phase/3-llm-translator",
+      "prompt_file": ".autobuild/prompts/phase-3.txt",
+      "started_at": null,
+      "finished_at": null,
+      "process_id": null
+    },
+    {
+      "id": "phase-4",
+      "name": "策略雷达后端",
+      "status": "pending",
+      "files": [
+        "backend/rule_backtest/radar/__init__.py",
+        "backend/rule_backtest/radar/scanner.py",
+        "backend/rule_backtest/radar/worker.py",
+        "backend/rule_backtest/radar/aggregator.py",
+        "backend/rule_backtest/radar/session_manager.py",
+        "backend/rule_backtest/storage/result_store.py",
+        "backend/api/routes/strategy_radar.py"
+      ],
+      "test_files": [],
+      "depends_on": ["phase-1"],
+      "parallel_with": [],
+      "branch": "phase/4-strategy-radar",
+      "prompt_file": ".autobuild/prompts/phase-4.txt",
+      "started_at": null,
+      "finished_at": null,
+      "process_id": null
+    },
+    {
+      "id": "phase-5",
+      "name": "前端: 策略雷达页面 + LLM编辑器 + 集成",
+      "status": "pending",
+      "files": [
+        "frontend/src/views/StrategyRadar.vue",
+        "frontend/src/components/rule-backtest/StrategyEditor.vue",
+        "frontend/src/components/rule-backtest/RadarProgressPanel.vue",
+        "frontend/src/components/rule-backtest/RadarRankingTable.vue",
+        "frontend/src/components/rule-backtest/RadarScoreChart.vue",
+        "frontend/src/components/rule-backtest/DistributionCharts.vue"
+      ],
+      "test_files": [],
+      "depends_on": ["phase-2", "phase-3", "phase-4"],
+      "parallel_with": [],
+      "branch": "phase/5-radar-frontend-integration",
+      "prompt_file": ".autobuild/prompts/phase-5.txt",
+      "started_at": null,
+      "finished_at": null,
+      "process_id": null
+    }
+  ],
+  "total_tests": 0,
+  "completed_at": null
+}

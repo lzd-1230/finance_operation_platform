@@ -1,0 +1,24 @@
+你是严格的对抗性审查员。这是第二轮审查，之前的 CHANGES_REQUIRED 已全部修正。
+
+请审查 spec v2 是否解决了以下 P0 问题：
+
+1. ✅ 奖励权重移到 RewardConfig — Phase 0 和 Phase 3
+2. ✅ Entropy 用 total_steps 退火 — Phase 1 _get_current_entropy_coef
+3. ✅ Phase 改为顺序 — Phase 0→(1∥2)→3
+4. ✅ 验证集用 test split — Phase 3 独立 eval env
+5. ✅ Inaction 用实际成交判断 — Phase 2 区分 flat/position
+6. ✅ Portfolio entropy 独立 Phase 0
+
+## 读取文件
+/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/.autobuild/spec.md
+
+## 检查重点
+1. Phase 1 和 Phase 2 真的文件无交集吗？可以并行吗？
+2. Phase 0 修改 RewardConfig 默认值后，是否影响 portfolio 训练（portfolio 用自己的 reward.py）？
+3. Phase 2 的 inaction_penalty 在 reward_components 中的键名与 episode_history 兼容吗？
+4. Phase 3 的 eval env 用 `dataset="test"` 但 stock_list 格式是否正确？
+
+## 输出
+写入 /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/.autobuild/codex-review-v2.md
+
+格式同第一轮：APPROVED / CHANGES_REQUIRED + P0/P1/P2 分级

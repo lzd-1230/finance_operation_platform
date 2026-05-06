@@ -1,0 +1,61 @@
+你是一个严格的对抗性审查员。你的任务是对以下开发 spec 进行独立审查，找出设计缺陷、遗漏和不合理之处。
+
+## 审查维度
+
+1. **Phase 拆分质量**：
+   - 3 个 Phase 的文件依赖是否正确？
+   - Phase 1 和 Phase 2 都改 config.py，真的能并行吗？
+   - Phase 3 依赖前两个的接口，是否有隐藏的循环依赖？
+
+2. **需求完整性**：
+   - P0-1 entropy 退火：退火逻辑放在哪里？PPOAgent 的 get_current_entropy_coef 需要 episode 号，这个信息怎么传进来？
+   - P0-2 inaction penalty：连续不交易的步数跨 episode 重置吗？swing 模式和 default 模式都要加吗？
+   - P0-3 权重调整：改了 w1 和 w3，现有的回测脚本（single_rl_monitor.py）是否会受影响？
+   - P0-4 验证：验证集数据从哪里来？和训练集如何划分？
+
+3. **接口设计**：
+   - config.py 的 TrainingConfig 是 dataclass，新增字段的默认值是否会导致已有的 JSON 序列化/反序列化失败？
+   - PPOAgent 的 entropy_coef 改为动态后，checkpoint 的保存/加载是否需要调整？
+
+4. **边缘情况**：
+   - entropy_coef_end > entropy_coef_start 会怎样？
+   - inaction_penalty 在 episode 开始时 warmup 期间，如果已有持仓怎么办？
+   - eval_window 大于训练数据长度怎么办？
+
+## 项目结构参考
+
+```
+backend/
+├── core/config.py          — TrainingConfig dataclass
+├── agents/ppo.py           — PPOAgent (entropy_coef 硬编码在 :575, :1144, :1398)
+├── envs/stock_day_env.py   — 单股环境 (奖励函数在 :672-958)
+├── train_process.py        — 单股训练主循环
+├── portfolio_train_process.py  — Portfolio 训练 (entropy_coef 在 :598)
+├── scripts/single_rl_monitor.py — 单股监控脚本
+└── training_state/         — 训练状态 JSON
+```
+
+## Spec 内容
+
+读取文件 /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/.autobuild/spec.md
+
+## 输出格式
+
+将审查结果写入 /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/.autobuild/codex-review.md
+
+格式：
+```
+# Codex Spec 审查报告
+
+## 结论: APPROVED / CHANGES_REQUIRED
+
+## 发现
+### [P0] 严重问题
+- 描述... → 建议...
+
+### [P1] 重要问题
+- 描述... → 建议...
+
+### [P2] 建议改进
+- 描述... → 建议...
+```

@@ -1,0 +1,211 @@
+## 任务：实现传统策略回测前端页面
+
+你需要在现有 rl-finance 项目中新建前端页面，实现传统策略回测功能。
+
+### 项目信息
+- 项目路径: /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation
+- 前端目录: frontend/
+- 技术栈: Vue 3 (Composition API, <script setup>) + Element Plus + ECharts (vue-echarts)
+- CSS: Sass (SCSS)
+- 路由: frontend/src/router/index.js
+- API客户端: frontend/src/api/index.js
+
+### 后端API（Phase 1 并行开发中）
+后端提供以下API（可直接对接）：
+
+**GET /api/rule-backtest/templates** → 返回模板列表
+```json
+{"templates": [{"template_id": "ma_cross", "name": "均线交叉", "description": "...", "param_schema": [...]}]}
+```
+
+**POST /api/rule-backtest/run** → 运行回测
+请求:
+```json
+{
+  "stock_code": "600019",
+  "start_date": "2022-01-01",
+  "end_date": "2024-12-31",
+  "initial_balance": 100000,
+  "execution": {"price_mode": "next_open", "fee_rate": 0.0003, "stamp_tax_rate": 0.001, "slippage_rate": 0.0005, "position_mode": "all_in_all_out", "lot_size": 100},
+  "strategy": {"source_type": "template", "template_id": "ma_cross", "params": {"fast_period": 5, "slow_period": 20}}
+}
+```
+响应:
+```json
+{
+  "status": "success",
+  "stock_code": "600019",
+  "strategy_name": "均线交叉",
+  "metrics": {"total_return": 28.5, "annual_return": 9.7, "max_drawdown": -12.3, "sharpe_ratio": 1.12, "win_rate": 56.2, "profit_loss_ratio": 1.45, "trade_count": 32, "avg_holding_days": 15.3, "final_value": 128500.0},
+  "trades": [{"trade_id": 1, "buy_date": "2022-03-15", "buy_price": 6.21, "sell_date": "2022-04-20", "sell_price": 6.85, "shares": 16000, "pnl": 9840.0, "return_pct": 10.31, "holding_days": 24, "status": "closed"}],
+  "equity_curve": [{"date": "2022-01-04", "asset": 100000, "benchmark_asset": 100000}],
+  "signals": [{"date": "2022-03-14", "signal": "buy", "price": 6.18, "reason": "..."}],
+  "kline": [{"date": "2022-01-04", "open": 5.9, "close": 6.0, "high": 6.1, "low": 5.8, "volume": 123456}]
+}
+```
+
+### 需要创建/修改的文件
+
+#### 1. 修改 frontend/src/api/index.js
+在文件末尾（在最后一个 export 之后，或合适位置）添加：
+
+```javascript
+// 规则策略回测 API
+export const ruleBacktestApi = {
+  listTemplates: () => api.get('/rule-backtest/templates'),
+  getTemplate: (templateId) => api.get(`/rule-backtest/templates/${templateId}`),
+  run: (payload) => api.post('/rule-backtest/run', payload, { timeout: 300000 }),
+}
+```
+
+#### 2. 修改 frontend/src/router/index.js
+添加两个新路由（在现有路由数组中）：
+
+```javascript
+{
+  path: '/rule-backtest',
+  name: 'RuleBacktest',
+  component: () => import('../views/RuleBacktest.vue'),
+  meta: { title: '策略回测' }
+},
+{
+  path: '/strategy-radar',
+  name: 'StrategyRadar',
+  component: () => import('../views/StrategyRadar.vue'),
+  meta: { title: '策略雷达' }
+},
+```
+
+#### 3. 修改 frontend/src/App.vue
+在侧边栏导航中添加两个新菜单项（在"回测分析"后面）：
+
+```html
+<el-menu-item index="/rule-backtest">
+  <el-icon><DataAnalysis /></el-icon>
+  <span>策略回测</span>
+</el-menu-item>
+<el-menu-item index="/strategy-radar">
+  <el-icon><Aim /></el-icon>
+  <span>策略雷达</span>
+</el-menu-item>
+```
+
+注意：如果 DataAnalysis 和 Aim 图标没有导入，从 @element-plus/icons-vue 导入。
+
+#### 4. 创建 frontend/src/views/RuleBacktest.vue
+主页面，使用工作台布局。整体结构：
+
+```vue
+<template>
+  <div class="rule-backtest-page">
+    <el-row :gutter="20">
+      <!-- 左侧：策略选择 -->
+      <el-col :span="8">
+        <el-card header="策略选择">
+          <el-tabs v-model="strategyTab">
+            <el-tab-pane label="模板策略" name="template">
+              <!-- StrategyTemplatePanel -->
+            </el-tab-pane>
+            <el-tab-pane label="自然语言" name="nl" disabled>
+              <el-text type="info">自然语言策略生成开发中</el-text>
+            </el-tab-pane>
+          </el-tabs>
+        </el-card>
+      </el-col>
+      <!-- 右侧：配置 + 结果 -->
+      <el-col :span="16">
+        <!-- 回测配置 -->
+        <el-card header="回测配置" style="margin-bottom: 20px">
+          <el-form :model="config" label-width="80px" inline>
+            <el-form-item label="股票代码">
+              <el-input v-model="config.stock_code" placeholder="如 600019" />
+            </el-form-item>
+            <el-form-item label="开始日期">
+              <el-date-picker v-model="config.start_date" type="date" value-format="YYYY-MM-DD" />
+            </el-form-item>
+            <el-form-item label="结束日期">
+              <el-date-picker v-model="config.end_date" type="date" value-format="YYYY-MM-DD" />
+            </el-form-item>
+            <el-form-item label="初始资金">
+              <el-input-number v-model="config.initial_balance" :min="10000" :step="10000" />
+            </el-form-item>
+            <el-form-item>
+              <el-button type="primary" @click="runBacktest" :loading="loading">运行回测</el-button>
+            </el-form-item>
+          </el-form>
+        </el-card>
+        <!-- 结果区域（条件渲染） -->
+        <template v-if="result">
+          <BacktestMetricCards :metrics="result.metrics" />
+          <el-tabs v-model="resultTab" style="margin-top: 20px">
+            <el-tab-pane label="收益曲线" name="equity">
+              <EquityCurveChart :data="result.equity_curve" />
+            </el-tab-pane>
+            <el-tab-pane label="K线信号" name="kline">
+              <SignalKlineChart :kline="result.kline" :signals="result.signals" />
+            </el-tab-pane>
+            <el-tab-pane label="交易明细" name="trades">
+              <TradeListTable :trades="result.trades" />
+            </el-tab-pane>
+          </el-tabs>
+        </template>
+      </el-col>
+    </el-row>
+  </div>
+</template>
+```
+
+用 Vue 3 Composition API `<script setup>` 实现完整的交互逻辑：
+- 加载模板列表
+- 选择模板后显示参数表单
+- 填写回测配置
+- 调用API运行回测
+- 展示结果
+
+#### 5. 创建 frontend/src/components/rule-backtest/StrategyTemplatePanel.vue
+模板策略选择面板：
+- 用 el-card 或 el-radio-group 展示模板列表
+- 选中后显示 StrategyParamForm
+
+#### 6. 创建 frontend/src/components/rule-backtest/StrategyParamForm.vue
+动态参数表单：
+- 根据 param_schema 动态生成 el-form-item
+- 支持 int (el-input-number)、float (el-input-number with step=0.1)
+- v-model 绑定 params 对象
+
+#### 7. 创建 frontend/src/components/rule-backtest/BacktestMetricCards.vue
+指标卡片展示：
+- 使用 el-row + el-col 布局，每行4个卡片
+- 每个指标用 el-statistic 或自定义卡片
+- 指标: 总收益率、年化收益、最大回撤、Sharpe、胜率、盈亏比、交易次数、最终资产
+- 收益率正数显示绿色，负数显示红色
+
+#### 8. 创建 frontend/src/components/rule-backtest/TradeListTable.vue
+交易明细表格：
+- el-table 展示 trades 数组
+- 列: 序号、买入日期、买入价格、卖出日期、卖出价格、数量、盈亏、收益率、持仓天数
+- 盈亏列：正数绿色，负数红色
+- 支持排序
+
+#### 9. 创建 frontend/src/components/rule-backtest/EquityCurveChart.vue
+收益曲线图表：
+- ECharts line 图
+- 双线：策略资产曲线 + 基准（买入持有）曲线
+- tooltip 显示日期、策略资产、基准资产
+- 颜色风格与项目保持一致
+
+#### 10. 创建 frontend/src/components/rule-backtest/SignalKlineChart.vue
+K线信号图：
+- ECharts candlestick（K线） + scatter（买卖信号点）
+- 买入信号用红色三角（向上），卖出信号用绿色三角（向下）
+- 底部成交量柱状图
+- signals 数据按日期匹配到 kline 数据上
+
+### 样式要求
+- 使用项目已有的 main.scss 全局样式风格
+- 页面使用 el-card 分区，el-row/el-col 布局
+- 保持与现有 Backtest.vue 页面一致的视觉风格
+
+### 完成后
+1. 确保所有文件创建完成
+2. git add -A && git commit -m "feat: Phase 2 - 传统策略回测前端页面"

@@ -1,0 +1,121 @@
+你是代码执行器。严格按照以下任务描述修改代码。
+
+## 任务：Phase 0 — Config 基础设施 + Portfolio Entropy
+
+### 修改文件 1: backend/core/config.py
+
+#### 1a. TrainingConfig 新增字段（在 `mhv_head_names` 之后添加）：
+
+```python
+    # Entropy coefficient with linear annealing
+    entropy_coef: float = 0.05           # Initial entropy coefficient (was hardcoded 0.01)
+    entropy_coef_end: float = 0.01       # Annealing target
+    entropy_decay_steps: int = 500000    # Total steps for annealing (based on total_updates)
+    
+    # Inaction penalty (penalize flat/empty position not trading)
+    inaction_penalty_strength: float = 0.01
+    inaction_penalty_warmup: int = 50     # Steps before penalty kicks in
+    inaction_penalty_max: float = 0.5     # Max penalty per step
+    
+    # Episode-level evaluation
+    eval_interval: int = 50              # Evaluate every N episodes (0=disabled)
+    eval_window: int = 100               # Steps to run evaluation
+```
+
+#### 1b. RewardConfig 修改默认值（仅改两个）：
+
+把 `default_weight_return` 从 `1.0` 改为 `0.3`：
+```python
+    default_weight_return: float = 0.3          # was 1.0 — reduced dominance of holding return
+```
+
+把 `default_weight_differential` 从 `5.0` 改为 `10.0`：
+```python
+    default_weight_differential: float = 10.0   # was 5.0 — strengthen excess return signal
+```
+
+同时更新 `value_head_weights` 注释和默认值（TrainingConfig 中）：
+```python
+    value_head_weights: tuple = (0.3, 0.5, 10.0, 0.3, 1.0)
+```
+更新注释为：
+```python
+    # Head 0: Return - weight 0.3
+    # Head 1: Risk - weight 0.5
+    # Head 2: Alpha - weight 10.0
+    # Head 3: Efficiency - weight 0.3
+    # Head 4: Cost - weight 1.0
+```
+
+### 修改文件 2: backend/portfolio_train_process.py
+
+找到第 598 行：
+```python
+                    entropy_bonus = 0.01 * entropy
+```
+替换为：
+```python
+                    entropy_bonus = self.config.training.entropy_coef * entropy
+```
+
+### 修改文件 3: backend/train_process.py
+
+在 `TrainingConfig(` 构造中（约 543-573 行），在 `mhv_head_names` 参数之后添加：
+```python
+                # Entropy annealing
+                entropy_coef=float(config_dict.get("entropy_coef", 0.05)),
+                entropy_coef_end=float(config_dict.get("entropy_coef_end", 0.01)),
+                entropy_decay_steps=int(config_dict.get("entropy_decay_steps", 500000)),
+                # Inaction penalty
+                inaction_penalty_strength=float(config_dict.get("inaction_penalty_strength", 0.01)),
+                inaction_penalty_warmup=int(config_dict.get("inaction_penalty_warmup", 50)),
+                inaction_penalty_max=float(config_dict.get("inaction_penalty_max", 0.5)),
+                # Evaluation
+                eval_interval=int(config_dict.get("eval_interval", 50)),
+                eval_window=int(config_dict.get("eval_window", 100)),
+```
+
+同时更新 `value_head_weights` 默认值：
+```python
+                value_head_weights=tuple(
+                    config_dict.get("value_head_weights", (0.3, 0.5, 10.0, 0.3, 1.0))
+                ),
+```
+
+### 验证
+
+完成后运行：
+```bash
+cd /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend
+env -u PYTHONPATH /home/lzd-wsl/py310/bin/python -c "
+from core.config import TrainingConfig, RewardConfig
+tc = TrainingConfig()
+rc = RewardConfig()
+print(f'entropy_coef: {tc.entropy_coef}')
+print(f'entropy_coef_end: {tc.entropy_coef_end}')
+print(f'entropy_decay_steps: {tc.entropy_decay_steps}')
+print(f'inaction_penalty_strength: {tc.inaction_penalty_strength}')
+print(f'eval_interval: {tc.eval_interval}')
+print(f'value_head_weights: {tc.value_head_weights}')
+print(f'default_weight_return: {rc.default_weight_return}')
+print(f'default_weight_differential: {rc.default_weight_differential}')
+assert tc.entropy_coef == 0.05
+assert tc.entropy_coef_end == 0.01
+assert rc.default_weight_return == 0.3
+assert rc.default_weight_differential == 10.0
+print('ALL ASSERTIONS PASSED')
+"
+```
+
+### commit
+```bash
+cd /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation
+git add backend/core/config.py backend/portfolio_train_process.py backend/train_process.py
+git commit -m "feat: Phase 0 - config infrastructure + portfolio entropy config
+
+- TrainingConfig: entropy_coef/annealing, inaction_penalty, eval_interval
+- RewardConfig: default_weight_return 1.0→0.3, default_weight_differential 5.0→10.0
+- value_head_weights synced: (0.3, 0.5, 10.0, 0.3, 1.0)
+- portfolio_train_process: entropy from config instead of hardcoded 0.01
+- train_process: map new config fields from config_dict"
+```
