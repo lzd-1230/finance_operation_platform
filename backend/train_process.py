@@ -1205,6 +1205,7 @@ def run_training(
             total_invalid_penalty = 0.0
             total_position_loss_penalty = 0.0
             total_position_profit_bonus = 0.0
+            total_alpha_lock_bonus = 0.0
             total_holding_bonus = 0.0
             total_drawdown_penalty = 0.0
             total_flat_penalty = 0.0
@@ -1394,6 +1395,7 @@ def run_training(
                 total_invalid_penalty += reward_components.get("invalid_penalty", 0)
                 total_position_loss_penalty += reward_components.get("position_loss_penalty", 0)
                 total_position_profit_bonus += reward_components.get("position_profit_bonus", 0)
+                total_alpha_lock_bonus += reward_components.get("alpha_lock_bonus", 0)
                 total_holding_bonus += reward_components.get("holding_bonus", 0)
                 total_drawdown_penalty += reward_components.get("drawdown_penalty", 0)
                 total_flat_penalty += reward_components.get("flat_penalty", 0)
@@ -1731,6 +1733,7 @@ def run_training(
                         "invalid_penalty": round(total_invalid_penalty, 2),
                         "position_loss_penalty": round(total_position_loss_penalty, 2),
                         "position_profit_bonus": round(total_position_profit_bonus, 2),
+                        "alpha_lock_bonus": round(total_alpha_lock_bonus, 2),
                         "holding_bonus": round(total_holding_bonus, 2),
                         "drawdown_penalty": round(total_drawdown_penalty, 2),
                         "flat_penalty": round(total_flat_penalty, 2),

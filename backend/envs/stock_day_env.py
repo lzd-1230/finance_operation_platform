@@ -946,6 +946,16 @@ class SingleStockDayEnv:
                         * math.tanh(unrealized_pnl_pct / rc.default_profit_bonus_scale)
                     )
 
+            # === 新增: 卖出 alpha 锁定奖励 ===
+            alpha_lock_bonus = 0.0
+            if raw_action < -ActionSpaceConfig.HOLD_THRESHOLD and self.stock_owned > 0 and self.avg_cost_price > 0:
+                sell_pnl_pct = (curr_close / self.avg_cost_price - 1.0) * 100
+                if sell_pnl_pct > rc.default_alpha_lock_min_pnl:
+                    alpha_lock_bonus = (
+                        rc.default_alpha_lock_bonus
+                        * math.tanh(sell_pnl_pct / rc.default_profit_bonus_scale)
+                    )
+
             # 3. Calculate Beta for Treynor and Differential Return
             # β_p = Cov(R_p, R_m) / Var(R_m)
             beta = self._calculate_beta()
@@ -1042,7 +1052,7 @@ class SingleStockDayEnv:
             reward = (w1 * normalized_return) - (w2 * downside_penalty) + \
                      (w3 * differential_return) + (w4 * treynor_component) - \
                      transaction_penalty - drawdown_penalty + holding_bonus + \
-                     position_profit_bonus - position_loss_penalty - invalid_penalty
+                     position_profit_bonus + alpha_lock_bonus - position_loss_penalty - invalid_penalty
 
             # Track components for logging
             risk_penalty = downside_penalty
@@ -1116,6 +1126,7 @@ class SingleStockDayEnv:
                 "drawdown_penalty": -drawdown_penalty,  # Show as negative penalty
                 "position_loss_penalty": position_loss_penalty,
                 "position_profit_bonus": position_profit_bonus,
+                "alpha_lock_bonus": alpha_lock_bonus,
                 "invalid_penalty": invalid_penalty,
                 "terminal_reward": terminal_reward,
                 "terminal_diff_reward": terminal_diff_reward,  # 终端超额收益奖惩

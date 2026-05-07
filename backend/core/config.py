@@ -453,15 +453,15 @@ class RewardConfig:
     # Step-level weights (override the above when reward_mode="default")
     default_weight_return: float = 1.0          # was w1
     default_weight_downside: float = 0.0        # was w2
-    default_weight_differential: float = 1.5    # was w3
+    default_weight_differential: float = 2.5    # was w3 (1.5 → 2.5: 温和增大alpha权重)
     default_weight_treynor: float = 0.5         # was w4
     # Scale factors
     default_return_scale: float = 10.0          # was RETURN_SCALE
-    default_diff_scale: float = 5.0             # was DIFF_SCALE
+    default_diff_scale: float = 8.0             # was DIFF_SCALE (5.0 → 8.0: 放宽alpha响应范围)
     default_risk_free_rate_annual: float = 0.03 # was 0.03 / 252
     # Terminal reward
     default_terminal_return_scale: float = 30.0
-    default_terminal_diff_scale: float = 15.0
+    default_terminal_diff_scale: float = 25.0      # 终端alpha奖励scale (15.0 → 25.0)
     # Drawdown
     default_drawdown_threshold: float = 0.8
     default_drawdown_penalty_scale: float = 1.0
@@ -472,10 +472,14 @@ class RewardConfig:
     # --- Default mode: position-based loss/profit ---
     default_loss_tolerance_pct: float = 10.0       # 浮亏容忍度（%）
     default_position_loss_scale: float = 10.0      # 亏损惩罚 tanh scale（越大越平滑）
-    default_profit_hold_bonus: float = 0.10        # 盈利持仓正激励幅度
+    default_profit_hold_bonus: float = 0.02        # 盈利持仓正激励幅度 (0.10 → 0.02: 削弱"持有者溢价")
     default_profit_bonus_scale: float = 10.0       # 盈利激励 tanh scale
     default_invalid_action_penalty: float = 0.05   # 最低无效操作惩罚
     default_invalid_action_scale: float = 0.3      # 无效操作按动作幅度缩放
+
+    # --- Default mode: alpha lock bonus (卖出盈利锁定奖励) ---
+    default_alpha_lock_bonus: float = 0.5         # 卖出盈利时的一次性锁定奖励幅度
+    default_alpha_lock_min_pnl: float = 3.0       # 触发锁定奖励的最小浮盈百分比
 
     # --- Swing mode parameters ---
     # Swing reward: pnl + alpha - costs/risks + terminal absolute/alpha rewards
