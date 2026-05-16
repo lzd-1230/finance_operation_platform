@@ -207,22 +207,34 @@ def test_terminal_reward(portfolio_reward):
 
 def test_drawdown_penalty(portfolio_reward):
     """测试回撤惩罚"""
-    # 正常情况（无大回撤）
+    # 非终端状态不逐步累计回撤惩罚，避免长 episode 中临时回撤压垮 reward。
+    _, components_non_terminal, _ = portfolio_reward.calculate(
+        portfolio_return=-0.25,
+        benchmark_return=0.005,
+        total_value=75000.0,
+        initial_value=100000.0,
+        terminated=False
+    )
+    assert components_non_terminal['drawdown_penalty'] == 0
+    portfolio_reward.reset()
+
+    # 终端状态按 episode max drawdown 一次性惩罚。
     reward_normal, components_normal, _ = portfolio_reward.calculate(
         portfolio_return=0.01,
         benchmark_return=0.005,
         total_value=95000.0,  # 轻微亏损
         initial_value=100000.0,
-        terminated=False
+        terminated=True
     )
+    portfolio_reward.reset()
 
-    # 大回撤情况（亏损超过 20%）
+    # 大回撤情况（亏损超过 20%），终端惩罚应更重。
     reward_drawdown, components_drawdown, _ = portfolio_reward.calculate(
         portfolio_return=-0.25,
         benchmark_return=0.005,
         total_value=75000.0,  # 25% 亏损，触发回撤惩罚
         initial_value=100000.0,
-        terminated=False
+        terminated=True
     )
 
     # 大回撤应该受到惩罚
@@ -259,6 +271,37 @@ def test_mhv_reward_vector_components(portfolio_reward):
 
     # 验证各头都是有限值
     assert np.all(np.isfinite(reward_vector)), "所有 reward_vector 元素应该是有限值"
+
+
+def test_turnover_penalty_reduces_reward(reward_config):
+    """高换手应进入成本头并降低总 reward，避免频繁无效重平衡。"""
+    reward_config.weight_turnover = 1.0
+
+    low_turnover_reward = PortfolioReward(reward_config)
+    reward_low, components_low, vector_low = low_turnover_reward.calculate(
+        portfolio_return=0.01,
+        benchmark_return=0.005,
+        total_value=100000.0,
+        initial_value=100000.0,
+        terminated=False,
+        turnover=0.0,
+    )
+
+    high_turnover_reward = PortfolioReward(reward_config)
+    reward_high, components_high, vector_high = high_turnover_reward.calculate(
+        portfolio_return=0.01,
+        benchmark_return=0.005,
+        total_value=100000.0,
+        initial_value=100000.0,
+        terminated=False,
+        turnover=0.30,
+    )
+
+    assert components_low["turnover_penalty"] == 0.0
+    assert components_high["turnover_penalty"] < 0.0
+    assert vector_low[4] == 0.0
+    assert vector_high[4] < 0.0
+    assert reward_high < reward_low
 
 
 def test_reward_history_tracking(portfolio_reward):

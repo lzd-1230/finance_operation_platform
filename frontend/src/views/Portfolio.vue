@@ -2,7 +2,7 @@
   <div class="portfolio-page">
     <header class="page-header">
       <h1>组合交易 (Portfolio)</h1>
-      <p>多股票组合训练、打分、权重推荐与回测</p>
+      <p>多股票组合训练、日K调仓建议与回测</p>
     </header>
 
     <!-- Tabs Navigation -->
@@ -28,20 +28,21 @@
                     collapse-tags-tooltip
                     placeholder="选择股票（可多选）"
                     filterable
-                    style="flex: 1;"
-                    :loading="loadingStocks"
-                  >
-                    <el-option
-                      v-for="stock in availableStocks"
-                      :key="stock.code"
-                      :label="`${stock.code} ${stock.name ? '- ' + stock.name : ''} (${stock.row_count}条)`"
-                      :value="stock.code"
-                    >
-                      <span>{{ stock.code }} - {{ stock.name || '未知' }}</span>
-                      <span style="float: right; color: #94a3b8; font-size: 12px;">
-                        {{ stock.row_count }}条
-                      </span>
-                    </el-option>
+	                  style="flex: 1;"
+	                  :loading="loadingStocks"
+                    @visible-change="handleStockDropdownVisible"
+	                >
+	                  <el-option
+	                    v-for="stock in availableStocks"
+	                    :key="stock.code"
+	                    :label="formatStockOptionLabel(stock)"
+	                    :value="stock.code"
+	                  >
+	                    <span>{{ stock.code }} - {{ stock.name || '未知' }}</span>
+	                    <span style="float: right; color: #94a3b8; font-size: 12px;">
+	                        {{ formatRowCount(stock.row_count) }}
+	                      </span>
+	                  </el-option>
                   </el-select>
                   <el-button-group>
                     <el-button type="primary" @click="selectAllStocks">全选</el-button>
@@ -108,25 +109,24 @@
                 </span>
               </el-form-item>
 
-              <el-divider content-position="left">预训练模型</el-divider>
+              <el-divider content-position="left">执行时序</el-divider>
 
-              <el-form-item label="预训练模型">
+              <el-form-item label="执行价">
                 <el-select
-                  v-model="trainingConfig.pretrained_model_path"
-                  placeholder="选择单股模型迁移（可选）"
-                  clearable
+                  v-model="trainingConfig.execution_price_type"
                   style="width: 100%"
-                  :loading="loadingModels"
                 >
                   <el-option
-                    v-for="model in availableModels"
-                    :key="model.path"
-                    :label="model.name"
-                    :value="model.path"
+                    label="T收盘后建议，T+1开盘执行"
+                    value="next_open"
+                  />
+                  <el-option
+                    label="T收盘后建议，T+1收盘执行"
+                    value="next_close"
                   />
                 </el-select>
                 <div style="color: #94a3b8; font-size: 12px; margin-top: 4px;">
-                  从单股模型迁移权重到组合模型
+                  状态只包含T日收盘及以前信息，动作作为盘后调仓建议
                 </div>
               </el-form-item>
 
@@ -227,6 +227,109 @@
               </div>
             </div>
 
+            <!-- Current Strategy Profile -->
+            <div v-if="currentSession" class="card" style="margin-top: 20px;">
+              <div class="card-header">
+                <div>
+                  <h3>当前策略画像</h3>
+                  <p class="panel-subtitle">{{ strategyProfileConclusion }}</p>
+                </div>
+              </div>
+
+              <div class="grid grid-4 strategy-metrics">
+                <div class="stat-card">
+                  <div class="stat-value">{{ (currentCashRatio * 100).toFixed(1) }}%</div>
+                  <div class="stat-label">现金比例</div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-value">{{ currentEffectivePositions.toFixed(1) }}</div>
+                  <div class="stat-label">等效持仓数</div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-value">{{ currentHHI.toFixed(3) }}</div>
+                  <div class="stat-label">HHI 集中度</div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-value">{{ (currentL1WeightChange * 100).toFixed(1) }}%</div>
+                  <div class="stat-label">当前 Σ|Δw|</div>
+                </div>
+              </div>
+
+              <div class="strategy-layout">
+                <div class="strategy-panel">
+                  <div class="section-title">Top Holdings</div>
+                  <div v-if="topHoldings.length" class="holding-list">
+                    <div v-for="item in topHoldings" :key="item.code" class="holding-row">
+                      <div class="holding-main">
+                        <span class="holding-code">{{ item.name || item.code }}</span>
+                        <span v-if="item.name" class="holding-code-sub">{{ item.code }}</span>
+                        <span class="holding-meta">{{ item.market }} · {{ item.shares }}股</span>
+                      </div>
+                      <div class="holding-bar">
+                        <span :style="{ width: `${Math.min(item.weight * 100, 100)}%` }"></span>
+                      </div>
+                      <span class="holding-weight">{{ (item.weight * 100).toFixed(1) }}%</span>
+                    </div>
+                  </div>
+                  <div v-else class="empty-positions">暂无持仓权重数据</div>
+                </div>
+
+                <div class="strategy-panel">
+                  <div class="section-title">调仓行为</div>
+                  <div class="behavior-grid">
+                    <div>
+                      <span class="metric-label">重平衡触发率</span>
+                      <strong>{{ (recentBehavior.rebalanceFrequency * 100).toFixed(1) }}%</strong>
+                    </div>
+                    <div>
+                      <span class="metric-label">实际成交率</span>
+                      <strong>{{ formatOptionalPercent(recentBehavior.actualTradeFrequency) }}</strong>
+                    </div>
+                    <div>
+                      <span class="metric-label">平均换手率</span>
+                      <strong>{{ formatOptionalPercent(recentBehavior.avgTurnover) }}</strong>
+                    </div>
+                    <div>
+                      <span class="metric-label">平均 Σ|Δw|</span>
+                      <strong>{{ formatOptionalPercent(recentBehavior.avgL1WeightChange) }}</strong>
+                    </div>
+                  </div>
+                  <p class="behavior-note">{{ recentBehavior.note }}</p>
+                </div>
+              </div>
+
+              <p class="strategy-table-note">
+                实际权重是成交并按新价格更新后的持仓；模型目标是本步策略输出的目标组合。两者接近说明本步目标基本已执行，不代表字段重复。
+              </p>
+              <el-table :data="currentPositionRows" size="small" border stripe class="strategy-table">
+                <template #empty>暂无持仓与目标权重数据</template>
+                <el-table-column label="标的" min-width="150">
+                  <template #default="{ row }">
+                    <div class="asset-cell">
+                      <span class="asset-name">{{ row.name || row.code }}</span>
+                      <span class="asset-code">{{ row.code }}</span>
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="market" label="市场" width="90" />
+                <el-table-column label="实际权重" width="120">
+                  <template #default="{ row }">{{ (row.weight * 100).toFixed(2) }}%</template>
+                </el-table-column>
+                <el-table-column label="模型目标" width="120">
+                  <template #default="{ row }">{{ (row.targetWeight * 100).toFixed(2) }}%</template>
+                </el-table-column>
+                <el-table-column label="目标调仓" width="110">
+                  <template #default="{ row }">
+                    <span :class="row.delta >= 0 ? 'text-green' : 'text-red'">
+                      {{ row.delta >= 0 ? '+' : '' }}{{ (row.delta * 100).toFixed(2) }}%
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="shares" label="持股" width="100" />
+                <el-table-column prop="action" label="本步意图" min-width="110" />
+              </el-table>
+            </div>
+
             <!-- Training Logs -->
             <div v-if="isTraining && trainingLogs.length > 0" class="card" style="margin-top: 20px;">
               <div class="card-header">
@@ -293,7 +396,7 @@
             <!-- Trade Frequency Chart -->
             <div class="card" style="margin-top: 20px;">
               <div class="card-header">
-                <h3>交易频率</h3>
+                <h3>重平衡触发率</h3>
               </div>
               <div class="chart-container" style="height: 250px;" data-chart-ref="tradeFrequency">
                 <v-chart ref="tradeFrequencyChartRef" :option="tradeFrequencyChartOption" autoresize @click="handleTradeFrequencyChartClick" />
@@ -348,12 +451,12 @@
         </div>
 
         <!-- Episode History Collapse Panel -->
-        <el-collapse v-if="episodeHistory.length > 0" class="episode-history-collapse" style="margin-top: 24px;">
+        <el-collapse v-if="detailedEpisodeHistory.length > 0" class="episode-history-collapse" style="margin-top: 24px;">
           <el-collapse-item>
             <template #title>
               <div class="collapse-title">
                 <h3>Episode 历史</h3>
-                <span class="episode-count">共 {{ episodeHistory.length }} 个 Episode</span>
+                <span class="episode-count">共 {{ detailedEpisodeHistory.length }} 个有详情 Episode</span>
               </div>
             </template>
 
@@ -361,7 +464,7 @@
             <div class="episode-list">
               <el-collapse v-model="expandedEpisodes" accordion>
                 <el-collapse-item
-                  v-for="ep in episodeHistory"
+                  v-for="ep in detailedEpisodeHistory"
                   :key="ep.episode"
                   :name="ep.episode"
                   class="episode-item"
@@ -380,7 +483,7 @@
                         </span>
                         <span class="stat-item">
                           <span class="stat-label">步数:</span>
-                          <span class="stat-value">{{ ep.steps?.length || 0 }}</span>
+                          <span class="stat-value">{{ ep.steps?.length || ep.episode_length || 0 }}</span>
                         </span>
                       </div>
                     </div>
@@ -389,7 +492,11 @@
                   <!-- Episode Detail -->
                   <div class="episode-detail" v-if="ep.steps && ep.steps.length > 0">
                     <el-table :data="ep.steps" size="small" border stripe max-height="400">
-                      <el-table-column prop="step" label="Step" width="70" />
+                      <el-table-column label="日期" width="110">
+                        <template #default="{ row, $index }">
+                          {{ formatPortfolioStepDate(row, $index) }}
+                        </template>
+                      </el-table-column>
                       <el-table-column label="组合价值" width="130">
                         <template #default="{ row }">
                           <span :class="row.portfolio_value >= trainingConfig.initial_cash ? 'text-green' : 'text-red'">
@@ -409,15 +516,15 @@
                       </el-table-column>
                       <el-table-column label="实际权重">
                         <template #default="{ row }">
-                          <div v-if="row.weights && Object.keys(row.weights).length > 0" class="positions-display">
+                          <div v-if="formatTopWeights(row.weights).length > 0" class="positions-display">
                             <el-tag
-                              v-for="(weight, code) in row.weights"
-                              :key="code"
+                              v-for="item in formatTopWeights(row.weights)"
+                              :key="item.code"
                               size="small"
-                              :type="weight >= 0.1 ? 'success' : 'info'"
+                              :type="item.weight >= 0.1 ? 'success' : 'info'"
                               style="margin-right: 4px; margin-bottom: 2px;"
                             >
-                              {{ code }}: {{ (weight * 100).toFixed(1) }}%
+                              {{ item.label }}: {{ (item.weight * 100).toFixed(1) }}%
                             </el-tag>
                           </div>
                           <span v-else class="empty-positions">空仓</span>
@@ -425,15 +532,15 @@
                       </el-table-column>
                       <el-table-column label="目标权重">
                         <template #default="{ row }">
-                          <div v-if="row.target_weights && Object.keys(row.target_weights).length > 0" class="positions-display">
+                          <div v-if="formatTopWeights(row.target_weights).length > 0" class="positions-display">
                             <el-tag
-                              v-for="(weight, code) in row.target_weights"
-                              :key="`target-${code}`"
+                              v-for="item in formatTopWeights(row.target_weights)"
+                              :key="`target-${item.code}`"
                               size="small"
-                              :type="weight >= 0.1 ? 'warning' : 'info'"
+                              :type="item.weight >= 0.1 ? 'warning' : 'info'"
                               style="margin-right: 4px; margin-bottom: 2px;"
                             >
-                              {{ code }}: {{ (weight * 100).toFixed(1) }}%
+                              {{ item.label }}: {{ (item.weight * 100).toFixed(1) }}%
                             </el-tag>
                           </div>
                           <span v-else class="empty-positions">无目标</span>
@@ -461,7 +568,7 @@
                       </el-table-column>
                       <el-table-column label="操作" width="180">
                         <template #default="{ row }">
-                          <span style="font-size: 12px;">{{ row.action || 'Hold' }}</span>
+                          <span style="font-size: 12px;">{{ formatActionSummary(row.action) }}</span>
                         </template>
                       </el-table-column>
                       <el-table-column label="奖励" width="100">
@@ -474,11 +581,8 @@
                     </el-table>
                   </div>
                   <div v-else-if="ep.has_details" class="no-steps" style="color: #3b82f6; cursor: pointer;" @click="loadEpisodeDetailToHistory(ep.episode)">
-                    <el-icon class="is-loading" v-if="loadingEpisodes.has(ep.episode)" style="margin-right: 4px;"><Loading /></el-icon>
+                    <el-icon class="is-loading" v-if="loadingEpisodes.has(String(ep.episode))" style="margin-right: 4px;"><Loading /></el-icon>
                     <span v-else style="text-decoration: underline;">点击加载详细步骤数据</span>
-                  </div>
-                  <div v-else class="no-steps">
-                    暂无详细步骤数据
                   </div>
                 </el-collapse-item>
               </el-collapse>
@@ -502,7 +606,7 @@
               <el-button size="small" @click="loadTrainingSessions">刷新</el-button>
             </div>
           </div>
-          <el-table :data="trainingSessions" border stripe size="small" style="font-size: 13px;">
+	          <el-table :data="trainingSessions" border stripe size="small" style="font-size: 13px;" v-loading="loadingTrainingSessions">
             <el-table-column label="会话ID" width="180">
               <template #default="{ row }">
                 <span :title="row.session_id" style="font-family: monospace; font-size: 12px;">
@@ -574,7 +678,7 @@
       </el-tab-pane>
 
       <!-- Scoring Tab -->
-      <el-tab-pane label="股票打分" name="scoring">
+      <el-tab-pane v-if="false" label="股票打分" name="scoring">
         <div class="card">
           <div class="card-header">
             <h3>批量股票打分</h3>
@@ -588,9 +692,10 @@
               <el-select
                 v-model="scoringConfig.model_path"
                 placeholder="选择组合模型"
-                style="width: 400px;"
-                :loading="loadingPortfolioModels"
-              >
+	                  style="width: 400px;"
+	                  :loading="loadingPortfolioModels"
+                    @visible-change="handlePortfolioModelDropdownVisible"
+	              >
                 <el-option
                   v-for="model in portfolioModels"
                   :key="model.path"
@@ -651,7 +756,7 @@
       </el-tab-pane>
 
       <!-- Recommendation Tab -->
-      <el-tab-pane label="权重推荐" name="recommendation">
+      <el-tab-pane v-if="false" label="权重推荐" name="recommendation">
         <div class="card">
           <div class="card-header">
             <h3>组合权重推荐</h3>
@@ -665,9 +770,10 @@
               <el-select
                 v-model="recommendConfig.model_path"
                 placeholder="选择组合模型"
-                style="width: 400px;"
-                :loading="loadingPortfolioModels"
-              >
+	                  style="width: 400px;"
+	                  :loading="loadingPortfolioModels"
+                    @visible-change="handlePortfolioModelDropdownVisible"
+	              >
                 <el-option
                   v-for="model in portfolioModels"
                   :key="model.path"
@@ -770,19 +876,20 @@
                   collapse-tags-tooltip
                   placeholder="选择股票（可多选）"
                   filterable
-                  style="flex: 1;"
-                  :loading="loadingStocks"
-                >
+	                  style="flex: 1;"
+	                  :loading="loadingStocks"
+                  @visible-change="handleStockDropdownVisible"
+	                >
                   <el-option
-                    v-for="stock in availableStocks"
-                    :key="stock.code"
-                    :label="`${stock.code} ${stock.name ? '- ' + stock.name : ''}`"
-                    :value="stock.code"
+	                    v-for="stock in availableStocks"
+	                    :key="stock.code"
+	                    :label="formatStockOptionLabel(stock)"
+	                    :value="stock.code"
                   >
-                    <span>{{ stock.code }} - {{ stock.name || '未知' }}</span>
-                    <span style="float: right; color: #94a3b8; font-size: 12px;">
-                      {{ stock.row_count }}条
-                    </span>
+	                    <span>{{ stock.code }} - {{ stock.name || '未知' }}</span>
+	                    <span style="float: right; color: #94a3b8; font-size: 12px;">
+	                      {{ formatRowCount(stock.row_count) }}
+	                    </span>
                   </el-option>
                 </el-select>
                 <el-button type="primary" @click="addBacktestStocks">添加</el-button>
@@ -811,9 +918,10 @@
               <el-select
                 v-model="backtestConfig.model_path"
                 placeholder="选择组合模型"
-                style="width: 400px;"
-                :loading="loadingPortfolioModels"
-              >
+	                style="width: 400px;"
+	                :loading="loadingPortfolioModels"
+                  @visible-change="handlePortfolioModelDropdownVisible"
+	              >
                 <el-option
                   v-for="model in portfolioModels"
                   :key="model.path"
@@ -920,10 +1028,10 @@
         <div class="card">
           <div class="card-header">
             <h3>组合模型列表</h3>
-            <el-button size="small" @click="loadPortfolioModels">刷新</el-button>
+	            <el-button size="small" @click="loadPortfolioModels(true)">刷新</el-button>
           </div>
 
-          <el-table :data="portfolioModels" border stripe>
+	          <el-table :data="portfolioModels" border stripe v-loading="loadingPortfolioModels">
             <el-table-column prop="name" label="模型名称" width="250" />
             <el-table-column prop="relative_path" label="相对路径" />
             <el-table-column label="文件大小" width="120">
@@ -959,22 +1067,125 @@
         <p style="margin-top: 10px;">加载中...</p>
       </div>
       <div v-else-if="episodeDetailData?.steps?.length > 0">
+        <div class="episode-summary-grid">
+          <div class="episode-summary-item">
+            <span>最终收益</span>
+            <strong :class="episodeDetailSummary.returnPct >= 0 ? 'text-green' : 'text-red'">
+              {{ episodeDetailSummary.returnPct.toFixed(2) }}%
+            </strong>
+          </div>
+          <div class="episode-summary-item">
+            <span>最大回撤</span>
+            <strong class="text-red">{{ episodeDetailSummary.maxDrawdownPct.toFixed(2) }}%</strong>
+          </div>
+          <div class="episode-summary-item">
+            <span>平均现金</span>
+            <strong>{{ episodeDetailSummary.avgCashPct.toFixed(1) }}%</strong>
+          </div>
+          <div class="episode-summary-item">
+            <span>真实成交步</span>
+            <strong>{{ episodeDetailSummary.tradeStepPct.toFixed(1) }}%</strong>
+          </div>
+          <div class="episode-summary-item">
+            <span>平均换手</span>
+            <strong>{{ episodeDetailSummary.avgTurnoverPct.toFixed(1) }}%</strong>
+          </div>
+        </div>
+
+        <!-- Equal Weight Buy & Hold Benchmark -->
+        <div class="benchmark-panel">
+          <div class="benchmark-header">
+            <div>
+              <h4>等权 Buy & Hold 对比</h4>
+              <p>同一组标的等权持有作为基准；柱子显示策略每天相对基准的领先或落后。</p>
+            </div>
+            <el-tag :type="episodeBenchmarkAnalysis.hasBenchmark ? 'success' : 'warning'" size="small">
+              {{ episodeBenchmarkAnalysis.hasBenchmark ? '有基准数据' : '缺少基准数据' }}
+            </el-tag>
+          </div>
+
+          <div v-if="episodeBenchmarkAnalysis.hasBenchmark">
+            <div class="benchmark-summary">
+              <div>
+                <span>策略收益</span>
+                <strong :class="episodeBenchmarkAnalysis.summary.portfolioReturnPct >= 0 ? 'text-green' : 'text-red'">
+                  {{ episodeBenchmarkAnalysis.summary.portfolioReturnPct.toFixed(2) }}%
+                </strong>
+              </div>
+              <div>
+                <span>等权 B&H</span>
+                <strong :class="episodeBenchmarkAnalysis.summary.benchmarkReturnPct >= 0 ? 'text-green' : 'text-red'">
+                  {{ episodeBenchmarkAnalysis.summary.benchmarkReturnPct.toFixed(2) }}%
+                </strong>
+              </div>
+              <div>
+                <span>累计超额</span>
+                <strong :class="episodeBenchmarkAnalysis.summary.excessReturnPct >= 0 ? 'text-green' : 'text-red'">
+                  {{ episodeBenchmarkAnalysis.summary.excessReturnPct >= 0 ? '+' : '' }}{{ episodeBenchmarkAnalysis.summary.excessReturnPct.toFixed(2) }}%
+                </strong>
+              </div>
+            </div>
+
+            <div style="height: 330px; width: 100%; margin-bottom: 16px;">
+              <v-chart class="chart-container" :option="episodeBenchmarkChartOption" autoresize />
+            </div>
+
+            <el-table :data="episodeBenchmarkAnalysis.contributionRows" size="small" border stripe max-height="260" class="rebalance-contribution-table">
+              <el-table-column label="日期" width="110" prop="date" />
+              <el-table-column label="超额" width="95">
+                <template #default="{ row }">
+                  <span :class="row.dailyExcessPct >= 0 ? 'text-green' : 'text-red'">
+                    {{ row.dailyExcessPct >= 0 ? '+' : '' }}{{ row.dailyExcessPct.toFixed(2) }}%
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="组合/基准日收益" width="150">
+                <template #default="{ row }">
+                  {{ row.portfolioDailyPct.toFixed(2) }}% / {{ row.benchmarkDailyPct.toFixed(2) }}%
+                </template>
+              </el-table-column>
+              <el-table-column label="主要加仓" min-width="140">
+                <template #default="{ row }">{{ formatActionSummary(row.mainIncrease) }}</template>
+              </el-table-column>
+              <el-table-column label="主要减仓" min-width="140">
+                <template #default="{ row }">{{ formatActionSummary(row.mainDecrease) }}</template>
+              </el-table-column>
+              <el-table-column label="换手/现金" width="120">
+                <template #default="{ row }">
+                  {{ row.turnoverPct.toFixed(1) }}% / {{ row.cashRatioPct.toFixed(1) }}%
+                </template>
+              </el-table-column>
+              <el-table-column label="结果" width="80" prop="direction" />
+              <el-table-column label="操作" min-width="180">
+                <template #default="{ row }">{{ formatActionSummary(row.action) }}</template>
+              </el-table-column>
+            </el-table>
+          </div>
+          <div v-else class="benchmark-empty">
+            当前 episode 详情缺少 benchmark_value / benchmark_return，无法严谨展示等权 Buy & Hold。新保存的详情会自动带上这些字段。
+          </div>
+        </div>
+
         <!-- Portfolio Value Chart -->
-        <div style="height: 300px; width: 100%; margin-bottom: 16px;">
+        <div style="height: 320px; width: 100%; margin-bottom: 16px;">
           <v-chart class="chart-container" :option="episodeDetailChartOption" autoresize />
         </div>
 
-        <!-- Holdings Stacked Chart -->
-        <div style="height: 300px; width: 100%; margin-bottom: 16px;">
+        <!-- Holdings Heatmap Chart -->
+        <div style="height: 380px; width: 100%; margin-bottom: 16px;">
           <v-chart class="chart-container" :option="episodeHoldingsChartOption" autoresize />
         </div>
 
         <!-- Data Table -->
-        <el-table :data="episodeDetailData.steps" size="small" border stripe max-height="400">
-          <el-table-column prop="step" label="Step" width="70" />
+        <el-table :data="episodeImportantSteps" size="small" border stripe max-height="400">
+          <el-table-column label="日期" width="110">
+            <template #default="{ row, $index }">
+              {{ formatPortfolioStepDate(row, $index) }}
+            </template>
+          </el-table-column>
           <el-table-column label="组合价值" width="130">
             <template #default="{ row }">
-              <span :class="row.portfolio_value >= (trainingConfig.initial_cash || 1000000) ? 'text-green' : 'text-red'">
+              <span :class="row.portfolio_value >= (trainingConfig.initial_cash || 100000) ? 'text-green' : 'text-red'">
                 {{ formatCurrency(row.portfolio_value || 0) }}
               </span>
             </template>
@@ -989,23 +1200,28 @@
           </el-table-column>
           <el-table-column label="持仓明细">
             <template #default="{ row }">
-              <div v-if="row.weights && Object.keys(row.weights).length > 0" class="positions-display">
+              <div v-if="formatTopWeights(row.weights).length > 0" class="positions-display">
                 <el-tag
-                  v-for="(weight, code) in row.weights"
-                  :key="code"
+                  v-for="item in formatTopWeights(row.weights)"
+                  :key="item.code"
                   size="small"
-                  :type="weight >= 0.1 ? 'success' : 'info'"
+                  :type="item.weight >= 0.1 ? 'success' : 'info'"
                   style="margin-right: 4px; margin-bottom: 2px;"
                 >
-                  {{ code }}: {{ (weight * 100).toFixed(1) }}%
+                  {{ item.label }}: {{ (item.weight * 100).toFixed(1) }}%
                 </el-tag>
               </div>
               <span v-else class="empty-positions">空仓</span>
             </template>
           </el-table-column>
+          <el-table-column label="换手" width="90">
+            <template #default="{ row }">
+              {{ ((row.turnover || 0) * 100).toFixed(1) }}%
+            </template>
+          </el-table-column>
           <el-table-column label="操作" width="180">
             <template #default="{ row }">
-              <span style="font-size: 12px;">{{ row.action || 'Hold' }}</span>
+              <span style="font-size: 12px;">{{ formatActionSummary(row.action) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="奖励" width="100">
@@ -1030,13 +1246,14 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import VChart from 'vue-echarts'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
-import { LineChart, BarChart } from 'echarts/charts'
+import { LineChart, BarChart, HeatmapChart } from 'echarts/charts'
 import {
   TitleComponent,
   TooltipComponent,
   LegendComponent,
   GridComponent,
-  DataZoomComponent
+  DataZoomComponent,
+  VisualMapComponent
 } from 'echarts/components'
 import {
   portfolioApi,
@@ -1044,16 +1261,20 @@ import {
   modelsApi,
   createPortfolioSSE
 } from '../api/index'
+import { buildPortfolioBenchmarkAnalysis } from '../utils/portfolioBenchmark'
+import { buildSimplePortfolioRewardSeries } from '../utils/portfolioRewardBreakdown'
 
 use([
   CanvasRenderer,
   LineChart,
   BarChart,
+  HeatmapChart,
   TitleComponent,
   TooltipComponent,
   LegendComponent,
   GridComponent,
-  DataZoomComponent
+  DataZoomComponent,
+  VisualMapComponent
 ])
 
 // Tab management
@@ -1062,6 +1283,8 @@ const activeTab = ref('training')
 // Stock data
 const availableStocks = ref([])
 const loadingStocks = ref(false)
+const stocksLoaded = ref(false)
+const stockNameMap = ref({})
 
 // Training config
 const trainingConfig = ref({
@@ -1069,10 +1292,10 @@ const trainingConfig = ref({
   min_stocks: 0,  // 0 = allow empty position
   max_stocks: 0,  // 0 = auto-calculate from pool size
   max_stocks_upper_bound: 64,
-  initial_cash: 1000000.0,
+  initial_cash: 100000.0,
   num_episodes: 1000,
   num_steps_per_episode: 1000,  // 每个 episode 的 step 数量
-  pretrained_model_path: null,
+  execution_price_type: 'next_open',
   use_curriculum: true,
   variable_context: false,
   weight_uncertainty: 0.1,
@@ -1094,21 +1317,337 @@ const episodeHistory = ref([])
 const currentEpisodeSteps = ref([]) // Temporary storage for current episode's steps
 const expandedEpisodes = ref(null) // Currently expanded episode (for accordion)
 const loadingEpisodes = ref(new Set()) // Track which episodes are currently loading
+const detailedEpisodeHistory = computed(() => episodeHistory.value.filter(ep => ep?.has_details))
 
 // Episode Detail Dialog
 const episodeDetailVisible = ref(false)
 const loadingDetail = ref(false)
 const episodeDetailData = ref(null)
+const latestReturnDistributionDetail = ref(null)
+
+const formatTopWeights = (weights = {}, limit = 6) => {
+  return Object.entries(weights || {})
+    .map(([code, weight]) => ({
+      code,
+      weight: Number(weight) || 0,
+      label: getStockName(code) || code
+    }))
+    .filter(item => item.weight > 0.001)
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, limit)
+}
+
+const formatPortfolioStepDate = (step = {}, index = 0) => {
+  const raw = step.date || step.value_date || step.trade_date
+  if (raw) {
+    const text = String(raw)
+    if (/^\d{8}$/.test(text)) {
+      return `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`
+    }
+    return text
+  }
+  return `Step ${step.step ?? index + 1}`
+}
+
+const episodeDetailSummary = computed(() => {
+  const steps = episodeDetailData.value?.steps || []
+  if (!steps.length) {
+    return {
+      returnPct: 0,
+      maxDrawdownPct: 0,
+      avgCashPct: 0,
+      tradeStepPct: 0,
+      avgTurnoverPct: 0
+    }
+  }
+
+  const firstValue = Number(steps[0]?.portfolio_value) || 0
+  const lastValue = Number(steps[steps.length - 1]?.portfolio_value) || firstValue
+  let peak = firstValue || lastValue || 1
+  let maxDrawdown = 0
+  let cashSum = 0
+  let tradeSteps = 0
+  let turnoverSum = 0
+
+  steps.forEach(step => {
+    const value = Number(step.portfolio_value) || 0
+    if (value > peak) peak = value
+    if (peak > 0) maxDrawdown = Math.max(maxDrawdown, (peak - value) / peak)
+    cashSum += Number(step.cash_ratio) || 0
+    turnoverSum += Number(step.turnover) || 0
+    if (step.actual_trade_step || step.is_trade_step || Number(step.turnover || 0) > 1e-8) {
+      tradeSteps += 1
+    }
+  })
+
+  return {
+    returnPct: firstValue > 0 ? ((lastValue / firstValue) - 1) * 100 : 0,
+    maxDrawdownPct: maxDrawdown * 100,
+    avgCashPct: (cashSum / steps.length) * 100,
+    tradeStepPct: (tradeSteps / steps.length) * 100,
+    avgTurnoverPct: (turnoverSum / steps.length) * 100
+  }
+})
+
+const episodeImportantSteps = computed(() => {
+  const steps = episodeDetailData.value?.steps || []
+  if (steps.length <= 80) return steps
+
+  const importantIndexes = new Set([0, steps.length - 1])
+  steps.forEach((step, idx) => {
+    if (step.actual_trade_step || step.is_trade_step || Number(step.turnover || 0) > 0.2) {
+      importantIndexes.add(idx)
+    }
+  })
+
+  const stride = Math.ceil(steps.length / 40)
+  steps.forEach((_, idx) => {
+    if (idx % stride === 0) importantIndexes.add(idx)
+  })
+
+  return Array.from(importantIndexes)
+    .sort((a, b) => a - b)
+    .slice(0, 120)
+    .map(idx => steps[idx])
+})
+
+const episodeBenchmarkAnalysis = computed(() => {
+  return buildPortfolioBenchmarkAnalysis(episodeDetailData.value?.steps || [], {
+    initialCash: trainingConfig.value.initial_cash || 100000
+  })
+})
+
+const episodeBenchmarkChartOption = computed(() => {
+  const analysis = episodeBenchmarkAnalysis.value
+  if (!analysis.hasBenchmark) return {}
+
+  const xData = analysis.series.map(row => row.date)
+  const portfolioReturns = analysis.series.map(row => Number((row.portfolioReturnPct || 0).toFixed(4)))
+  const benchmarkReturns = analysis.series.map(row => Number((row.benchmarkReturnPct || 0).toFixed(4)))
+  const dailyExcess = analysis.series.map((row, idx) => {
+    if (idx === 0) return 0
+    const bar = analysis.dailyExcessBars.find(item => item.index === idx)
+    return Number((bar?.dailyExcessPct || 0).toFixed(4))
+  })
+
+  return {
+    backgroundColor: '#1e293b',
+    title: {
+      text: '策略 vs 等权 Buy & Hold',
+      left: 'center',
+      textStyle: { color: '#f8fafc', fontSize: 14 }
+    },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: 'rgba(30, 41, 59, 0.92)',
+      borderColor: '#334155',
+      textStyle: { color: '#f8fafc' },
+      formatter: params => {
+        const idx = params[0]?.dataIndex ?? 0
+        const row = analysis.series[idx]
+        const bar = analysis.dailyExcessBars.find(item => item.index === idx)
+        let html = `<div style="font-weight:bold;border-bottom:1px solid #475569;padding-bottom:4px;margin-bottom:4px;">${row?.date || ''}</div>`
+        html += `<div>策略累计: ${(row?.portfolioReturnPct || 0).toFixed(2)}%</div>`
+        html += `<div>等权B&H: ${(row?.benchmarkReturnPct || 0).toFixed(2)}%</div>`
+        if (bar) {
+          const color = bar.dailyExcessPct >= 0 ? '#22c55e' : '#ef4444'
+          html += `<div>当日超额: <span style="color:${color};font-weight:700">${bar.dailyExcessPct >= 0 ? '+' : ''}${bar.dailyExcessPct.toFixed(2)}%</span></div>`
+          html += `<div>组合/基准日收益: ${bar.portfolioDailyPct.toFixed(2)}% / ${bar.benchmarkDailyPct.toFixed(2)}%</div>`
+        }
+        return html
+      }
+    },
+    legend: {
+      data: ['策略累计收益', '等权B&H累计收益', '当日超额'],
+      top: 25,
+      textStyle: { color: '#94a3b8' }
+    },
+    grid: { left: '5%', right: '6%', top: 70, bottom: 55, containLabel: true },
+    dataZoom: [
+      { type: 'inside', start: 0, end: 100 },
+      { type: 'slider', height: 18, bottom: 8, textStyle: { color: '#94a3b8' } }
+    ],
+    xAxis: {
+      type: 'category',
+      data: xData,
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8', rotate: 45 }
+    },
+    yAxis: [
+      {
+        type: 'value',
+        name: '累计收益%',
+        axisLabel: { color: '#94a3b8', formatter: '{value}%' },
+        splitLine: { lineStyle: { color: '#334155' } },
+        axisLine: { show: true, lineStyle: { color: '#94a3b8' } }
+      },
+      {
+        type: 'value',
+        name: '当日超额%',
+        axisLabel: { color: '#94a3b8', formatter: '{value}%' },
+        splitLine: { show: false },
+        axisLine: { show: true, lineStyle: { color: '#94a3b8' } }
+      }
+    ],
+    series: [
+      {
+        name: '策略累计收益',
+        type: 'line',
+        data: portfolioReturns,
+        smooth: true,
+        itemStyle: { color: '#38bdf8' },
+        lineStyle: { width: 2 }
+      },
+      {
+        name: '等权B&H累计收益',
+        type: 'line',
+        data: benchmarkReturns,
+        smooth: true,
+        itemStyle: { color: '#f59e0b' },
+        lineStyle: { width: 2, type: 'dashed' }
+      },
+      {
+        name: '当日超额',
+        type: 'bar',
+        yAxisIndex: 1,
+        data: dailyExcess,
+        itemStyle: {
+          color: params => Number(params.value) >= 0 ? 'rgba(34, 197, 94, 0.65)' : 'rgba(239, 68, 68, 0.65)'
+        },
+        barMaxWidth: 10
+      }
+    ]
+  }
+})
+
+const computeDailyReturnsFromValues = (values = []) => {
+  const returns = []
+  for (let i = 1; i < values.length; i++) {
+    const prev = Number(values[i - 1])
+    const curr = Number(values[i])
+    if (Number.isFinite(prev) && Number.isFinite(curr) && prev > 0) {
+      returns.push((curr / prev) - 1)
+    }
+  }
+  return returns
+}
+
+const computeDailyReturnStats = (returns = []) => {
+  const count = returns.length
+  if (!count) {
+    return {
+      count: 0,
+      mean: 0,
+      median: 0,
+      std: 0,
+      min: 0,
+      max: 0,
+      win_rate: 0,
+      histogram: { labels: [], counts: [] }
+    }
+  }
+
+  const sorted = [...returns].sort((a, b) => a - b)
+  const mean = returns.reduce((sum, v) => sum + v, 0) / count
+  const variance = returns.reduce((sum, v) => sum + Math.pow(v - mean, 2), 0) / count
+  const median = count % 2
+    ? sorted[Math.floor(count / 2)]
+    : (sorted[count / 2 - 1] + sorted[count / 2]) / 2
+  const edges = [-10, -5, -3, -2, -1, -0.5, 0, 0.5, 1, 2, 3, 5, 10]
+  const labels = [`<${edges[0]}%`]
+  for (let i = 0; i < edges.length - 1; i++) {
+    labels.push(`${edges[i]}%~${edges[i + 1]}%`)
+  }
+  labels.push(`>=${edges[edges.length - 1]}%`)
+  const counts = Array(labels.length).fill(0)
+  returns.forEach(value => {
+    const pct = value * 100
+    if (pct < edges[0]) {
+      counts[0]++
+      return
+    }
+    if (pct >= edges[edges.length - 1]) {
+      counts[counts.length - 1]++
+      return
+    }
+    const edgeIndex = edges.findIndex((edge, idx) => idx < edges.length - 1 && pct >= edge && pct < edges[idx + 1])
+    counts[edgeIndex + 1]++
+  })
+
+  return {
+    count,
+    mean,
+    median,
+    std: Math.sqrt(variance),
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+    win_rate: returns.filter(v => v > 0).length / count,
+    histogram: { labels, counts }
+  }
+}
+
+const getEpisodeDailyReturnStats = (episode) => {
+  if (!episode) return null
+  if (episode.daily_return_stats?.histogram?.labels?.length) {
+    return episode.daily_return_stats
+  }
+  if (episode.daily_return_histogram?.labels?.length) {
+    return {
+      count: episode.daily_return_count || 0,
+      mean: episode.daily_return_mean || 0,
+      median: episode.daily_return_median || 0,
+      std: episode.daily_return_std || 0,
+      min: episode.daily_return_min || 0,
+      max: episode.daily_return_max || 0,
+      win_rate: episode.daily_return_win_rate || 0,
+      histogram: episode.daily_return_histogram
+    }
+  }
+  const values = Array.isArray(episode.step_portfolio_values)
+    ? episode.step_portfolio_values
+    : (episode.steps || []).map(step => step.portfolio_value)
+  const returns = computeDailyReturnsFromValues(values)
+  return returns.length ? computeDailyReturnStats(returns) : null
+}
+
+const pickDailyReturnFields = (source = {}) => ({
+  daily_return_mean: source.daily_return_mean,
+  daily_return_median: source.daily_return_median,
+  daily_return_std: source.daily_return_std,
+  daily_return_min: source.daily_return_min,
+  daily_return_max: source.daily_return_max,
+  daily_return_win_rate: source.daily_return_win_rate,
+  daily_return_count: source.daily_return_count,
+  daily_return_histogram: source.daily_return_histogram
+})
+
+const latestReturnDistributionSource = computed(() => {
+  const completed = [...episodeHistory.value]
+    .filter(ep => ep && ep.episode !== currentSession.value?.episode)
+    .sort((a, b) => (b.episode || 0) - (a.episode || 0))
+  for (const ep of completed) {
+    const stats = getEpisodeDailyReturnStats(ep)
+    if (stats?.count) return { episode: ep.episode, stats, source: 'episode_history' }
+  }
+
+  const detail = latestReturnDistributionDetail.value
+  const detailStats = getEpisodeDailyReturnStats(detail)
+  if (detailStats?.count) {
+    return { episode: detail.episode, stats: detailStats, source: 'detail' }
+  }
+
+  return null
+})
 
 // Episode Detail Chart Options (similar to Training page)
 const episodeDetailChartOption = computed(() => {
   if (!episodeDetailData.value?.steps?.length) return {}
 
   const steps = episodeDetailData.value.steps
-  const xData = steps.map(s => s.step)
+  const xData = steps.map((s, idx) => formatPortfolioStepDate(s, idx))
   const portfolioValues = steps.map(s => s.portfolio_value)
-  const cashValues = steps.map(s => s.cash)
   const cashRatios = steps.map(s => (s.cash_ratio || 0) * 100)
+  const turnoverRatios = steps.map(s => (s.turnover || 0) * 100)
 
   // Base value for normalization
   const baseValue = portfolioValues[0] || 1
@@ -1130,21 +1669,26 @@ const episodeDetailChartOption = computed(() => {
         const idx = params[0].dataIndex
         const step = steps[idx]
         if (!step) return ''
-        let html = `<div style="font-weight:bold;border-bottom:1px solid #475569;padding-bottom:4px;margin-bottom:4px;">Step ${idx}</div>`
+        let html = `<div style="font-weight:bold;border-bottom:1px solid #475569;padding-bottom:4px;margin-bottom:4px;">${formatPortfolioStepDate(step, idx)}</div>`
         html += `<table style="width:100%;text-align:left;border-spacing:8px 2px;">`
         html += `<tr><td style="color:#94a3b8">组合价值:</td><td style="color:#f59e0b">${formatCurrency(step.portfolio_value)}</td></tr>`
         html += `<tr><td style="color:#94a3b8">现金:</td><td style="color:#10b981">${formatCurrency(step.cash)} (${(step.cash_ratio * 100).toFixed(1)}%)</td></tr>`
+        html += `<tr><td style="color:#94a3b8">换手:</td><td style="color:#38bdf8">${((step.turnover || 0) * 100).toFixed(1)}%</td></tr>`
         html += `<tr><td style="color:#94a3b8">奖励:</td><td style="color:${step.reward >= 0 ? '#22c55e' : '#ef4444'}">${step.reward?.toFixed(4)}</td></tr>`
         html += `</table>`
         return html
       }
     },
     legend: {
-      data: ['组合收益率(%)', '现金比例(%)'],
+      data: ['组合收益率(%)', '现金比例(%)', '换手率(%)'],
       top: 25,
       textStyle: { color: '#94a3b8' }
     },
-    grid: { left: '5%', right: '8%', height: '65%', top: '15%', containLabel: true },
+    grid: { left: '5%', right: '8%', height: '58%', top: '18%', containLabel: true },
+    dataZoom: [
+      { type: 'inside', start: 0, end: 100 },
+      { type: 'slider', height: 18, bottom: 8, textStyle: { color: '#94a3b8' } }
+    ],
     xAxis: {
       type: 'category',
       data: xData,
@@ -1187,82 +1731,105 @@ const episodeDetailChartOption = computed(() => {
         smooth: true,
         itemStyle: { color: '#10b981' },
         lineStyle: { width: 2 }
+      },
+      {
+        name: '换手率(%)',
+        type: 'bar',
+        yAxisIndex: 1,
+        data: turnoverRatios,
+        itemStyle: { color: 'rgba(56, 189, 248, 0.35)' },
+        barMaxWidth: 4
       }
     ]
   }
 })
 
-// Holdings Stacked Chart Option
+// Holdings Heatmap Chart Option
 const episodeHoldingsChartOption = computed(() => {
   if (!episodeDetailData.value?.steps?.length) return {}
 
   const steps = episodeDetailData.value.steps
-  const xData = steps.map(s => s.step)
+  const sampleStride = Math.max(1, Math.ceil(steps.length / 260))
+  const sampledSteps = steps.filter((_, idx) => idx % sampleStride === 0 || idx === steps.length - 1)
+  const xData = sampledSteps.map((s, idx) => formatPortfolioStepDate(s, idx))
 
   // Collect all unique stock codes
-  const allCodes = new Set()
+  const allCodes = new Map()
   steps.forEach(s => {
     if (s.weights) {
-      Object.keys(s.weights).forEach(code => allCodes.add(code))
+      Object.entries(s.weights).forEach(([code, weight]) => {
+        allCodes.set(code, (allCodes.get(code) || 0) + (Number(weight) || 0))
+      })
     }
   })
-  const codes = Array.from(allCodes)
-
-  // Color palette for different stocks
-  const colors = ['#3b82f6', '#ef4444', '#22c55e', '#f59e0b', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16', '#14b8a6', '#f97316']
-
-  // Build series data for each stock
-  const series = codes.map((code, idx) => {
-    const data = steps.map(s => {
-      const weight = s.weights?.[code] || 0
-      return weight * 100 // Convert to percentage
+  const codes = Array.from(allCodes.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([code]) => code)
+  const yData = codes.map(code => formatAssetLabel(code, { multiline: true }))
+  const heatmapData = []
+  sampledSteps.forEach((step, xIdx) => {
+    codes.forEach((code, yIdx) => {
+      heatmapData.push([xIdx, yIdx, Number(step.weights?.[code] || 0) * 100])
     })
-    return {
-      name: code,
-      type: 'line',
-      stack: 'holdings',
-      data: data,
-      smooth: true,
-      itemStyle: { color: colors[idx % colors.length] },
-      lineStyle: { width: 1 },
-      areaStyle: { opacity: 0.3 }
-    }
   })
 
   return {
     backgroundColor: '#1e293b',
     title: {
-      text: '各股票持仓权重变化',
+      text: '持仓权重热力图（颜色越亮权重越高）',
       left: 'center',
       textStyle: { color: '#f8fafc', fontSize: 14 }
     },
     tooltip: {
-      trigger: 'axis',
+      trigger: 'item',
       backgroundColor: 'rgba(30, 41, 59, 0.9)',
       borderColor: '#334155',
-      textStyle: { color: '#f8fafc' }
+      textStyle: { color: '#f8fafc' },
+      formatter: ({ value }) => {
+        const step = sampledSteps[value[0]]
+        const code = codes[value[1]]
+        return `${formatAssetLabel(code)}<br/>${formatPortfolioStepDate(step, value[0])}<br/>权重: ${Number(value[2] || 0).toFixed(1)}%`
+      }
     },
-    legend: {
-      data: codes,
-      top: 25,
+    grid: { left: 95, right: 30, top: 52, bottom: 58 },
+    visualMap: {
+      min: 0,
+      max: 100,
+      calculable: true,
+      orient: 'horizontal',
+      left: 'center',
+      bottom: 8,
       textStyle: { color: '#94a3b8' },
-      type: 'scroll'
+      inRange: { color: ['#0f172a', '#164e63', '#0ea5e9', '#f59e0b'] }
     },
-    grid: { left: '5%', right: '5%', height: '65%', top: '15%', containLabel: true },
+    dataZoom: [
+      { type: 'inside', xAxisIndex: 0, start: 0, end: 100 }
+    ],
     xAxis: {
       type: 'category',
       data: xData,
       axisLine: { lineStyle: { color: '#334155' } },
-      axisLabel: { color: '#94a3b8', rotate: 45 }
+      axisLabel: { color: '#94a3b8', rotate: 45, interval: 'auto' }
     },
     yAxis: {
-      type: 'value',
-      name: '权重(%)',
-      axisLabel: { color: '#94a3b8', formatter: '{value}%' },
-      splitLine: { lineStyle: { color: '#334155' } },
+      type: 'category',
+      data: yData,
+      axisLabel: { color: '#cbd5e1', fontSize: 11, lineHeight: 13 },
       axisLine: { show: true, lineStyle: { color: '#94a3b8' } }
     },
-    series
+    series: [
+      {
+        name: '权重',
+        type: 'heatmap',
+        data: heatmapData,
+        emphasis: {
+          itemStyle: {
+            borderColor: '#f8fafc',
+            borderWidth: 1
+          }
+        }
+      }
+    ]
   }
 })
 
@@ -1278,10 +1845,12 @@ const loadingTrainingSessions = ref(false)
 // Available models for transfer learning
 const availableModels = ref([])
 const loadingModels = ref(false)
+const modelsLoaded = ref(false)
 
 // Portfolio models
 const portfolioModels = ref([])
 const loadingPortfolioModels = ref(false)
+const portfolioModelsLoaded = ref(false)
 
 // Status polling interval (fallback)
 let statusInterval = null
@@ -1358,6 +1927,11 @@ const normalizeUnitRatio = (value, { abs = false } = {}) => {
 const normalizeDrawdown = value => normalizeUnitRatio(value, { abs: true })
 const normalizeTradeFrequency = value => normalizeUnitRatio(value)
 const normalizeCashRatio = value => normalizeUnitRatio(value)
+const normalizeOptionalRatio = value => {
+  const raw = Number(value)
+  if (!Number.isFinite(raw)) return null
+  return normalizeUnitRatio(raw, { abs: false })
+}
 
 // Scoring
 const scoringConfig = ref({
@@ -1371,7 +1945,7 @@ const scoringResults = ref([])
 // Recommendation
 const recommendConfig = ref({
   model_path: '',
-  initial_cash: 1000000.0,
+  initial_cash: 100000.0,
   risk_tolerance: 'medium'
 })
 const recommendStockCodesText = ref('')
@@ -1383,7 +1957,7 @@ const backtestConfig = ref({
   model_path: '',
   start_date: null,
   end_date: null,
-  initial_cash: 1000000.0,
+  initial_cash: 100000.0,
   stock_pool: []
 })
 const backtestStockPool = ref([])
@@ -1470,7 +2044,7 @@ const rewardChartOption = computed(() => {
 const assetChartOption = computed(() => {
   // Use real portfolio value from backend
   const values = valueHistory.value
-  const initialValue = trainingConfig.value.initial_cash || 1000000
+  const initialValue = trainingConfig.value.initial_cash || 100000
 
   // If no real value data, use initial value as starting point
   const assetValues = values.length > 0 ? values : [initialValue]
@@ -1579,34 +2153,42 @@ const lossChartOption = computed(() => {
 // Reward breakdown chart
 const rewardBreakdownChartOption = computed(() => {
   const episodes = episodeHistory.value
-  const labels = episodes.map(e => `#${e.episode}`)
+  const { labels, legendData, series } = buildSimplePortfolioRewardSeries(episodes)
   const len = episodes.length
   const startValue = Math.max(0, len - 20)
   const endValue = len > 0 ? len - 1 : 0
 
-  // Extract reward components with defaults
-  const getComponent = (e, key) => e.reward_breakdown?.[key] ?? 0
-
   return {
     backgroundColor: 'transparent',
-    title: { text: 'Reward 组件分解', textStyle: { color: '#94a3b8', fontSize: 14 } },
+    title: {
+      text: 'Reward 组件分解',
+      subtext: '简化公式：绝对收益 + 相对等权BH超额 - 交易成本 - 新增回撤',
+      textStyle: { color: '#94a3b8', fontSize: 14 },
+      subtextStyle: { color: '#64748b', fontSize: 11 }
+    },
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
       formatter: params => {
+        const dataIndex = params[0]?.dataIndex ?? 0
+        const episode = episodes[dataIndex]
         let result = `${params[0].axisValue}<br/>`
+        if (Number.isFinite(Number(episode?.total_reward))) {
+          result += `<b>Episode Reward: ${Number(episode.total_reward).toFixed(2)}</b><br/>`
+        }
         let total = 0
         params.forEach(p => {
           result += `${p.marker} ${p.seriesName}: ${p.value?.toFixed(2) ?? 0}<br/>`
           total += p.value || 0
         })
-        result += `<b>总计: ${total.toFixed(2)}</b>`
+        result += `<b>四项合计: ${total.toFixed(2)}</b>`
         return result
       }
     },
     legend: {
-      data: ['年化收益', '差分收益', '下行风险', '回撤惩罚', '不确定性惩罚', '终局奖励', '终局差分'],
+      data: legendData,
       textStyle: { color: '#94a3b8' },
+      type: 'scroll',
       bottom: 0
     },
     dataZoom: [
@@ -1633,74 +2215,27 @@ const rewardBreakdownChartOption = computed(() => {
       axisLabel: { color: '#94a3b8' },
       splitLine: { lineStyle: { color: '#1e293b' } }
     },
-    series: [
-      {
-        name: '年化收益',
-        stack: 'reward',
-        type: 'bar',
-        data: episodes.map(e => getComponent(e, 'annualized_return')),
-        itemStyle: { color: '#22c55e' }
-      },
-      {
-        name: '差分收益',
-        stack: 'reward',
-        type: 'bar',
-        data: episodes.map(e => getComponent(e, 'differential_return')),
-        itemStyle: { color: '#3b82f6' }
-      },
-      {
-        name: '下行风险',
-        stack: 'reward',
-        type: 'bar',
-        data: episodes.map(e => getComponent(e, 'downside_penalty')),
-        itemStyle: { color: '#ef4444' }
-      },
-      {
-        name: '回撤惩罚',
-        stack: 'reward',
-        type: 'bar',
-        data: episodes.map(e => getComponent(e, 'drawdown_penalty')),
-        itemStyle: { color: '#f97316' }
-      },
-      {
-        name: '不确定性惩罚',
-        stack: 'reward',
-        type: 'bar',
-        data: episodes.map(e => getComponent(e, 'uncertainty_penalty')),
-        itemStyle: { color: '#ec4899' }
-      },
-      {
-        name: '终局奖励',
-        stack: 'reward',
-        type: 'bar',
-        data: episodes.map(e => getComponent(e, 'terminal_reward')),
-        itemStyle: { color: '#8b5cf6' }
-      },
-      {
-        name: '终局差分',
-        stack: 'reward',
-        type: 'bar',
-        data: episodes.map(e => getComponent(e, 'terminal_diff_reward')),
-        itemStyle: { color: '#06b6d4' }
-      }
-    ]
+    series
   }
 })
 
-// Trade frequency chart (similar to max_drawdown in Training)
+// Rebalance frequency chart. This is target-weight change frequency, not
+// necessarily actual executed trade frequency.
 const tradeFrequencyChartOption = computed(() => {
   const episodes = episodeHistory.value
 
   return {
     backgroundColor: 'transparent',
-    title: { text: '交易频率', textStyle: { color: '#94a3b8', fontSize: 14 } },
+    title: { text: '重平衡触发率', textStyle: { color: '#94a3b8', fontSize: 14 } },
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
       formatter: params => {
         const ep = episodes[params[0].dataIndex]
         const val = params[0].value
-        return `${params[0].axisValue}<br/>交易频率: ${(val || 0).toFixed(1)}%<br/>${ep?.has_details ? '✓ 有详情' : '✗ 无详情'}`
+        const actual = ep?.actual_trade_frequency == null ? '-' : `${(ep.actual_trade_frequency * 100).toFixed(1)}%`
+        const turnover = ep?.avg_turnover == null ? '-' : `${(ep.avg_turnover * 100).toFixed(2)}%`
+        return `${params[0].axisValue}<br/>重平衡触发率: ${(val || 0).toFixed(1)}%<br/>实际成交率: ${actual}<br/>平均换手率: ${turnover}<br/>${ep?.has_details ? '✓ 有详情' : '✗ 无详情'}`
       }
     },
     dataZoom: [
@@ -1731,13 +2266,13 @@ const tradeFrequencyChartOption = computed(() => {
       splitLine: { lineStyle: { color: '#1e293b' } }
     },
     series: [{
-      name: '交易频率',
+      name: '重平衡触发率',
       type: 'bar',
       triggerEvent: true,
       data: episodes.map(e => ({
-        value: (e.trade_frequency ?? 0) * 100,
+        value: (e.rebalance_frequency ?? e.trade_frequency ?? 0) * 100,
         itemStyle: {
-          color: (e.trade_frequency ?? 0) > 0.5 ? '#ef4444' : (e.trade_frequency ?? 0) > 0.2 ? '#f59e0b' : '#22c55e',
+          color: (e.rebalance_frequency ?? e.trade_frequency ?? 0) > 0.5 ? '#ef4444' : (e.rebalance_frequency ?? e.trade_frequency ?? 0) > 0.2 ? '#f59e0b' : '#22c55e',
           opacity: e.has_details ? 1 : 0.6,
           borderColor: e.has_details ? '#fff' : 'transparent',
           borderWidth: e.has_details ? 1 : 0
@@ -1881,7 +2416,7 @@ const weightDetailData = computed(() => {
       return {
         code: stock.code,
         weight: weight,
-        value: weight * (trainingConfig.value.initial_cash || 1000000)
+        value: weight * (trainingConfig.value.initial_cash || 100000)
       }
     }).filter(item => item.weight > 0)
   }
@@ -1891,53 +2426,38 @@ const weightDetailData = computed(() => {
   return stockPool.value.map((stock, i) => ({
     code: stock.code,
     weight: 1 / totalStock,
-    value: (trainingConfig.value.initial_cash || 1000000) / totalStock
+    value: (trainingConfig.value.initial_cash || 100000) / totalStock
   }))
 })
 
 // Return distribution chart
 const returnDistributionOption = computed(() => {
-  const rewards = rewardHistory.value
-  // Convert rewards to daily returns (scaled)
-  const dailyReturns = rewards.map(r => r * 10)
-
-  // Create histogram bins
-  const min = Math.min(...dailyReturns, -5)
-  const max = Math.max(...dailyReturns, 5)
-  const binCount = 20
-  const binWidth = (max - min) / binCount
-
-  const bins = Array(binCount).fill(0)
-  const binLabels = []
-
-  for (let i = 0; i < binCount; i++) {
-    const binStart = min + i * binWidth
-    const binEnd = binStart + binWidth
-    binLabels.push(`${binStart.toFixed(1)}%~${binEnd.toFixed(1)}%`)
-
-    dailyReturns.forEach(r => {
-      if (r >= binStart && r < binEnd) {
-        bins[i]++
-      }
-    })
-  }
+  const source = latestReturnDistributionSource.value
+  const stats = source?.stats
+  const labels = stats?.histogram?.labels || []
+  const counts = stats?.histogram?.counts || []
 
   return {
     backgroundColor: 'transparent',
     title: {
-      text: '奖励分布',
-      textStyle: { color: '#94a3b8', fontSize: 14 }
+      text: source ? `Episode ${source.episode} 日收益分布` : '日收益分布',
+      subtext: source
+        ? `日均 ${(stats.mean * 100).toFixed(3)}% · 胜率 ${(stats.win_rate * 100).toFixed(1)}% · 样本 ${stats.count}`
+        : '等待最近一个已完成 episode 的组合价值序列',
+      textStyle: { color: '#94a3b8', fontSize: 14 },
+      subtextStyle: { color: '#64748b', fontSize: 11 }
     },
     tooltip: {
       trigger: 'axis',
       formatter: params => {
-        return `${params[0].axisValue}<br/>次数: ${params[0].value}`
+        if (!source) return '暂无日收益数据'
+        return `${params[0].axisValue}<br/>交易日数: ${params[0].value}<br/>均值: ${(stats.mean * 100).toFixed(3)}%<br/>中位数: ${(stats.median * 100).toFixed(3)}%<br/>最小/最大: ${(stats.min * 100).toFixed(2)}% / ${(stats.max * 100).toFixed(2)}%`
       }
     },
-    grid: { left: '3%', right: '4%', bottom: '15%', containLabel: true },
+    grid: { left: '3%', right: '4%', top: 52, bottom: '18%', containLabel: true },
     xAxis: {
       type: 'category',
-      data: binLabels,
+      data: labels,
       axisLine: { lineStyle: { color: '#334155' } },
       axisLabel: { color: '#94a3b8', rotate: 45, fontSize: 10 }
     },
@@ -1948,13 +2468,14 @@ const returnDistributionOption = computed(() => {
       splitLine: { lineStyle: { color: '#334155', type: 'dashed' } }
     },
     series: [{
+      name: '日收益',
       type: 'bar',
-      data: bins,
+      data: counts,
       itemStyle: {
         color: params => {
-          const value = params.value
-          if (value > bins[0] * 1.5) return '#22c55e'
-          if (value < bins[0] * 0.5) return '#ef4444'
+          const label = labels[params.dataIndex] || ''
+          if (label.includes('-') || label.startsWith('<')) return '#ef4444'
+          if (label.startsWith('0%') || label.startsWith('0.5%') || label.startsWith('1%') || label.startsWith('2%') || label.startsWith('3%') || label.startsWith('5%') || label.startsWith('>=') || label.startsWith('10%')) return '#22c55e'
           return '#6366f1'
         }
       },
@@ -1983,12 +2504,18 @@ const weightTableData = computed(() => {
 })
 
 // Methods
-const loadStocks = async () => {
+const loadStocks = async (force = false) => {
+  if (stocksLoaded.value && !force) return
+  if (loadingStocks.value) return
   loadingStocks.value = true
   try {
-    // Use listFiles() to get downloaded stocks with row_count metadata
-    const result = await dataApi.listFiles()
+    // Keep dropdown loading light. Row counts are expensive with thousands of CSVs.
+    const result = await dataApi.listFiles({
+      params: { include_row_counts: false, include_names: false }
+    })
     availableStocks.value = result.files || []
+    mergeStockNames(availableStocks.value)
+    stocksLoaded.value = true
   } catch (error) {
     console.error('Failed to load stocks:', error)
     ElMessage.error('加载股票列表失败')
@@ -1997,12 +2524,17 @@ const loadStocks = async () => {
   }
 }
 
-const loadModels = async () => {
+const loadModels = async (force = false) => {
+  if (modelsLoaded.value && !force) return
+  if (loadingModels.value) return
   loadingModels.value = true
   try {
-    const result = await modelsApi.list()
+    const result = await modelsApi.list({
+      params: { include_checkpoints: false, limit: 100 }
+    })
     // API returns array directly (like Training.vue)
     availableModels.value = Array.isArray(result) ? result : (result.models || [])
+    modelsLoaded.value = true
   } catch (error) {
     console.error('Failed to load models:', error)
   } finally {
@@ -2010,11 +2542,16 @@ const loadModels = async () => {
   }
 }
 
-const loadPortfolioModels = async () => {
+const loadPortfolioModels = async (force = false) => {
+  if (portfolioModelsLoaded.value && !force) return
+  if (loadingPortfolioModels.value) return
   loadingPortfolioModels.value = true
   try {
-    const result = await portfolioApi.listModels()
+    const result = await portfolioApi.listModels({
+      params: { limit: 100 }
+    })
     portfolioModels.value = result.models || []
+    portfolioModelsLoaded.value = true
   } catch (error) {
     console.error('Failed to load portfolio models:', error)
     ElMessage.error('加载组合模型失败')
@@ -2023,13 +2560,99 @@ const loadPortfolioModels = async () => {
   }
 }
 
+const handleStockDropdownVisible = (visible) => {
+  if (visible) loadStocks()
+}
+
+const handlePretrainedModelDropdownVisible = (visible) => {
+  if (visible) loadModels()
+}
+
+const handlePortfolioModelDropdownVisible = (visible) => {
+  if (visible) loadPortfolioModels()
+}
+
+const formatRowCount = (rowCount) => {
+  return rowCount === null || rowCount === undefined ? '未统计' : `${rowCount}条`
+}
+
+const formatStockOptionLabel = (stock) => {
+  const name = stock.name ? ` - ${stock.name}` : ''
+  return `${stock.code}${name} (${formatRowCount(stock.row_count)})`
+}
+
+const mergeStockNames = (items = []) => {
+  const next = { ...stockNameMap.value }
+  items.forEach(item => {
+    const code = String(item?.code || '').trim()
+    const name = String(item?.name || '').trim()
+    if (code && name) next[code] = name
+  })
+  stockNameMap.value = next
+}
+
+const extractSessionCodes = (session = currentSession.value) => {
+  const codes = new Set()
+  const addKeys = obj => Object.keys(obj || {}).forEach(code => codes.add(String(code)))
+  addKeys(session?.current_weights)
+  addKeys(session?.current_target_weights)
+  addKeys(session?.current_weight_delta)
+  addKeys(session?.current_holdings)
+  ;(session?.config?.stock_pool || []).forEach(item => {
+    const code = typeof item === 'string' ? item : item?.code
+    if (code) codes.add(String(code))
+  })
+  ;(stockPool.value || []).forEach(item => {
+    const code = typeof item === 'string' ? item : item?.code
+    if (code) codes.add(String(code))
+  })
+  return Array.from(codes)
+}
+
+const ensureStockNames = async (codes = []) => {
+  const missing = codes
+    .map(code => String(code || '').trim())
+    .filter(code => code && !stockNameMap.value[code])
+  if (!missing.length) return
+
+  try {
+    const result = await dataApi.getNames(missing)
+    stockNameMap.value = {
+      ...stockNameMap.value,
+      ...(result.names || {})
+    }
+  } catch (error) {
+    console.warn('[Portfolio] Failed to resolve stock names:', error)
+  }
+}
+
+const getStockName = (code) => {
+  return stockNameMap.value[String(code)] || ''
+}
+
+const formatAssetLabel = (code, { multiline = false } = {}) => {
+  const normalized = String(code || '')
+  const name = getStockName(normalized)
+  if (!name) return normalized
+  return multiline ? `${name}\n${normalized}` : `${name} (${normalized})`
+}
+
+const formatActionSummary = (action = '') => {
+  const text = String(action || '').trim()
+  if (!text || text === 'Hold all') return '保持/无显著目标'
+  return text.replace(/\b(\d{6})\b/g, code => getStockName(code) || code)
+}
+
 /**
  * Load training sessions history
  */
 const loadTrainingSessions = async () => {
+  if (loadingTrainingSessions.value) return
   loadingTrainingSessions.value = true
   try {
-    const result = await portfolioApi.listSessions()
+    const result = await portfolioApi.listSessions({
+      params: { limit: 50 }
+    })
     trainingSessions.value = result.sessions || []
     // Debug: log session statuses
     trainingSessions.value.forEach(session => {
@@ -2057,11 +2680,14 @@ const viewSession = async (session) => {
     // Restore stock pool from session config (for charts display)
     if (session.config && session.config.stock_pool) {
       stockPool.value = session.config.stock_pool
+      mergeStockNames(stockPool.value)
     }
+    await ensureStockNames(extractSessionCodes(session))
 
     // Reset episode history when switching sessions
     episodeHistory.value = []
     currentEpisodeSteps.value = []
+    latestReturnDistributionDetail.value = null
 
     // Load metrics for this session
     const metricsResult = await portfolioApi.getMetrics(session.session_id)
@@ -2071,7 +2697,7 @@ const viewSession = async (session) => {
     if (metricsResult.metrics && Array.isArray(metricsResult.metrics)) {
       rewardHistory.value = metricsResult.metrics.map(m => m.reward)
       // Also load portfolio value history from metrics (episode-level data)
-      valueHistory.value = metricsResult.metrics.map(m => m.portfolio_value || trainingConfig.value.initial_cash || 1000000)
+      valueHistory.value = metricsResult.metrics.map(m => m.portfolio_value || trainingConfig.value.initial_cash || 100000)
     } else if (metricsResult.rewards && Array.isArray(metricsResult.rewards)) {
       // Fallback: also support 'rewards' format if backend changes
       rewardHistory.value = metricsResult.rewards
@@ -2092,6 +2718,12 @@ const viewSession = async (session) => {
         reward_breakdown_mode: ep.reward_breakdown_mode,
         has_details: ep.has_details,
         trade_frequency: normalizeTradeFrequency(ep.trade_frequency),
+        rebalance_frequency: normalizeTradeFrequency(ep.rebalance_frequency ?? ep.trade_frequency),
+        actual_trade_frequency: normalizeOptionalRatio(ep.actual_trade_frequency),
+        avg_turnover: normalizeOptionalRatio(ep.avg_turnover),
+        avg_l1_weight_change: normalizeOptionalRatio(ep.avg_l1_weight_change),
+        ...pickDailyReturnFields(ep),
+        episode_length: ep.episode_length,
         portfolio_value: ep.portfolio_value,
         portfolio_return: ep.portfolio_return,
         avg_policy_loss: ep.avg_policy_loss,
@@ -2099,6 +2731,7 @@ const viewSession = async (session) => {
         avg_entropy: ep.avg_entropy
       }))
       console.log(`[EpisodeHistory] Loaded ${episodeHistory.value.length} episodes from backend`)
+      loadLatestReturnDistributionDetail()
     }
 
     // Check if session is running - if so, set isTraining and connect SSE
@@ -2246,13 +2879,80 @@ const loadEpisodeDetail = async (episodeNum) => {
 
   try {
     const data = await portfolioApi.getEpisode(sessionId, episodeNum)
-    episodeDetailData.value = data
+    const normalized = normalizeEpisodeDetailPayload(data)
+    episodeDetailData.value = normalized
+    ensureStockNames(extractEpisodeCodes(normalized))
   } catch (error) {
     console.error('Failed to load episode detail:', error)
     ElMessage.error('无法加载 Episode 详情')
     episodeDetailVisible.value = false
   } finally {
     loadingDetail.value = false
+  }
+}
+
+const extractEpisodeCodes = (detail) => {
+  const codes = new Set()
+  ;(detail?.steps || []).forEach(step => {
+    ;['weights', 'target_weights', 'weight_delta', 'holdings', 'shares_traded'].forEach(key => {
+      Object.keys(step?.[key] || {}).forEach(code => codes.add(String(code)))
+    })
+  })
+  return Array.from(codes)
+}
+
+const loadLatestReturnDistributionDetail = async () => {
+  const sessionId = currentSession.value?.session_id || currentSession.value?.id
+  if (!sessionId) return
+
+  const latestWithDetails = [...episodeHistory.value]
+    .filter(ep => ep.has_details)
+    .sort((a, b) => (b.episode || 0) - (a.episode || 0))[0]
+  if (!latestWithDetails) return
+
+  const existingStats = getEpisodeDailyReturnStats(latestWithDetails)
+  if (existingStats?.count) return
+
+  try {
+    const data = await portfolioApi.getEpisode(sessionId, latestWithDetails.episode)
+    const normalized = normalizeEpisodeDetailPayload(data)
+    latestReturnDistributionDetail.value = normalized
+    ensureStockNames(extractEpisodeCodes(normalized))
+  } catch (error) {
+    console.warn('[Portfolio] Failed to load latest episode return distribution detail:', error)
+  }
+}
+
+const normalizeEpisodeDetailPayload = (data) => {
+  if (!data) return data
+  if (Array.isArray(data.steps) && data.steps.length > 0) {
+    return {
+      ...data,
+      steps: data.steps.map((step, idx) => ({
+        ...step,
+        step: step.step ?? idx + 1,
+        date: step.date || step.value_date || step.trade_date || null
+      }))
+    }
+  }
+  const values = Array.isArray(data.step_portfolio_values) ? data.step_portfolio_values : []
+  const rewards = Array.isArray(data.step_rewards) ? data.step_rewards : []
+  if (!values.length && !rewards.length) return data
+  const len = Math.max(values.length, rewards.length)
+  return {
+    ...data,
+    steps: Array.from({ length: len }, (_, idx) => ({
+      step: idx + 1,
+      date: null,
+      portfolio_value: values[idx] ?? data.portfolio_value ?? 0,
+      reward: rewards[idx] ?? 0,
+      cash: 0,
+      cash_ratio: data.cash_ratio ?? 0,
+      weights: {},
+      target_weights: {},
+      weight_delta: {},
+      action: '历史详情未保存持仓明细'
+    }))
   }
 }
 
@@ -2266,7 +2966,7 @@ const loadEpisodeDetailToHistory = async (episodeNum) => {
     return
   }
 
-  const epIndex = episodeHistory.value.findIndex(ep => ep.episode === episodeNum)
+  const epIndex = episodeHistory.value.findIndex(ep => String(ep.episode) === String(episodeNum))
   if (epIndex === -1) {
     return
   }
@@ -2284,25 +2984,28 @@ const loadEpisodeDetailToHistory = async (episodeNum) => {
   }
 
   // Already loading
-  if (loadingEpisodes.value.has(episodeNum)) {
+  const loadingKey = String(episodeNum)
+  if (loadingEpisodes.value.has(loadingKey)) {
     return
   }
 
-  loadingEpisodes.value.add(episodeNum)
+  loadingEpisodes.value.add(loadingKey)
 
   try {
     const data = await portfolioApi.getEpisode(sessionId, episodeNum)
-    if (data && data.steps) {
+    const normalized = normalizeEpisodeDetailPayload(data)
+    if (normalized && normalized.steps) {
+      ensureStockNames(extractEpisodeCodes(normalized))
       // Update the episode in history with steps data
       episodeHistory.value[epIndex] = {
         ...ep,
-        steps: data.steps
+        steps: normalized.steps
       }
     }
   } catch (error) {
     console.error('Failed to load episode detail for history:', error)
   } finally {
-    loadingEpisodes.value.delete(episodeNum)
+    loadingEpisodes.value.delete(loadingKey)
   }
 }
 
@@ -2545,6 +3248,8 @@ const startTraining = async () => {
     const result = await portfolioApi.startTraining(trainingConfig.value)
     sessionId = result.session_id
     currentSession.value = result
+    mergeStockNames(stockPool.value)
+    ensureStockNames(extractSessionCodes(result))
     isTraining.value = true
     rewardHistory.value = []
     valueHistory.value = [] // 重置净值历史
@@ -2599,7 +3304,6 @@ const startStatusPolling = () => {
   }
 
   wsUsingFallback.value = true
-  addLog('info', 'SSE 连接失败，切换到轮询模式')
 
   statusInterval = setInterval(async () => {
     if (!sessionId) return
@@ -2630,7 +3334,6 @@ const connectPortfolioTrainingSSE = (id) => {
       wsConnected.value = true
       wsReconnectAttempts.value = 0
       wsUsingFallback.value = false
-      addLog('success', 'SSE 已连接，实时训练中...')
 
       // Stop fallback polling if running
       if (statusInterval) {
@@ -2649,18 +3352,16 @@ const connectPortfolioTrainingSSE = (id) => {
     onError: (error) => {
       console.error('[Portfolio Training] SSE error:', error)
       wsConnected.value = false
-      addLog('error', `SSE 错误: ${error.message || '未知错误'}`)
+      if (!statusInterval) {
+        startStatusPolling()
+      }
     },
     onClose: (event) => {
       console.log('[Portfolio Training] SSE closed:', event.code, event.reason)
       wsConnected.value = false
-      if (isTraining.value) {
-        addLog('warning', 'SSE 连接断开，尝试重连...')
-      }
     },
     onReconnecting: (attempt, maxAttempts) => {
       wsReconnectAttempts.value = attempt
-      addLog('warning', `SSE 重连中 (${attempt}/${maxAttempts})...`)
       if (attempt >= 3 && !statusInterval) {
         // Start fallback polling after multiple failed reconnect attempts
         startStatusPolling()
@@ -2674,16 +3375,24 @@ const connectPortfolioTrainingSSE = (id) => {
  * @param {Object} data - Progress data from SSE
  */
 const handleTrainingMessage = (data) => {
+  const normalizedEpisode = data.episode ?? data.current_episode
+  const normalizedTotalEpisodes = data.total_episodes
+  const normalizedReward = data.total_reward ?? data.current_reward
+
   // Update session status
   currentSession.value = {
     ...currentSession.value,
     ...data,
-    status: data.status || currentSession.value.status
+    episode: normalizedEpisode ?? currentSession.value?.episode,
+    total_episodes: normalizedTotalEpisodes ?? currentSession.value?.total_episodes,
+    current_reward: normalizedReward ?? currentSession.value?.current_reward,
+    status: data.status || currentSession.value?.status || 'running'
   }
+  ensureStockNames(extractSessionCodes(currentSession.value))
 
   // Track episode changes for episode history collection
   const previousEpisode = currentSession.value?._lastTrackedEpisode
-  const currentEpisodeNum = data.episode
+  const currentEpisodeNum = normalizedEpisode
 
   // If episode changed, save previous episode's steps to history
   if (previousEpisode !== undefined && currentEpisodeNum !== undefined && previousEpisode !== currentEpisodeNum) {
@@ -2703,6 +3412,12 @@ const handleTrainingMessage = (data) => {
         reward_breakdown_mode: episodeStats.reward_breakdown_mode,
         has_details: episodeStats.has_details,
         trade_frequency: normalizeTradeFrequency(episodeStats.trade_frequency),
+        rebalance_frequency: normalizeTradeFrequency(episodeStats.rebalance_frequency ?? episodeStats.trade_frequency),
+        actual_trade_frequency: normalizeOptionalRatio(episodeStats.actual_trade_frequency),
+        avg_turnover: normalizeOptionalRatio(episodeStats.avg_turnover),
+        avg_l1_weight_change: normalizeOptionalRatio(episodeStats.avg_l1_weight_change),
+        ...pickDailyReturnFields(episodeStats),
+        episode_length: episodeStats.episode_length,
         portfolio_value: episodeStats.portfolio_value,
         portfolio_return: episodeStats.portfolio_return,
         avg_policy_loss: episodeStats.avg_policy_loss,
@@ -2710,6 +3425,7 @@ const handleTrainingMessage = (data) => {
         avg_entropy: episodeStats.avg_entropy
       })
       console.log(`[EpisodeHistory] Saved episode ${previousEpisode} with ${currentEpisodeSteps.value.length} steps`)
+      loadLatestReturnDistributionDetail()
     }
     // Reset for new episode
     currentEpisodeSteps.value = []
@@ -2721,13 +3437,18 @@ const handleTrainingMessage = (data) => {
   }
 
   // Collect step-level data for episode history
-  if (data.current_step !== undefined && data.episode !== undefined) {
+  if (data.current_step !== undefined && currentEpisodeNum !== undefined) {
     const stepData = {
       step: data.current_step,
+      date: data.current_date || data.date || null,
+      trade_date: data.current_trade_date || data.trade_date || null,
       positions: data.current_weights || {},
       weights: data.current_weights || {},
       target_weights: data.current_target_weights || {},
       weight_delta: data.current_weight_delta || {},
+      l1_weight_change: data.current_l1_weight_change,
+      turnover: data.current_turnover,
+      actual_trade_step: data.current_actual_trade_step,
       uncertainty_exposure: data.current_uncertainty_exposure ?? 0,
       is_trade_step: Object.values(data.current_weight_delta || {}).reduce((s, v) => s + Math.abs(v), 0) > 0.05,
       cash: data.cash || 0,
@@ -2737,7 +3458,7 @@ const handleTrainingMessage = (data) => {
 
     // Store episode-level stats on the steps array for later retrieval
     // Backend sends episode_stats at end of each episode
-    if (data.total_reward !== undefined && data.episode !== undefined) {
+    if (normalizedReward !== undefined && currentEpisodeNum !== undefined) {
       currentEpisodeSteps.value._stats = {
         cash_ratio: normalizeCashRatio(data.cash_ratio),
         max_drawdown: normalizeDrawdown(data.max_drawdown),
@@ -2745,6 +3466,12 @@ const handleTrainingMessage = (data) => {
         reward_breakdown_mode: data.reward_breakdown_mode,
         has_details: data.has_details,
         trade_frequency: normalizeTradeFrequency(data.trade_frequency),
+        rebalance_frequency: normalizeTradeFrequency(data.rebalance_frequency ?? data.trade_frequency),
+        actual_trade_frequency: normalizeOptionalRatio(data.actual_trade_frequency),
+        avg_turnover: normalizeOptionalRatio(data.avg_turnover),
+        avg_l1_weight_change: normalizeOptionalRatio(data.avg_l1_weight_change),
+        ...pickDailyReturnFields(data),
+        episode_length: data.episode_length,
         portfolio_value: data.portfolio_value,
         portfolio_return: data.portfolio_return,
         avg_policy_loss: data.avg_policy_loss,
@@ -2755,11 +3482,11 @@ const handleTrainingMessage = (data) => {
   }
 
   // Add to reward history (backend sends 'total_reward', not 'current_reward')
-  if (data.total_reward !== undefined) {
+  if (normalizedReward !== undefined) {
     // Only add if it's a new value (not duplicate)
     const lastReward = rewardHistory.value[rewardHistory.value.length - 1]
-    if (lastReward !== data.total_reward) {
-      rewardHistory.value.push(data.total_reward)
+    if (lastReward !== normalizedReward) {
+      rewardHistory.value.push(normalizedReward)
     }
   }
 
@@ -2777,7 +3504,7 @@ const handleTrainingMessage = (data) => {
   }
 
   // Log progress
-  if (data.episode !== undefined) {
+  if (currentEpisodeNum !== undefined) {
     // Check if this is a step-level update (current_step exists)
     if (data.current_step !== undefined && data.current_step > 0) {
       // Step-level information
@@ -2791,7 +3518,7 @@ const handleTrainingMessage = (data) => {
     }
 
     // Episode-level information
-    addLog('info', `Episode ${data.episode}/${data.total_episodes} | 奖励: ${data.total_reward?.toFixed(2) || 0} | 最佳: ${data.best_reward?.toFixed(2) || 0} | 阶段: ${data.curriculum_phase || 'A'}`)
+    addLog('info', `Episode ${currentEpisodeNum}/${normalizedTotalEpisodes} | 奖励: ${normalizedReward?.toFixed(2) || 0} | 最佳: ${data.best_reward?.toFixed(2) || 0} | 阶段: ${data.curriculum_phase || 'A'}`)
   }
 }
 
@@ -2819,6 +3546,12 @@ const handleTrainingComplete = (data) => {
       reward_breakdown_mode: episodeStats.reward_breakdown_mode ?? data.reward_breakdown_mode,
       has_details: episodeStats.has_details ?? data.has_details,
       trade_frequency: normalizeTradeFrequency(episodeStats.trade_frequency ?? data.trade_frequency),
+      rebalance_frequency: normalizeTradeFrequency(episodeStats.rebalance_frequency ?? data.rebalance_frequency ?? episodeStats.trade_frequency ?? data.trade_frequency),
+      actual_trade_frequency: normalizeOptionalRatio(episodeStats.actual_trade_frequency ?? data.actual_trade_frequency),
+      avg_turnover: normalizeOptionalRatio(episodeStats.avg_turnover ?? data.avg_turnover),
+      avg_l1_weight_change: normalizeOptionalRatio(episodeStats.avg_l1_weight_change ?? data.avg_l1_weight_change),
+      ...pickDailyReturnFields({ ...data, ...episodeStats }),
+      episode_length: episodeStats.episode_length ?? data.episode_length,
       portfolio_value: episodeStats.portfolio_value ?? data.portfolio_value,
       portfolio_return: episodeStats.portfolio_return ?? data.portfolio_return,
       avg_policy_loss: episodeStats.avg_policy_loss ?? data.avg_policy_loss,
@@ -2843,10 +3576,10 @@ const handleTrainingComplete = (data) => {
 
   const status = data.status || 'completed'
 
-  if (status === 'completed') {
-    addLog('success', '训练完成！')
-    ElMessage.success('训练完成')
-    loadPortfolioModels()
+	  if (status === 'completed') {
+	    addLog('success', '训练完成！')
+	    ElMessage.success('训练完成')
+	    loadPortfolioModels(true)
   } else if (status === 'failed') {
     addLog('error', `训练失败: ${data.message || '未知错误'}`)
     ElMessage.error(`训练失败: ${data.message || '未知错误'}`)
@@ -3019,36 +3752,164 @@ const getWeightColor = (percent) => {
   return '#94a3b8'
 }
 
-// Lifecycle
-onMounted(() => {
-  loadStocks()
-  loadModels()
-  loadPortfolioModels()
-  loadTrainingSessions()
-  setupChartClickEvents()
+const runAfterInitialPaint = (callback) => {
+  window.setTimeout(() => {
+    if ('requestIdleCallback' in window) {
+      window.requestIdleCallback(callback, { timeout: 1500 })
+    } else {
+      callback()
+    }
+  }, 300)
+}
+
+watch(activeTab, (tab) => {
+  if (['backtest', 'models'].includes(tab)) {
+    loadPortfolioModels()
+  }
 })
 
-/**
- * Setup chart click events - use native DOM events
- */
-const setupChartClickEvents = () => {
-  setTimeout(() => {
-    const setupChartClick = (containerSelector, handler) => {
-      const container = document.querySelector(containerSelector)
-      if (!container) return
-      const canvas = container.querySelector('canvas')
-      if (!canvas) return
-      canvas.addEventListener('click', () => {
-        handler({ dataIndex: 0, componentType: 'series', seriesType: 'bar' })
-      })
-    }
-    setTimeout(() => {
-      setupChartClick('[data-chart-ref="tradeFrequency"]', handleTradeFrequencyChartClick)
-      setupChartClick('[data-chart-ref="maxDrawdown"]', handleMaxDrawdownChartClick)
-      setupChartClick('[data-chart-ref="cashWeight"]', handleCashWeightChartClick)
-    }, 2000)
-  }, 1000)
+const formatOptionalPercent = (value) => {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '-'
+  return `${(Number(value) * 100).toFixed(2)}%`
 }
+
+const inferMarket = (code) => {
+  const normalized = String(code || '')
+  if (normalized.startsWith('6')) return '沪市'
+  if (normalized.startsWith('0') || normalized.startsWith('3')) return '深市'
+  if (normalized.startsWith('5')) return 'ETF/沪'
+  if (normalized.startsWith('1')) return 'ETF/深'
+  return '未知'
+}
+
+const getSessionWeights = (key, fallback = {}) => {
+  const sessionValue = currentSession.value?.[key]
+  if (sessionValue && Object.keys(sessionValue).length > 0) return sessionValue
+  return fallback
+}
+
+const currentWeightsForDisplay = computed(() => {
+  return getSessionWeights('current_weights', currentWeights.value || {})
+})
+
+const currentTargetWeightsForDisplay = computed(() => {
+  return getSessionWeights('current_target_weights', {})
+})
+
+const currentWeightDeltaForDisplay = computed(() => {
+  return getSessionWeights('current_weight_delta', {})
+})
+
+const currentHoldingsForDisplay = computed(() => {
+  return getSessionWeights('current_holdings', {})
+})
+
+const currentCashRatio = computed(() => normalizeCashRatio(currentSession.value?.cash_ratio ?? 0))
+
+const currentL1WeightChange = computed(() => {
+  const explicit = normalizeOptionalRatio(currentSession.value?.current_l1_weight_change)
+  if (explicit !== null) return explicit
+  return Object.values(currentWeightDeltaForDisplay.value || {})
+    .reduce((sum, v) => sum + Math.abs(Number(v) || 0), 0)
+})
+
+const currentHHI = computed(() => {
+  const weights = Object.values(currentWeightsForDisplay.value || {})
+    .map(Number)
+    .filter(v => Number.isFinite(v) && v > 0)
+  return weights.reduce((sum, w) => sum + w * w, 0)
+})
+
+const currentEffectivePositions = computed(() => {
+  return currentHHI.value > 0 ? 1 / currentHHI.value : 0
+})
+
+const currentPositionRows = computed(() => {
+  const codes = new Set([
+    ...Object.keys(currentWeightsForDisplay.value || {}),
+    ...Object.keys(currentTargetWeightsForDisplay.value || {}),
+    ...Object.keys(currentWeightDeltaForDisplay.value || {}),
+    ...Object.keys(currentHoldingsForDisplay.value || {})
+  ])
+
+  return Array.from(codes).map(code => {
+    const weight = Number(currentWeightsForDisplay.value?.[code] || 0)
+    const targetWeight = Number(currentTargetWeightsForDisplay.value?.[code] || 0)
+    const delta = Number(currentWeightDeltaForDisplay.value?.[code] ?? (targetWeight - weight))
+    const shares = Number(currentHoldingsForDisplay.value?.[code] || 0)
+    let action = '持有'
+    if (shares <= 0 && targetWeight <= 0.001) action = '空仓'
+    else if (Math.abs(delta) < 0.005) action = '基本不动'
+    else if (weight <= 0.001 && targetWeight > 0.001) action = '新开'
+    else if (targetWeight <= 0.001 && weight > 0.001) action = '清仓'
+    else action = delta > 0 ? '加仓' : '减仓'
+    return {
+      code,
+      name: getStockName(code),
+      market: inferMarket(code),
+      weight,
+      targetWeight,
+      delta,
+      shares,
+      action
+    }
+  }).sort((a, b) => Math.max(b.weight, b.targetWeight) - Math.max(a.weight, a.targetWeight))
+})
+
+const topHoldings = computed(() => {
+  return currentPositionRows.value
+    .filter(row => row.weight > 0.001 || row.shares > 0)
+    .slice(0, 8)
+})
+
+const recentBehavior = computed(() => {
+  const recent = episodeHistory.value.slice(-20)
+  const avg = (key) => {
+    const vals = recent.map(ep => ep[key]).filter(v => Number.isFinite(Number(v)))
+    return vals.length ? vals.reduce((s, v) => s + Number(v), 0) / vals.length : null
+  }
+  const rebalanceFrequency = avg('rebalance_frequency') ?? avg('trade_frequency') ?? 0
+  const actualTradeFrequency = avg('actual_trade_frequency')
+  const avgTurnover = avg('avg_turnover')
+  const avgL1WeightChange = avg('avg_l1_weight_change')
+  let note = '旧 session 可能只有重平衡触发率，无法完整区分真实成交和目标权重变化。'
+  if (actualTradeFrequency !== null || avgTurnover !== null) {
+    if ((actualTradeFrequency ?? 0) > 0.8 || (avgTurnover ?? 0) > 0.2) {
+      note = '最近表现为高频实际成交/高换手，需要关注交易成本和策略稳定性。'
+    } else if (rebalanceFrequency > 0.8 && (actualTradeFrequency ?? 0) < 0.3) {
+      note = '目标权重频繁变化，但真实成交不一定频繁，更像频繁重平衡意图。'
+    } else if (currentCashRatio.value > 0.8) {
+      note = '当前偏现金防守。'
+    } else if (currentCashRatio.value < 0.1) {
+      note = '当前低现金、接近满仓。'
+    } else {
+      note = '当前交易节奏相对均衡。'
+    }
+  }
+  return {
+    rebalanceFrequency,
+    actualTradeFrequency,
+    avgTurnover,
+    avgL1WeightChange,
+    note
+  }
+})
+
+const strategyProfileConclusion = computed(() => {
+  const top = topHoldings.value.slice(0, 3).map(item => item.name || item.code).join('/')
+  const cash = currentCashRatio.value
+  const hhi = currentHHI.value
+  const l1 = currentL1WeightChange.value
+  const cashLabel = cash > 0.8 ? '现金防守' : cash < 0.1 ? '低现金满仓' : '现金适中'
+  const concentrationLabel = hhi > 0.25 ? '集中持仓' : hhi > 0.12 ? '中等集中' : '分散持仓'
+  const tradeLabel = l1 > 0.5 ? '大幅重平衡' : l1 > 0.1 ? '小幅调仓' : '基本不动'
+  return `${cashLabel}，${concentrationLabel}，当前${tradeLabel}${top ? `；主要持仓 ${top}` : ''}`
+})
+
+// Lifecycle
+onMounted(() => {
+  runAfterInitialPaint(loadTrainingSessions)
+})
 
 onUnmounted(() => {
   if (statusInterval) {
@@ -3257,6 +4118,154 @@ onUnmounted(() => {
   font-size: 11px;
   color: #64748b;
   margin-top: 4px;
+}
+
+.panel-subtitle {
+  margin: 6px 0 0;
+  color: #cbd5e1;
+  font-size: 13px;
+}
+
+.strategy-metrics {
+  margin-bottom: 16px;
+}
+
+.strategy-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(260px, 0.7fr);
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.strategy-panel {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 14px;
+}
+
+.section-title {
+  color: #f1f5f9;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.holding-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.holding-row {
+  display: grid;
+  grid-template-columns: 150px minmax(120px, 1fr) 64px;
+  align-items: center;
+  gap: 10px;
+}
+
+.holding-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.holding-code {
+  color: #f8fafc;
+  font-family: 'Consolas', 'Monaco', monospace;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.holding-code-sub {
+  color: #94a3b8;
+  font-family: 'Consolas', 'Monaco', monospace;
+  font-size: 11px;
+}
+
+.holding-meta {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.holding-bar {
+  height: 8px;
+  background: #1e293b;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.holding-bar span {
+  display: block;
+  height: 100%;
+  background: #38bdf8;
+  border-radius: inherit;
+}
+
+.holding-weight {
+  color: #cbd5e1;
+  font-size: 12px;
+  text-align: right;
+}
+
+.behavior-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.behavior-grid > div {
+  background: #1e293b;
+  border-radius: 6px;
+  padding: 10px;
+}
+
+.metric-label {
+  display: block;
+  color: #94a3b8;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.behavior-grid strong {
+  color: #f8fafc;
+  font-size: 14px;
+}
+
+.behavior-note {
+  margin: 12px 0 0;
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.strategy-table {
+  margin-top: 8px;
+}
+
+.strategy-table-note {
+  margin: 4px 0 8px;
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.asset-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.25;
+}
+
+.asset-name {
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+.asset-code {
+  color: #94a3b8;
+  font-family: 'Consolas', 'Monaco', monospace;
+  font-size: 11px;
 }
 
 /* SSE connection status indicator */
@@ -3534,6 +4543,98 @@ onUnmounted(() => {
   border-radius: 6px;
   padding: 12px;
   border: 1px solid #334155;
+}
+
+.episode-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.episode-summary-item {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.episode-summary-item span {
+  display: block;
+  color: #94a3b8;
+  font-size: 12px;
+  margin-bottom: 5px;
+}
+
+.episode-summary-item strong {
+  color: #f8fafc;
+  font-size: 16px;
+}
+
+.benchmark-panel {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 14px;
+  margin-bottom: 16px;
+}
+
+.benchmark-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.benchmark-header h4 {
+  margin: 0 0 4px;
+  color: #f8fafc;
+  font-size: 14px;
+}
+
+.benchmark-header p {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.benchmark-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.benchmark-summary > div {
+  background: #1e293b;
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.benchmark-summary span {
+  display: block;
+  color: #94a3b8;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.benchmark-summary strong {
+  font-size: 16px;
+}
+
+.benchmark-empty {
+  color: #94a3b8;
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 16px;
+  background: #1e293b;
+  border-radius: 6px;
+}
+
+.rebalance-contribution-table {
+  margin-top: 8px;
 }
 
 .positions-display {

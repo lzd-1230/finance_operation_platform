@@ -141,7 +141,11 @@ def update_state(session_id: str, state: dict):
     existing_state = read_json_with_retry(
         state_file, retries=2, delay_ms=20, context=session_id
     )
-    if existing_state and existing_state.get("stop_requested"):
+    if (
+        existing_state
+        and existing_state.get("stop_requested")
+        and state.get("stop_requested") is not False
+    ):
         state["stop_requested"] = True
 
     state["last_updated"] = datetime.now().isoformat()
@@ -176,6 +180,147 @@ def stop_requested(session_id: str, current_state: dict = None) -> bool:
     if is_stop_requested(STATE_DIR, session_id):
         return True
     return bool(current_state and current_state.get("stop_requested"))
+
+
+def _best_checkpoint_path(session_id: str) -> Path:
+    return STATE_DIR / f"{session_id}_best.pth"
+
+
+def _best_checkpoint_metadata_path(session_id: str) -> Path:
+    return STATE_DIR / f"{session_id}_best.json"
+
+
+def _load_best_checkpoint_metadata(session_id: str) -> Optional[dict]:
+    return read_json_with_retry(
+        _best_checkpoint_metadata_path(session_id),
+        retries=2,
+        delay_ms=20,
+        context=f"{session_id}:best_checkpoint",
+    )
+
+
+def _recent_reward_mean(episode_history: list, reward_window: int = 50) -> Optional[float]:
+    rewards = []
+    for entry in episode_history:
+        if not isinstance(entry, dict) or "total_reward" not in entry:
+            continue
+        try:
+            rewards.append(float(entry["total_reward"]))
+        except (TypeError, ValueError):
+            continue
+
+    if len(rewards) < reward_window:
+        return None
+    return float(sum(rewards[-reward_window:]) / reward_window)
+
+
+def _should_save_best_checkpoint(
+    episode_history: list,
+    best_metadata: Optional[dict],
+    reward_window: int = 50,
+    check_interval: int = 20,
+) -> tuple[bool, dict]:
+    """Return whether the rolling reward window improved enough to save best."""
+    episode_count = len(episode_history)
+    stats = {
+        "episode_count": episode_count,
+        "reward_window": reward_window,
+        "check_interval_episodes": check_interval,
+    }
+
+    if episode_count < reward_window:
+        stats["reason"] = "insufficient_history"
+        return False, stats
+
+    if check_interval <= 0 or episode_count % check_interval != 0:
+        stats["reason"] = "not_check_interval"
+        return False, stats
+
+    reward_mean = _recent_reward_mean(episode_history, reward_window)
+    stats[f"reward_mean_{reward_window}"] = reward_mean
+
+    previous_best = None
+    if isinstance(best_metadata, dict):
+        previous_best = best_metadata.get(f"best_reward_mean_{reward_window}")
+        if previous_best is None:
+            previous_best = best_metadata.get(f"reward_mean_{reward_window}")
+    if previous_best is not None:
+        try:
+            previous_best = float(previous_best)
+        except (TypeError, ValueError):
+            previous_best = None
+
+    stats[f"previous_best_reward_mean_{reward_window}"] = previous_best
+    if previous_best is not None and reward_mean <= previous_best:
+        stats["reason"] = "not_improved"
+        return False, stats
+
+    stats["reason"] = "improved"
+    return True, stats
+
+
+def _maybe_save_best_checkpoint(
+    session_id: str,
+    state: dict,
+    agent: PPOAgent,
+    reward_window: int = 50,
+    check_interval: int = 20,
+) -> Optional[dict]:
+    """Persist a best checkpoint when rolling episode reward improves."""
+    metadata = _load_best_checkpoint_metadata(session_id)
+    should_save, stats = _should_save_best_checkpoint(
+        state.get("episode_history", []),
+        metadata,
+        reward_window=reward_window,
+        check_interval=check_interval,
+    )
+    state["best_checkpoint_last_check"] = {
+        **stats,
+        "checked_at": datetime.now().isoformat(),
+    }
+    if not should_save:
+        return None
+
+    best_path = _best_checkpoint_path(session_id)
+    tmp_path = best_path.with_suffix(".pth.tmp")
+    metadata_path = _best_checkpoint_metadata_path(session_id)
+
+    agent.save(str(tmp_path))
+    tmp_path.replace(best_path)
+
+    latest_episode = None
+    if state.get("episode_history"):
+        latest_episode = state["episode_history"][-1].get("episode")
+
+    reward_key = f"reward_mean_{reward_window}"
+    payload = {
+        "session_id": session_id,
+        "checkpoint_path": str(best_path),
+        "saved_at": datetime.now().isoformat(),
+        "saved_by": "rolling_reward_best_checkpoint",
+        "episode": latest_episode,
+        "episode_count": stats["episode_count"],
+        "reward_window": reward_window,
+        "check_interval_episodes": check_interval,
+        reward_key: stats.get(reward_key),
+        f"best_reward_mean_{reward_window}": stats.get(reward_key),
+        f"previous_best_reward_mean_{reward_window}": stats.get(
+            f"previous_best_reward_mean_{reward_window}"
+        ),
+    }
+    atomic_write_json(metadata_path, payload, indent=2)
+
+    state["best_checkpoint_path"] = str(best_path)
+    state["best_checkpoint_episode"] = latest_episode
+    state[f"best_reward_mean_{reward_window}"] = stats.get(reward_key)
+    state["best_checkpoint_updated_at"] = payload["saved_at"]
+    state["best_checkpoint_last_save"] = payload
+
+    print(
+        f"[{session_id}] Best checkpoint updated: episode={latest_episode}, "
+        f"{reward_key}={stats.get(reward_key):.4f}, path={best_path}"
+    )
+    return payload
 
 
 def _set_stage1_sampling_state(
@@ -316,7 +461,7 @@ def run_evaluation(agent, config, stock_list, primary_code, eval_window=100):
         eval_env = SingleStockDayEnv(eval_config)
         eval_env.train_mode = False
         
-        state = eval_env.reset()
+        state, _ = eval_env.reset()
         
         # Check if enough data
         max_steps = min(eval_window, len(eval_env.dates) - eval_env.date - 1)
@@ -331,9 +476,14 @@ def run_evaluation(agent, config, stock_list, primary_code, eval_window=100):
             for _ in range(max_steps):
                 state_tensor = torch.FloatTensor(state).unsqueeze(0).to(agent.device)
                 # Use deterministic action (mean, no noise)
-                action = agent.policy_old.actor(state_tensor).cpu().numpy()[0]
+                if getattr(agent, "continuous", False):
+                    action, _ = agent.policy_old.get_action_mean_std(state_tensor)
+                    action = action.cpu().numpy()[0]
+                else:
+                    action = agent.policy_old.actor(state_tensor).argmax(dim=-1).cpu().numpy()[0]
                 
-                state, reward, done, info = eval_env.step(action)
+                state, reward, terminated, truncated, info = eval_env.step(action)
+                done = bool(terminated or truncated)
                 total_return += reward
                 actions.append(float(action))
                 
@@ -506,15 +656,25 @@ def run_training(
             return_pred_config_dict = {}
         return_pred_config = ReturnPredictionConfig(
             enabled=return_pred_config_dict.get("enabled", False),
-            horizons=tuple(return_pred_config_dict.get("horizons", [1, 5, 10])),
+            horizons=tuple(return_pred_config_dict.get("horizons", [20, -20])),
             horizon_weights=tuple(
-                return_pred_config_dict.get("horizon_weights", [0.5, 0.3, 0.2])
+                return_pred_config_dict.get("horizon_weights", [1.0, 1.0])
             ),
-            loss_weight_initial=return_pred_config_dict.get("loss_weight_initial", 0.5),
-            loss_weight_final=return_pred_config_dict.get("loss_weight_final", 0.01),
-            aux_weight_min=return_pred_config_dict.get("aux_weight_min", 0.05),
+            loss_weight_initial=return_pred_config_dict.get("loss_weight_initial", 0.005),
+            loss_weight_final=return_pred_config_dict.get("loss_weight_final", 0.001),
+            aux_weight_min=return_pred_config_dict.get("aux_weight_min", 0.001),
+            stage2_aux_decay_steps=return_pred_config_dict.get(
+                "stage2_aux_decay_steps", 100000
+            ),
+            stage2_aux_backbone_grad=return_pred_config_dict.get(
+                "stage2_aux_backbone_grad", False
+            ),
             apply_to=return_pred_config_dict.get("apply_to", "actor"),
-            threshold_return=return_pred_config_dict.get("threshold_return", 0.05),
+            threshold_return=return_pred_config_dict.get("threshold_return", 0.20),
+            target_mode=return_pred_config_dict.get("target_mode", "direction_value"),
+            direction_value_scale=return_pred_config_dict.get(
+                "direction_value_scale", float(np.log(1.2))
+            ),
             training_stage=return_pred_config_dict.get("training_stage", "two_stage"),
             stage1_steps=return_pred_config_dict.get("stage1_steps", 20000),
             stage1_policy_coef=return_pred_config_dict.get("stage1_policy_coef", 0.0),
@@ -534,7 +694,31 @@ def run_training(
             stage1_val_dataset_batches=return_pred_config_dict.get(
                 "stage1_val_dataset_batches", 64
             ),
-            aux_loss_type=return_pred_config_dict.get("aux_loss_type", "focal"),
+            stage1_imitation_enabled=return_pred_config_dict.get(
+                "stage1_imitation_enabled", True
+            ),
+            stage1_imitation_weight=return_pred_config_dict.get(
+                "stage1_imitation_weight", 0.35
+            ),
+            stage1_imitation_event_sample_ratio=return_pred_config_dict.get(
+                "stage1_imitation_event_sample_ratio", 0.25
+            ),
+            stage1_rule_preset=return_pred_config_dict.get(
+                "stage1_rule_preset", "cosco_601919_defensive_trend_plus"
+            ),
+            stage2_imitation_enabled=return_pred_config_dict.get(
+                "stage2_imitation_enabled", True
+            ),
+            stage2_imitation_weight_initial=return_pred_config_dict.get(
+                "stage2_imitation_weight_initial", 0.08
+            ),
+            stage2_imitation_weight_final=return_pred_config_dict.get(
+                "stage2_imitation_weight_final", 0.01
+            ),
+            stage2_imitation_decay_steps=return_pred_config_dict.get(
+                "stage2_imitation_decay_steps", 80000
+            ),
+            aux_loss_type=return_pred_config_dict.get("aux_loss_type", "smooth_l1"),
             focal_gamma=return_pred_config_dict.get("focal_gamma", 2.0),
             focal_alpha_mode=return_pred_config_dict.get("focal_alpha_mode", "auto"),
             focal_alpha=return_pred_config_dict.get("focal_alpha", 0.25),
@@ -542,7 +726,13 @@ def run_training(
         print(
             f"[{session_id}] Return Prediction config: enabled={return_pred_config.enabled}, "
             f"horizons={return_pred_config.horizons}, threshold={return_pred_config.threshold_return}, "
-            f"stage={return_pred_config.training_stage}, loss={return_pred_config.aux_loss_type}"
+            f"target_mode={return_pred_config.target_mode}, stage={return_pred_config.training_stage}, "
+            f"loss={return_pred_config.aux_loss_type}, "
+            f"stage2_weight={return_pred_config.loss_weight_initial}->{return_pred_config.loss_weight_final}, "
+            f"stage2_backbone_grad={return_pred_config.stage2_aux_backbone_grad}, "
+            f"stage1_imitation={getattr(return_pred_config, 'stage1_imitation_enabled', True)}, "
+            f"stage2_imitation={getattr(return_pred_config, 'stage2_imitation_enabled', True)}, "
+            f"rule_preset={getattr(return_pred_config, 'stage1_rule_preset', '')}"
         )
 
         # Stage machine: auto switch stage1->stage2 only for two_stage mode.
@@ -622,16 +812,23 @@ def run_training(
                 use_gae=config_dict.get("use_gae", True),
                 gae_lambda=float(config_dict.get("gae_lambda", 0.95)),
                 normalize_advantage=config_dict.get("normalize_advantage", True),
-                # MHV (Multi-Head Value) parameters
-                use_mhv=config_dict.get("use_mhv", True),
-                num_value_heads=config_dict.get("num_value_heads", 5),
+                normalize_returns=bool(config_dict.get("normalize_returns", False)),
+                return_normalization_mode=str(
+                    config_dict.get("return_normalization_mode", "std") or "std"
+                ),
+                return_normalization_clip=float(
+                    config_dict.get("return_normalization_clip", 10.0)
+                ),
+                # Baseline PPO defaults to a single scalar critic.
+                use_mhv=config_dict.get("use_mhv", False),
+                num_value_heads=config_dict.get("num_value_heads", 1),
                 value_head_weights=tuple(
-                    config_dict.get("value_head_weights", (1.0, 1.0, 3.0, 0.5, 1.0))
+                    config_dict.get("value_head_weights", (1.0,))
                 ),
                 mhv_head_names=tuple(
                     config_dict.get(
                         "mhv_head_names",
-                        ("Return", "Risk", "Alpha", "Efficiency", "Cost"),
+                        ("Value",),
                     )
                 ),
                 # Entropy annealing
@@ -668,6 +865,30 @@ def run_training(
             ),
             reward=RewardConfig(
                 reward_mode=config_dict.get("reward_mode", "default"),
+                default_alpha_benchmark_exposure=float(
+                    config_dict.get("default_alpha_benchmark_exposure", 0.5)
+                ),
+                default_drawdown_weight=float(
+                    config_dict.get("default_drawdown_weight", 0.4)
+                ),
+                default_invalid_action_penalty=float(
+                    config_dict.get("default_invalid_action_penalty", 0.005)
+                ),
+                default_invalid_action_scale=float(
+                    config_dict.get("default_invalid_action_scale", 0.045)
+                ),
+                default_invalid_action_cap=float(
+                    config_dict.get("default_invalid_action_cap", 0.05)
+                ),
+                default_flat_noop_penalty_warmup=int(
+                    config_dict.get("default_flat_noop_penalty_warmup", 3)
+                ),
+                default_flat_noop_penalty_scale=float(
+                    config_dict.get("default_flat_noop_penalty_scale", 0.03)
+                ),
+                default_flat_noop_penalty_cap=float(
+                    config_dict.get("default_flat_noop_penalty_cap", 1.5)
+                ),
             ),
             return_prediction=return_pred_config,  # Pass Return Prediction config
             train_mode=True,
@@ -730,10 +951,16 @@ def run_training(
             print(f"[{session_id}] Dual-Layer Reward Optimization DISABLED")
 
         # Load model weights from resume_from if specified (for continuing from existing model)
+        reset_return_pred_head = bool(config_dict.get("reset_return_prediction_head", False))
         if resume_from and os.path.exists(resume_from):
             print(f"[{session_id}] Loading weights from: {resume_from}")
-            agent.load(resume_from)
+            if reset_return_pred_head:
+                print(
+                    f"[{session_id}] Resetting return prediction head while loading backbone/actor/critic weights"
+                )
+            agent.load(resume_from, reset_return_pred_head=reset_return_pred_head)
             state["resume_from"] = resume_from
+            state["reset_return_prediction_head"] = reset_return_pred_head
             # 检查是否有部分加载（特征维度不匹配）
             if getattr(agent, "_partial_load_warning", False):
                 state["partial_weight_loaded"] = True
@@ -779,6 +1006,20 @@ def run_training(
                         f"[{session_id}] Loading checkpoint from model dir: {model_checkpoint}"
                     )
                     agent.load(str(model_checkpoint))
+                    model_loaded = True
+                    if getattr(agent, "_partial_load_warning", False):
+                        state["partial_weight_loaded"] = True
+
+            # 4. If Stage1 completed but Stage2 failed before the first PPO
+            # checkpoint, resume from the supervised Stage1 checkpoint instead
+            # of silently continuing with fresh random weights.
+            if not model_loaded and state.get("stage1_completed"):
+                stage1_model_path = state.get("stage1_model_path")
+                if stage1_model_path and os.path.exists(stage1_model_path):
+                    print(
+                        f"[{session_id}] Loading Stage1 checkpoint for resume: {stage1_model_path}"
+                    )
+                    agent.load(stage1_model_path)
                     model_loaded = True
                     if getattr(agent, "_partial_load_warning", False):
                         state["partial_weight_loaded"] = True
@@ -846,7 +1087,29 @@ def run_training(
                 state["current_step"] = prev_state.get("current_step", 0)
                 state["total_reward"] = prev_state.get("total_reward", 0)
 
-        # ==================== Stage1: Pure classification training ====================
+        if (
+            state.get("stage1_completed")
+            and state.get("current_stage") == "stage2"
+            and hasattr(agent, "set_stage2_imitation_anchor_from_checkpoint")
+        ):
+            stage1_model_path = state.get("stage1_model_path")
+            if stage1_model_path:
+                anchor_path = Path(stage1_model_path)
+                if not anchor_path.exists():
+                    candidate = STATE_DIR / anchor_path.name
+                    if candidate.exists():
+                        anchor_path = candidate
+                if anchor_path.exists():
+                    state["stage2_imitation_anchor"] = agent.set_stage2_imitation_anchor_from_checkpoint(
+                        str(anchor_path)
+                    )
+                    if state["stage2_imitation_anchor"]:
+                        print(
+                            f"[{session_id}] Stage2 imitation anchor loaded from {anchor_path}"
+                        )
+                    update_state(session_id, state)
+
+        # ==================== Stage1: rule imitation + classification training ====================
         if (
             two_stage_enabled
             and state.get("current_stage") == "stage1"
@@ -865,6 +1128,9 @@ def run_training(
             )
             stage1_val_dataset_batches = max(
                 1, int(return_pred_config.stage1_val_dataset_batches)
+            )
+            stage1_imitation_weight = max(
+                0.0, float(getattr(return_pred_config, "stage1_imitation_weight", 0.35))
             )
             state["stage1_train_steps_done"] = int(
                 state.get("stage1_train_steps_done", 0)
@@ -887,10 +1153,12 @@ def run_training(
             update_state(session_id, state)
 
             print(
-                f"[{session_id}] Stage1 pure classification begins: "
+                f"[{session_id}] Stage1 rule imitation + return classification begins: "
                 f"target_steps={stage1_steps_limit}, batch_size={stage1_batch_size}, "
                 f"dataset_batches={stage1_dataset_batches}, steps_per_round={stage1_steps_per_round}, "
-                f"val_every={stage1_eval_every_steps}, val_batches={stage1_val_dataset_batches}"
+                f"val_every={stage1_eval_every_steps}, val_batches={stage1_val_dataset_batches}, "
+                f"imitation_enabled={getattr(return_pred_config, 'stage1_imitation_enabled', True)}, "
+                f"imitation_weight={stage1_imitation_weight}"
             )
 
             _set_stage1_sampling_state(
@@ -1019,7 +1287,12 @@ def run_training(
                 for i in range(round_steps):
                     batch = batches[i % len(batches)]
                     loss_info = agent.aux_train_batch_step(
-                        batch["states"], batch["targets"], batch["masks"]
+                        batch["states"],
+                        batch["targets"],
+                        batch["masks"],
+                        action_targets_batch=batch.get("action_targets"),
+                        action_masks_batch=batch.get("action_masks"),
+                        imitation_weight=stage1_imitation_weight,
                     )
 
                     state["stage1_train_steps_done"] += 1
@@ -1040,7 +1313,10 @@ def run_training(
                         "per_buffer_size": 0,
                     }
                     for key, value in loss_info.items():
-                        if key.startswith("return_pred_") and key not in metrics_entry:
+                        if (
+                            (key.startswith("return_pred_") or key.startswith("imitation_"))
+                            and key not in metrics_entry
+                        ):
                             metrics_entry[key] = value
 
                     state.setdefault("metrics_history", []).append(metrics_entry)
@@ -1052,7 +1328,10 @@ def run_training(
                         or state["stage1_train_steps_done"] == stage1_steps_limit
                     )
                     if should_eval and val_batches:
-                        val_info = agent.aux_eval_on_batches(val_batches)
+                        val_info = agent.aux_eval_on_batches(
+                            val_batches,
+                            imitation_weight=stage1_imitation_weight,
+                        )
                         val_metrics_entry = {
                             "train_stage": "stage1_val",
                             "episode": state.get("current_episode", 0),
@@ -1071,7 +1350,7 @@ def run_training(
                         }
                         for key, value in val_info.items():
                             if (
-                                key.startswith("return_pred_")
+                                (key.startswith("return_pred_") or key.startswith("imitation_"))
                                 and key not in val_metrics_entry
                             ):
                                 val_metrics_entry[key] = value
@@ -1101,17 +1380,21 @@ def run_training(
             )
             agent.save(str(stage1_ckpt_path))
             agent.load(str(stage1_ckpt_path))
+            if hasattr(agent, "set_stage2_imitation_anchor_from_current"):
+                agent.set_stage2_imitation_anchor_from_current()
             agent.buffer.clear()
             if agent.use_per:
                 agent.reset_per_buffer()
-            # Hard decouple stage2 from auxiliary classification optimization.
-            agent.use_return_prediction = False
 
             state["current_stage"] = "stage2"
             state["stage1_completed"] = True
             state["stage_switch_step"] = int(state.get("total_steps", 0))
             state["stage1_model_path"] = str(stage1_ckpt_path)
-            state["stage2_aux_disabled"] = True
+            state["stage1_training_objective"] = "rule_imitation_return_classification"
+            state["stage2_aux_disabled"] = False
+            state["stage2_imitation_anchor"] = bool(
+                getattr(agent, "stage2_imitation_anchor", None) is not None
+            )
             state["current_step"] = 0
             _set_stage1_sampling_state(
                 state,
@@ -1196,23 +1479,12 @@ def run_training(
             sell_count = 0
             hold_count = 0
 
-            # Reward component accumulators (based on Risk-Aware RL Paper)
-            total_annualized_return = 0.0
-            total_downside_penalty = 0.0
+            # Reward component accumulators for baseline PPO reward.
+            total_absolute_return = 0.0
             total_differential_return = 0.0
-            total_treynor_ratio = 0.0
             total_transaction_penalty = 0.0
-            total_invalid_penalty = 0.0
-            total_position_loss_penalty = 0.0
-            total_position_profit_bonus = 0.0
-            total_alpha_lock_bonus = 0.0
-            total_holding_bonus = 0.0
             total_drawdown_penalty = 0.0
-            total_flat_penalty = 0.0
-            total_terminal_reward = 0.0
-            total_terminal_diff_reward = 0.0
-            total_swing_pnl = 0.0
-            total_swing_alpha = 0.0
+            total_invalid_penalty = 0.0
 
             # Track actual position changes for accurate trade frequency
             # Initialize with the actual initial stock owned from reset info
@@ -1320,7 +1592,11 @@ def run_training(
                                 obs_tensor = obs_tensor.unsqueeze(0)
                             pred_logits = agent.policy.predict_returns(obs_tensor)
                             if pred_logits is not None:
-                                pred_probs = torch.sigmoid(pred_logits)
+                                pred_probs = (
+                                    pred_logits
+                                    if str(getattr(return_pred_config, "target_mode", "")).lower() == "direction_value"
+                                    else torch.sigmoid(pred_logits)
+                                )
                                 pred_prob_list = (
                                     pred_probs.squeeze(0)
                                     .detach()
@@ -1381,28 +1657,20 @@ def run_training(
                 episode_reward += reward
                 final_asset = step_info.get("asset", 0)
 
-                # Accumulate reward components (paper-based)
+                # Accumulate reward components.
                 reward_components = step_info.get("reward_components", {})
-                total_annualized_return += reward_components.get("annualized_return", 0)
-                total_downside_penalty += reward_components.get("downside_penalty", 0)
+                total_absolute_return += reward_components.get(
+                    "absolute_return",
+                    reward_components.get("annualized_return", 0),
+                )
                 total_differential_return += reward_components.get(
                     "differential_return", 0
                 )
-                total_treynor_ratio += reward_components.get("treynor_ratio", 0)
                 total_transaction_penalty += reward_components.get(
                     "transaction_penalty", 0
                 )
-                total_invalid_penalty += reward_components.get("invalid_penalty", 0)
-                total_position_loss_penalty += reward_components.get("position_loss_penalty", 0)
-                total_position_profit_bonus += reward_components.get("position_profit_bonus", 0)
-                total_alpha_lock_bonus += reward_components.get("alpha_lock_bonus", 0)
-                total_holding_bonus += reward_components.get("holding_bonus", 0)
                 total_drawdown_penalty += reward_components.get("drawdown_penalty", 0)
-                total_flat_penalty += reward_components.get("flat_penalty", 0)
-                total_terminal_reward += reward_components.get("terminal_reward", 0)
-                total_terminal_diff_reward += reward_components.get("terminal_diff_reward", 0)
-                total_swing_pnl += reward_components.get("swing_pnl", 0)
-                total_swing_alpha += reward_components.get("swing_alpha", 0)
+                total_invalid_penalty += reward_components.get("invalid_penalty", 0)
 
                 # Track actual position changes (not just action type)
                 current_stock_owned = step_info.get("stock_owned", 0)
@@ -1563,19 +1831,39 @@ def run_training(
                         "approx_kl": loss_info.get("approx_kl"),
                         "clip_fraction": loss_info.get("clip_fraction"),
                         "explained_variance": loss_info.get("explained_variance"),
+                        "explained_variance_old": loss_info.get("explained_variance_old"),
                     }
 
                     # Attach per-horizon classification metrics if available
                     for key, value in loss_info.items():
-                        if key.startswith("return_pred_") and key not in metrics_entry:
+                        if (
+                            key.startswith("return_pred_")
+                            or key.startswith("stage2_imitation_")
+                            or key.startswith("return_norm_")
+                            or key.startswith("return_rms_")
+                            or key.startswith("raw_return_")
+                        ) and key not in metrics_entry:
                             metrics_entry[key] = value
 
                     # Add MHV head losses if available
                     if agent.use_mhv:
-                        for head_name in agent.mhv_head_names:
-                            key = f"head_loss_{head_name}"
+                        for key in (
+                            "mhv_component_value_loss",
+                            "mhv_scalar_value_loss",
+                            "mhv_component_value_loss_normalized",
+                            "mhv_scalar_value_loss_normalized",
+                        ):
                             if key in loss_info:
                                 metrics_entry[key] = loss_info[key]
+                        for head_name in agent.mhv_head_names:
+                            for prefix in (
+                                "head_loss",
+                                "head_target_var",
+                                "explained_variance",
+                            ):
+                                key = f"{prefix}_{head_name}"
+                                if key in loss_info:
+                                    metrics_entry[key] = loss_info[key]
 
                     state["metrics_history"].append(metrics_entry)
                     if current_stage == "stage1":
@@ -1650,6 +1938,24 @@ def run_training(
                     details_dir.mkdir(parents=True, exist_ok=True)
 
                     details_file = details_dir / f"ep_{episode}.json"
+                    if return_pred_config.enabled:
+                        return_pred_target_mode = str(
+                            getattr(return_pred_config, "target_mode", "")
+                        ).lower()
+                        return_pred_horizons_for_detail = list(return_pred_config.horizons)
+                        if return_pred_target_mode == "direction_value":
+                            positive_horizons = [
+                                int(h) for h in return_pred_config.horizons if int(h) > 0
+                            ]
+                            if positive_horizons:
+                                return_pred_horizons_for_detail = [positive_horizons[0]]
+                            elif return_pred_config.horizons:
+                                return_pred_horizons_for_detail = [
+                                    abs(int(return_pred_config.horizons[0]))
+                                ]
+                    else:
+                        return_pred_target_mode = None
+                        return_pred_horizons_for_detail = []
 
                     with open(details_file, "w", encoding="utf-8") as f:
                         json.dump(
@@ -1661,12 +1967,12 @@ def run_training(
                                 ),
                                 "dataset_type": current_dataset,
                                 "total_reward": round(float(episode_reward), 4),
-                                "return_pred_horizons": list(
-                                    return_pred_config.horizons
-                                )
-                                if return_pred_config.enabled
-                                else [],
+                                "return_pred_horizons": return_pred_horizons_for_detail,
                                 "return_pred_threshold": return_pred_config.threshold_return
+                                if return_pred_config.enabled
+                                else None,
+                                "return_pred_target_mode": return_pred_target_mode,
+                                "return_pred_direction_value_scale": return_pred_config.direction_value_scale
                                 if return_pred_config.enabled
                                 else None,
                                 "steps": episode_trajectory,
@@ -1725,22 +2031,11 @@ def run_training(
                         "sell": sell_count,
                     },
                     "reward_breakdown": {
-                        "annualized_return": round(total_annualized_return, 2),
-                        "downside_penalty": round(total_downside_penalty, 2),
+                        "absolute_return": round(total_absolute_return, 2),
                         "differential_return": round(total_differential_return, 2),
-                        "treynor_ratio": round(total_treynor_ratio, 2),
                         "transaction_penalty": round(total_transaction_penalty, 2),
-                        "invalid_penalty": round(total_invalid_penalty, 2),
-                        "position_loss_penalty": round(total_position_loss_penalty, 2),
-                        "position_profit_bonus": round(total_position_profit_bonus, 2),
-                        "alpha_lock_bonus": round(total_alpha_lock_bonus, 2),
-                        "holding_bonus": round(total_holding_bonus, 2),
                         "drawdown_penalty": round(total_drawdown_penalty, 2),
-                        "flat_penalty": round(total_flat_penalty, 2),
-                        "terminal_reward": round(total_terminal_reward, 2),
-                        "terminal_diff_reward": round(total_terminal_diff_reward, 2),
-                        "swing_pnl": round(total_swing_pnl, 2),
-                        "swing_alpha": round(total_swing_alpha, 2),
+                        "invalid_penalty": round(total_invalid_penalty, 2),
                     },
                     "has_details": (
                         is_best_reward or is_worst_reward or episode % 10 == 0
@@ -1777,6 +2072,17 @@ def run_training(
             )
 
             state["current_episode"] = episode + 1
+            try:
+                _maybe_save_best_checkpoint(
+                    session_id,
+                    state,
+                    agent,
+                    reward_window=50,
+                    check_interval=20,
+                )
+            except Exception as e:
+                state["best_checkpoint_error"] = str(e)
+                print(f"[{session_id}] Failed to update best checkpoint: {e}")
             update_state(session_id, state)
 
         # Training completed

@@ -2,7 +2,7 @@
 
 import os
 import sys
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import pandas as pd
 
@@ -70,6 +70,40 @@ class RuleBacktestDataLoader:
         df = df.dropna().reset_index(drop=True)
 
         return df
+
+    def load_signal_window(
+        self,
+        stock_code: str,
+        end_date: Optional[str] = None,
+        lookback_rows: int = 260,
+    ) -> Tuple[pd.DataFrame, int]:
+        """
+        加载策略雷达信号扫描所需的轻量K线窗口。
+
+        返回值中的 total_rows 是扫描日前可用历史K线总数，用于“最少历史K线数”
+        过滤；df 只保留尾部窗口，用于判断扫描日最新一根K线是否触发模板条件。
+        """
+        csv_path = os.path.join(self.stock_data_dir, f"{stock_code}.csv")
+        if not os.path.exists(csv_path):
+            raise FileNotFoundError(f"找不到股票数据: {csv_path}")
+
+        df = read_stock_csv(csv_path)
+        if "date" in df.columns and "日期" not in df.columns:
+            df = df.rename(columns={"date": "日期"})
+        if "日期" in df.columns:
+            df["日期"] = pd.to_datetime(df["日期"]).astype(str)
+        else:
+            df["日期"] = [f"Step-{i}" for i in range(len(df))]
+
+        if end_date:
+            df = df[df["日期"] <= end_date].reset_index(drop=True)
+        if len(df) == 0:
+            raise ValueError(f"日期范围内无数据: ~ {end_date}")
+
+        total_rows = len(df)
+        if lookback_rows > 0 and len(df) > lookback_rows:
+            df = df.tail(lookback_rows).reset_index(drop=True)
+        return df.reset_index(drop=True), total_rows
 
     def list_available_stocks(self) -> List[str]:
         """列出可用的股票代码"""

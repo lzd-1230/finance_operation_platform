@@ -39,25 +39,15 @@ class ExecutionEngine:
         trades: List[TradeRecord] = []
         open_trade: TradeRecord = None
         equity_curve: List[EquityPoint] = []
+        pending_signal: SignalRecord = None
 
         close_col = "收盘" if "收盘" in df.columns else "close"
         open_col = "开盘" if "开盘" in df.columns else "open"
 
-        for idx in range(len(df)):
-            row = df.iloc[idx]
-            sig = signals[idx]
-            date_val = str(row.get("日期", row.get("date", f"Day-{idx}")))
-            close_price = float(row[close_col])
+        def execute_signal(signal: SignalRecord, exec_price: float, exec_date: str) -> None:
+            nonlocal balance, shares_held, avg_cost, trade_id, open_trade
 
-            # 成交价 = T+1 开盘价 或 当日收盘价
-            if cfg.price_mode == "next_open" and idx + 1 < len(df):
-                next_row = df.iloc[idx + 1]
-                exec_price = float(next_row[open_col])
-            else:
-                exec_price = close_price
-
-            # 执行信号
-            if sig.signal == Signal.BUY and shares_held == 0 and open_trade is None:
+            if signal.signal == Signal.BUY and shares_held == 0 and open_trade is None:
                 # 计算可买股数（全仓模式）
                 buy_price = exec_price * (1 + cfg.slippage_rate)  # 滑点加价
                 fee = buy_price * cfg.fee_rate  # 佣金
@@ -74,13 +64,13 @@ class ExecutionEngine:
                     trade_id += 1
                     open_trade = TradeRecord(
                         trade_id=trade_id,
-                        buy_date=date_val,
+                        buy_date=exec_date,
                         buy_price=round(buy_price, 4),
                         shares=max_shares,
                         status="open",
                     )
 
-            elif sig.signal == Signal.SELL and shares_held > 0 and open_trade is not None:
+            elif signal.signal == Signal.SELL and shares_held > 0 and open_trade is not None:
                 sell_price = exec_price * (1 - cfg.slippage_rate)  # 滑点减价
                 gross = shares_held * sell_price
                 fee = gross * cfg.fee_rate
@@ -94,12 +84,12 @@ class ExecutionEngine:
                 # 持仓天数
                 try:
                     buy_dt = pd.Timestamp(open_trade.buy_date)
-                    sell_dt = pd.Timestamp(date_val)
+                    sell_dt = pd.Timestamp(exec_date)
                     holding_days = max((sell_dt - buy_dt).days, 0)
                 except Exception:
                     holding_days = 0
 
-                open_trade.sell_date = date_val
+                open_trade.sell_date = exec_date
                 open_trade.sell_price = round(sell_price, 4)
                 open_trade.pnl = round(pnl, 2)
                 open_trade.return_pct = round(return_pct, 2)
@@ -111,6 +101,22 @@ class ExecutionEngine:
                 shares_held = 0
                 avg_cost = 0.0
                 open_trade = None
+
+        for idx in range(len(df)):
+            row = df.iloc[idx]
+            sig = signals[idx]
+            date_val = str(row.get("日期", row.get("date", f"Day-{idx}")))
+            close_price = float(row[close_col])
+            open_price = float(row[open_col])
+
+            if cfg.price_mode == "next_open":
+                if pending_signal is not None:
+                    execute_signal(pending_signal, open_price, date_val)
+                    pending_signal = None
+                if sig.signal in (Signal.BUY, Signal.SELL) and idx + 1 < len(df):
+                    pending_signal = sig
+            else:
+                execute_signal(sig, close_price, date_val)
 
             # 计算当日净值
             asset_value = balance + shares_held * close_price

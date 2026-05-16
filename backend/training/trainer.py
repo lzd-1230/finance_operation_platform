@@ -53,6 +53,15 @@ def get_state_file(session_id: str) -> Path:
     return STATE_DIR / f"{session_id}.json"
 
 
+def is_training_session_state_file(path: Path) -> bool:
+    """Return True only for real session state JSON files.
+
+    Best-checkpoint metadata is stored as <session_id>_best.json next to real
+    session states; it must not be recovered or listed as a trainable session.
+    """
+    return path.suffix == ".json" and not path.stem.endswith("_best")
+
+
 def load_state_from_file(session_id: str, *, include_metrics: bool = True) -> Optional[dict]:
     """Load session state from file.
 
@@ -119,8 +128,19 @@ def terminate_process_by_pid(pid: int, grace_seconds: float = 1.0) -> bool:
             time.sleep(0.2)
             return not is_process_running(pid)
 
-        # POSIX path: TERM then KILL fallback
-        os.kill(pid, signal.SIGTERM)
+        # POSIX path: TERM then KILL fallback. New training processes are
+        # started with start_new_session=True, so their PGID equals PID and the
+        # whole process group can be terminated safely. For older/non-detached
+        # children, only kill the direct PID to avoid touching the API server's
+        # process group.
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:
+            pgid = None
+        if pgid == pid:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
         deadline = time.time() + max(0.1, grace_seconds)
         while time.time() < deadline:
             if not is_process_running(pid):
@@ -128,7 +148,10 @@ def terminate_process_by_pid(pid: int, grace_seconds: float = 1.0) -> bool:
             time.sleep(0.05)
 
         if is_process_running(pid):
-            os.kill(pid, signal.SIGKILL)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
             time.sleep(0.1)
         return not is_process_running(pid)
     except Exception as e:
@@ -161,6 +184,37 @@ class TrainingSession:
     stage1_round: int = 0
     stage1_val_last_step: int = 0
 
+    def update_from_state(self, state: Dict[str, Any]):
+        """Update session fields from already-loaded metadata."""
+        if not state:
+            return
+        self.status = TrainingStatus(state.get('status', 'pending'))
+        self.current_episode = state.get('current_episode', 0)
+        self.current_step = state.get('current_step', 0)
+        self.total_reward = state.get('total_reward', 0)
+        self.error_message = state.get('error_message')
+        self.pid = state.get('pid')
+        self.model_path = state.get('model_path')
+        self.partial_weight_loaded = state.get('partial_weight_loaded', False)
+        self.mode = state.get('mode', 'single')  # 向后兼容：历史session默认为single
+        self.current_stage = state.get('current_stage', 'stage2')
+        self.stage1_completed = bool(state.get('stage1_completed', False))
+        self.stage_switch_step = state.get('stage_switch_step')
+        self.stage1_train_steps_done = int(state.get('stage1_train_steps_done', 0))
+        self.stage1_round = int(state.get('stage1_round', 0))
+        self.stage1_val_last_step = int(state.get('stage1_val_last_step', 0))
+
+        if state.get('start_time'):
+            try:
+                self.start_time = datetime.fromisoformat(state['start_time'])
+            except:
+                pass
+        if state.get('end_time'):
+            try:
+                self.end_time = datetime.fromisoformat(state['end_time'])
+            except:
+                pass
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
@@ -190,32 +244,7 @@ class TrainingSession:
         """Update session from state file (metadata only, skips metrics)."""
         state = load_state_from_file(self.id, include_metrics=False)
         if state:
-            self.status = TrainingStatus(state.get('status', 'pending'))
-            self.current_episode = state.get('current_episode', 0)
-            self.current_step = state.get('current_step', 0)
-            self.total_reward = state.get('total_reward', 0)
-            self.error_message = state.get('error_message')
-            self.pid = state.get('pid')
-            self.model_path = state.get('model_path')
-            self.partial_weight_loaded = state.get('partial_weight_loaded', False)
-            self.mode = state.get('mode', 'single')  # 向后兼容：历史session默认为single
-            self.current_stage = state.get('current_stage', 'stage2')
-            self.stage1_completed = bool(state.get('stage1_completed', False))
-            self.stage_switch_step = state.get('stage_switch_step')
-            self.stage1_train_steps_done = int(state.get('stage1_train_steps_done', 0))
-            self.stage1_round = int(state.get('stage1_round', 0))
-            self.stage1_val_last_step = int(state.get('stage1_val_last_step', 0))
-
-            if state.get('start_time'):
-                try:
-                    self.start_time = datetime.fromisoformat(state['start_time'])
-                except:
-                    pass
-            if state.get('end_time'):
-                try:
-                    self.end_time = datetime.fromisoformat(state['end_time'])
-                except:
-                    pass
+            self.update_from_state(state)
 
 
 class TrainingManager:
@@ -235,7 +264,7 @@ class TrainingManager:
         STATE_DIR.mkdir(exist_ok=True)
         
         for state_file in STATE_DIR.glob("*.json"):
-            if state_file.name.endswith("_checkpoint.pth"):
+            if not is_training_session_state_file(state_file):
                 continue
             
             try:
@@ -247,7 +276,7 @@ class TrainingManager:
                         id=session_id,
                         config_dict=state.get('config', {})
                     )
-                    session.update_from_state_file()
+                    session.update_from_state(state)
                     
                     # Check if process is still running
                     if session.status == TrainingStatus.RUNNING:
@@ -276,7 +305,7 @@ class TrainingManager:
             return
 
         for state_file in STATE_DIR.glob("*.json"):
-            if state_file.name.endswith("_checkpoint.pth"):
+            if not is_training_session_state_file(state_file):
                 continue
             
             session_id = state_file.stem
@@ -294,7 +323,7 @@ class TrainingManager:
                         id=session_id,
                         config_dict=state.get('config', {})
                     )
-                    session.update_from_state_file()
+                    session.update_from_state(state)
                     self.sessions[session_id] = session
             except Exception as e:
                 print(f"[Scanner] Failed to load session {session_id}: {e}")
@@ -340,6 +369,10 @@ class TrainingManager:
             'use_gae': getattr(config.training, 'use_gae', True),
             'gae_lambda': getattr(config.training, 'gae_lambda', 0.95),
             'normalize_advantage': getattr(config.training, 'normalize_advantage', True),
+            'use_mhv': getattr(config.training, 'use_mhv', False),
+            'entropy_coef': getattr(config.training, 'entropy_coef', 0.005),
+            'entropy_coef_end': getattr(config.training, 'entropy_coef_end', 0.01),
+            'entropy_decay_steps': getattr(config.training, 'entropy_decay_steps', 500000),
             
             # Model config - common
             'architecture': getattr(config.model, 'architecture', 'lstm_base'),
@@ -354,7 +387,32 @@ class TrainingManager:
             # Model config - iTransformer specific
             'n_heads': getattr(config.model, 'n_heads', 8),
             'd_ff': getattr(config.model, 'd_ff', 512),
-            'e_layers': getattr(config.model, 'e_layers', 3)
+            'e_layers': getattr(config.model, 'e_layers', 3),
+
+            # Reward config
+            'reward_mode': getattr(config.reward, 'reward_mode', 'default'),
+            'default_alpha_benchmark_exposure': getattr(
+                config.reward, 'default_alpha_benchmark_exposure', 0.5
+            ),
+            'default_drawdown_weight': getattr(config.reward, 'default_drawdown_weight', 0.4),
+            'default_invalid_action_penalty': getattr(
+                config.reward, 'default_invalid_action_penalty', 0.005
+            ),
+            'default_invalid_action_scale': getattr(
+                config.reward, 'default_invalid_action_scale', 0.045
+            ),
+            'default_invalid_action_cap': getattr(
+                config.reward, 'default_invalid_action_cap', 0.05
+            ),
+            'default_flat_noop_penalty_warmup': getattr(
+                config.reward, 'default_flat_noop_penalty_warmup', 3
+            ),
+            'default_flat_noop_penalty_scale': getattr(
+                config.reward, 'default_flat_noop_penalty_scale', 0.03
+            ),
+            'default_flat_noop_penalty_cap': getattr(
+                config.reward, 'default_flat_noop_penalty_cap', 1.5
+            ),
         }
         
         session = TrainingSession(
@@ -429,6 +487,7 @@ class TrainingManager:
                 env=_clean_env,
                 **kwargs
             )
+            log_fh.close()
 
             print(f"[TrainingManager] Training log file: {log_file}")
             
@@ -559,6 +618,7 @@ class TrainingManager:
                 env=_clean_env,
                 **kwargs
             )
+            log_fh.close()
 
             # Update session state from state file after resuming
             session.update_from_state_file()
@@ -606,19 +666,33 @@ class TrainingManager:
         
         return session.to_dict()
     
-    def list_sessions(self) -> List[Dict[str, Any]]:
+    def list_sessions(self, refresh: bool = False, limit: Optional[int] = 50) -> List[Dict[str, Any]]:
         """List all training sessions."""
-        # Update all sessions from state files
-    def list_sessions(self) -> List[Dict[str, Any]]:
-        """List all training sessions."""
-        # First, scan for any new/orphaned files on disk
-        self._scan_for_new_sessions()
+        if refresh:
+            # Manual refresh is allowed to scan disk for orphaned sessions.
+            self._scan_for_new_sessions()
         
-        # Update all sessions from state files
-        for session in self.sessions.values():
+        # Lightweight page loads only refresh active sessions. Full disk refresh is
+        # available from the UI refresh button.
+        sessions_to_refresh = self.sessions.values() if refresh else (
+            session for session in self.sessions.values()
+            if session.status == TrainingStatus.RUNNING
+        )
+        for session in sessions_to_refresh:
             session.update_from_state_file()
         
-        return [session.to_dict() for session in self.sessions.values()]
+        items = [
+            session.to_dict()
+            for session in self.sessions.values()
+            if not session.id.endswith("_best")
+        ]
+        items.sort(
+            key=lambda s: s.get('start_time') or s.get('end_time') or '',
+            reverse=True
+        )
+        if limit:
+            items = items[:limit]
+        return items
     
     def get_metrics_history(self, session_id: str) -> List[Dict[str, float]]:
         """Get metrics history for a session (reads from JSONL sidecar)."""

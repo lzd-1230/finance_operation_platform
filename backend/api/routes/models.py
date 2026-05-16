@@ -4,6 +4,7 @@ Model management API routes.
 
 import os
 import shutil
+import asyncio
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Query
 from pydantic import BaseModel
@@ -42,8 +43,7 @@ def parse_model_name(filename: str) -> dict:
     return info
 
 
-@router.get("/", response_model=List[ModelInfo])
-async def list_models():
+def _list_models_sync(include_checkpoints: bool = True, limit: Optional[int] = None) -> List[ModelInfo]:
     """List all saved models, including training checkpoints."""
     models = []
     
@@ -67,11 +67,10 @@ async def list_models():
     else:
         os.makedirs(MODEL_DIR, exist_ok=True)
     
-    # Also scan training_state directory for checkpoints
-    training_state_dir = "./training_state"
-    if os.path.exists(training_state_dir):
+    if include_checkpoints and os.path.exists("./training_state"):
+        training_state_dir = "./training_state"
         for filename in os.listdir(training_state_dir):
-            if filename.endswith("_checkpoint.pth"):
+            if filename.endswith("_checkpoint.pth") and not filename.endswith("_stage1_checkpoint.pth"):
                 filepath = os.path.join(training_state_dir, filename)
                 stat = os.stat(filepath)
                 
@@ -86,11 +85,22 @@ async def list_models():
                     env_name="Training Checkpoints",
                     episode=None
                 ))
-    
+
     # Sort by creation time, newest first
     models.sort(key=lambda x: x.created_at, reverse=True)
-    
+    if limit:
+        models = models[:limit]
+
     return models
+
+
+@router.get("/", response_model=List[ModelInfo])
+async def list_models(
+    include_checkpoints: bool = Query(True, description="Include training_state checkpoints"),
+    limit: Optional[int] = Query(None, ge=1, le=1000, description="Maximum number of models to return"),
+):
+    """List all saved models, including training checkpoints."""
+    return await asyncio.to_thread(_list_models_sync, include_checkpoints, limit)
 
 
 @router.get("/{model_name}")

@@ -176,6 +176,11 @@
       <div class="card-header">
         <h3>已下载数据</h3>
         <div class="header-actions">
+          <el-radio-group v-model="dataTypeFilter" size="small">
+            <el-radio-button value="all">全部 {{ downloadedFileStats.total }}</el-radio-button>
+            <el-radio-button value="stock">股票 {{ downloadedFileStats.stock }}</el-radio-button>
+            <el-radio-button value="etf">ETF {{ downloadedFileStats.etf }}</el-radio-button>
+          </el-radio-group>
           <el-button
             type="primary"
             size="small"
@@ -191,15 +196,43 @@
           </el-button>
         </div>
       </div>
-      
+
+      <div v-if="downloadedFiles.length > 0" class="data-summary">
+        <div class="summary-item">
+          <span class="summary-label">总数据</span>
+          <span class="summary-value">{{ downloadedFileStats.total }}</span>
+        </div>
+        <div class="summary-item">
+          <span class="summary-label">股票</span>
+          <span class="summary-value">{{ downloadedFileStats.stock }}</span>
+        </div>
+        <div class="summary-item">
+          <span class="summary-label">ETF</span>
+          <span class="summary-value">{{ downloadedFileStats.etf }}</span>
+        </div>
+        <div class="summary-item">
+          <span class="summary-label">总记录数</span>
+          <span class="summary-value">{{ downloadedFileStats.rows.toLocaleString() }}</span>
+        </div>
+        <div class="summary-item">
+          <span class="summary-label">总文件大小</span>
+          <span class="summary-value">{{ formatFileSizeKb(downloadedFileStats.sizeKb) }} KB</span>
+        </div>
+      </div>
+
       <div v-if="downloadedFiles.length === 0" class="empty-state">
         <p>暂无已下载的数据文件</p>
       </div>
-      
+
+      <div v-else-if="filteredDownloadedFiles.length === 0" class="empty-state">
+        <p>当前分类下暂无数据文件</p>
+      </div>
+
       <table v-else class="data-table">
         <thead>
           <tr>
-            <th>股票代码</th>
+            <th>代码</th>
+            <th>类型</th>
             <th>数据条数</th>
             <th>文件大小</th>
             <th>下载时间</th>
@@ -207,12 +240,17 @@
           </tr>
         </thead>
         <tbody>
-          <tr v-for="file in downloadedFiles" :key="file.code">
+          <tr v-for="file in filteredDownloadedFiles" :key="file.code">
             <td>
               <span class="code-text">{{ file.code }}</span>
               <span v-if="file.name" class="stock-name">({{ file.name }})</span>
             </td>
-            <td>{{ file.row_count.toLocaleString() }} 条</td>
+            <td>
+              <el-tag :type="getAssetType(file) === 'etf' ? 'warning' : 'primary'" size="small">
+                {{ getAssetTypeLabel(file) }}
+              </el-tag>
+            </td>
+            <td>{{ formatRowCount(file.row_count) }} 条</td>
             <td>{{ file.size_kb }} KB</td>
             <td>{{ formatDate(file.modified_at) }}</td>
             <td>
@@ -255,6 +293,7 @@ import { dataApi } from '../api/index'
 
 const dataSources = ref([])
 const downloadedFiles = ref([])
+const dataTypeFilter = ref('all')
 const loadingFiles = ref(false)
 const downloadForm = ref({
   symbol: '600019',
@@ -273,6 +312,54 @@ const searchResults = ref([])
 const previewData = ref(null)
 const availabilityResult = ref(null)  // Store check result
 const indicators = ref([])  // Training indicators list
+
+const isEtfCode = (code) => {
+  return typeof code === 'string' && /^(51|52|15|16|11|56)/.test(code)
+}
+
+const getAssetType = (file) => {
+  return file.asset_type || (isEtfCode(file.code) ? 'etf' : 'stock')
+}
+
+const getAssetTypeLabel = (file) => {
+  return file.asset_type_label || (getAssetType(file) === 'etf' ? 'ETF' : '股票')
+}
+
+const formatRowCount = (rowCount) => {
+  const count = Number(rowCount || 0)
+  return Number.isFinite(count) ? count.toLocaleString() : '0'
+}
+
+const formatFileSizeKb = (sizeKb) => {
+  const size = Number(sizeKb || 0)
+  return Number.isFinite(size) ? Math.round(size).toLocaleString() : '0'
+}
+
+const downloadedFileStats = computed(() => {
+  return downloadedFiles.value.reduce((stats, file) => {
+    const type = getAssetType(file)
+    stats.total += 1
+    if (type === 'etf') {
+      stats.etf += 1
+    } else {
+      stats.stock += 1
+    }
+    stats.rows += Number(file.row_count || 0)
+    stats.sizeKb += Number(file.size_kb || 0)
+    return stats
+  }, {
+    total: 0,
+    stock: 0,
+    etf: 0,
+    rows: 0,
+    sizeKb: 0
+  })
+})
+
+const filteredDownloadedFiles = computed(() => {
+  if (dataTypeFilter.value === 'all') return downloadedFiles.value
+  return downloadedFiles.value.filter(file => getAssetType(file) === dataTypeFilter.value)
+})
 
 const previewChartOption = computed(() => {
   if (!previewData.value?.data) return {}
@@ -620,7 +707,37 @@ const updateFile = async (code) => {
 
 .header-actions {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.data-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.summary-item {
+  padding: 12px 14px;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid #334155;
+  border-radius: 8px;
+}
+
+.summary-label {
+  display: block;
+  color: #94a3b8;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.summary-value {
+  color: #e2e8f0;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
 }
 
 .indicator-list {

@@ -71,7 +71,7 @@ class TestNetworkForward:
         # 创建输入
         states = torch.randn(batch_size, num_stocks, seq_len, state_dim)
 
-        # 前向传播 (4 returns: weight_logits, value, return_preds, head_values)
+        # 前向传播 (4 returns: weight_logits, scalar value, return_preds, head_values=None)
         weight_logits, value, return_preds, head_values = network(states)
 
         # 验证形状
@@ -81,8 +81,7 @@ class TestNetworkForward:
             f"Value shape: {value.shape}"
         assert return_preds.shape == (batch_size, num_stocks, 3), \
             f"Return preds shape: {return_preds.shape}"
-        assert head_values.shape == (batch_size, 5), \
-            f"Head values shape: {head_values.shape}"  # MHV: 5 heads
+        assert head_values is None
 
     def test_forward_different_batch_sizes(self, network):
         """测试不同批次大小"""
@@ -93,7 +92,7 @@ class TestNetworkForward:
             assert weight_logits.shape[0] == batch_size
             assert value.shape[0] == batch_size
             assert return_preds.shape[0] == batch_size
-            assert head_values.shape[0] == batch_size
+            assert head_values is None
 
     def test_forward_output_ranges(self, network):
         """测试输出值范围"""
@@ -104,7 +103,7 @@ class TestNetworkForward:
         assert torch.all(torch.isfinite(weight_logits)), "Weight logits should be finite"
         assert torch.all(torch.isfinite(value)), "Value should be finite"
         assert torch.all(torch.isfinite(return_preds)), "Return preds should be finite"
-        assert torch.all(torch.isfinite(head_values)), "Head values should be finite"
+        assert head_values is None
 
 
 class TestSoftmaxNormalization:
@@ -186,7 +185,8 @@ class TestGradientFlow:
         weight_logits, value, return_preds, head_values = network(states)
 
         # 计算损失
-        loss = weight_logits.sum() + value.sum() + return_preds.sum() + head_values.sum()
+        loss = weight_logits.sum() + value.sum() + return_preds.sum()
+        assert head_values is None
 
         # 反向传播
         loss.backward()

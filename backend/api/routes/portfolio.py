@@ -13,7 +13,7 @@ import json
 import asyncio
 from typing import List, Dict, Optional
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import numpy as np
 import torch
@@ -27,15 +27,11 @@ from core.config import SystemConfig
 from portfolio.env_portfolio import PortfolioEnv
 from portfolio.networks import PortfolioActorCritic
 from portfolio.train_portfolio import PortfolioTrainer
-from portfolio.stock_scorer import PortfolioStockScorer
 from portfolio.trainer import get_portfolio_training_manager, PortfolioTrainingSession
 from portfolio.gateway import get_portfolio_gateway
 
 
 router = APIRouter(tags=["portfolio"])
-
-# Global scorer cache
-_scorer_instances: Dict[str, PortfolioStockScorer] = {}
 
 
 def safe_json(obj):
@@ -98,14 +94,24 @@ class PortfolioTrainingRequest(BaseModel):
     min_stocks: int = 0
     max_stocks: int = 0
     max_stocks_upper_bound: int = 64
-    initial_cash: float = 1000000.0
+    initial_cash: float = 100000.0
     num_episodes: int = 1000
     num_steps_per_episode: int = 1000  # 每个 episode 的 step 数量
-    pretrained_model_path: Optional[str] = None
+    seed: Optional[int] = None
+    execution_price_type: str = "next_open"
     use_curriculum: bool = True
     variable_context: bool = False
+    weight_differential: float = 1.5
+    weight_concentration: float = 3.0
     weight_uncertainty: float = 0.1
     uncertainty_threshold: float = 0.5
+
+    @field_validator("execution_price_type")
+    @classmethod
+    def validate_execution_price_type(cls, v):
+        if v not in {"next_open", "next_close"}:
+            raise ValueError("execution_price_type must be next_open or next_close")
+        return v
 
 
 class PortfolioScoringRequest(BaseModel):
@@ -121,7 +127,7 @@ class PortfolioRecommendationRequest(BaseModel):
 
     stock_codes: List[str]
     model_path: str
-    initial_cash: float = 1000000.0
+    initial_cash: float = 100000.0
     risk_tolerance: str = "medium"  # low, medium, high
 
 
@@ -132,7 +138,15 @@ class PortfolioBacktestRequest(BaseModel):
     model_path: str
     start_date: Optional[str] = None
     end_date: Optional[str] = None
-    initial_cash: float = 1000000.0
+    initial_cash: float = 100000.0
+    execution_price_type: str = "next_open"
+
+    @field_validator("execution_price_type")
+    @classmethod
+    def validate_execution_price_type(cls, v):
+        if v not in {"next_open", "next_close"}:
+            raise ValueError("execution_price_type must be next_open or next_close")
+        return v
 
 
 class TrainingStatusResponse(BaseModel):
@@ -219,6 +233,9 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
         config.portfolio.initial_cash = request.initial_cash
         config.portfolio.use_curriculum = request.use_curriculum
         config.portfolio.variable_context = request.variable_context
+        config.portfolio.execution_price_type = request.execution_price_type
+        config.portfolio.weight_differential = request.weight_differential
+        config.portfolio.weight_concentration = request.weight_concentration
         config.portfolio.weight_uncertainty = request.weight_uncertainty
         config.portfolio.uncertainty_threshold = request.uncertainty_threshold
 
@@ -237,7 +254,8 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
         request_dict = {
             "num_episodes": request.num_episodes,
             "num_steps_per_episode": request.num_steps_per_episode,
-            "pretrained_model_path": request.pretrained_model_path,
+            "seed": request.seed,
+            "execution_price_type": request.execution_price_type,
             # Explicitly pass portfolio config parameters
             "initial_cash": request.initial_cash,
             "min_stocks": request.min_stocks,
@@ -245,6 +263,8 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
             "max_stocks_upper_bound": config.portfolio.max_stocks_upper_bound,
             "use_curriculum": request.use_curriculum,
             "variable_context": request.variable_context,
+            "weight_differential": request.weight_differential,
+            "weight_concentration": request.weight_concentration,
             "weight_uncertainty": request.weight_uncertainty,
             "uncertainty_threshold": request.uncertainty_threshold,
         }
@@ -262,7 +282,10 @@ async def start_portfolio_training(request: PortfolioTrainingRequest):
                 "max_stocks": config.portfolio.max_stocks,
                 "max_stocks_upper_bound": config.portfolio.max_stocks_upper_bound,
                 "initial_cash": config.portfolio.initial_cash,
+                "execution_price_type": config.portfolio.execution_price_type,
                 "use_curriculum": config.portfolio.use_curriculum,
+                "weight_differential": config.portfolio.weight_differential,
+                "weight_concentration": config.portfolio.weight_concentration,
                 "weight_uncertainty": config.portfolio.weight_uncertainty,
                 "uncertainty_threshold": config.portfolio.uncertainty_threshold,
             },
@@ -343,12 +366,14 @@ async def get_training_status(session_id: str):
 
 
 @router.get("/training/sessions")
-async def list_training_sessions():
+async def list_training_sessions(
+    limit: int = Query(50, ge=1, le=500, description="Maximum number of sessions to return"),
+):
     """
     列出所有训练会话
     """
     manager = get_portfolio_training_manager()
-    sessions = manager.list_sessions()
+    sessions = await asyncio.to_thread(manager.list_sessions, limit)
 
     # Convert field names to match expected format
     converted_sessions = []
@@ -463,40 +488,10 @@ async def score_stocks(request: PortfolioScoringRequest):
 
     返回每只股票的 return_prob, uncertainty, composite_score
     """
-    try:
-        import traceback
-        print(f"[Portfolio Score] Request received: model_path={request.model_path}")
-        # Create or get scorer
-        cache_key = f"{request.model_path}_{request.seq_length}"
-        if cache_key not in _scorer_instances:
-            print(f"[Portfolio Score] Creating new scorer for {cache_key}")
-            _scorer_instances[cache_key] = PortfolioStockScorer(
-                model_path=request.model_path, seq_length=request.seq_length
-            )
-        else:
-            print(f"[Portfolio Score] Using cached scorer for {cache_key}")
-
-        scorer = _scorer_instances[cache_key]
-        results = scorer.score_stocks(request.stock_codes)
-
-        # Sort by composite score
-        results.sort(key=lambda x: x["composite_score"], reverse=True)
-
-        # Add rank
-        for i, result in enumerate(results):
-            result["rank"] = i + 1
-
-        return [PortfolioScoreResponse(**r) for r in results]
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        log_portfolio_error(
-            "/portfolio/score",
-            {"model_path": request.model_path, "stock_count": len(request.stock_codes)},
-            e,
-        )
-        raise HTTPException(status_code=500, detail=f"打分失败: {str(e)}")
+    raise HTTPException(
+        status_code=410,
+        detail="Stock scorer has been disabled to avoid non-date-bounded prediction leakage. Use the portfolio policy for T-close advice instead.",
+    )
 
 
 @router.post("/recommend", response_model=PortfolioRecommendationResponse)
@@ -506,116 +501,10 @@ async def get_recommendation(request: PortfolioRecommendationRequest):
 
     返回目标权重 + 调仓建议
     """
-    try:
-        # Create scorer
-        scorer = PortfolioStockScorer(model_path=request.model_path, seq_length=10)
-
-        # Get scores
-        scores = scorer.score_stocks(request.stock_codes)
-
-        # Calculate target weights based on scores and risk tolerance
-        total_score = sum(s["composite_score"] for s in scores)
-
-        if total_score <= 0:
-            # Equal weight if all scores are negative
-            n = len(request.stock_codes)
-            weights = {s["stock_code"]: 1.0 / n for s in scores}
-            cash_weight = 0.0
-        else:
-            # Weight proportional to score
-            weights = {}
-            for s in scores:
-                weights[s["stock_code"]] = max(0, s["composite_score"]) / total_score
-
-            # Cash buffer based on risk tolerance
-            if request.risk_tolerance == "low":
-                cash_weight = 0.3
-            elif request.risk_tolerance == "high":
-                cash_weight = 0.05
-            else:  # medium
-                cash_weight = 0.15
-
-            # Normalize stock weights
-            stock_weight_sum = sum(weights.values())
-            if stock_weight_sum > 0:
-                for code in weights:
-                    weights[code] *= 1 - cash_weight
-
-        # Build reasoning
-        top_picks = sorted(scores, key=lambda x: x["composite_score"], reverse=True)[:3]
-        reasoning = f"Top picks: {', '.join([s['stock_code'] for s in top_picks])}. "
-        reasoning += f"Based on {request.risk_tolerance} risk tolerance with {cash_weight * 100:.0f}% cash buffer."
-
-        # Build detailed reasoning
-        detailed_parts = []
-        detailed_parts.append(f"【组合推荐说明】基于 {request.risk_tolerance} 风险偏好，推荐以下组合配置：")
-
-        # Stock-by-stock analysis
-        ranked = sorted(scores, key=lambda x: x["composite_score"], reverse=True)
-        for i, s in enumerate(ranked):
-            code = s["stock_code"]
-            score = s["composite_score"]
-            rp = s.get("return_prob", 0)
-            unc = s.get("uncertainty", 0)
-            suggestion = s.get("action_suggestion", "")
-            risk = s.get("risk_level", "medium")
-            w = weights.get(code, 0)
-            detailed_parts.append(
-                f"  {i+1}. {code}：综合评分 {score:.2f}，"
-                f"正收益概率 {rp:.1%}，不确定性 {unc:.1%}，"
-                f"建议权重 {w:.1%}，{suggestion}（风险等级：{risk}）"
-            )
-
-        # Weight allocation logic
-        detailed_parts.append(f"【权重分配逻辑】")
-        if total_score <= 0:
-            detailed_parts.append("  所有股票评分为负，采用等权配置以分散风险。")
-        else:
-            detailed_parts.append("  权重按综合评分等比分配，评分越高权重越大。")
-
-        # Cash buffer explanation
-        risk_map = {"low": "保守", "medium": "均衡", "high": "激进"}
-        detailed_parts.append(
-            f"【现金比例】{cash_weight * 100:.0f}%（{risk_map.get(request.risk_tolerance, '均衡')}策略），"
-            f"用于应对市场波动和把握新的投资机会。"
-        )
-
-        # Risk assessment
-        avg_unc = np.mean([s.get("uncertainty", 0) for s in scores])
-        high_risk_count = sum(1 for s in scores if s.get("risk_level") == "high")
-        detailed_parts.append(f"【风险评估】")
-        if avg_unc > 0.5:
-            detailed_parts.append("  整体不确定性较高，建议降低仓位或增加现金比例。")
-        elif high_risk_count > len(scores) // 2:
-            detailed_parts.append(f"  {high_risk_count}/{len(scores)} 只股票风险等级为高，组合整体波动性较大。")
-        else:
-            detailed_parts.append("  组合整体风险可控，可按推荐权重配置。")
-
-        detailed_reasoning = "\n".join(detailed_parts)
-
-        # Calculate confidence (average of top 3 scores)
-        confidence = (
-            np.mean([s["composite_score"] for s in top_picks]) if top_picks else 0.5
-        )
-
-        return PortfolioRecommendationResponse(
-            stock_codes=request.stock_codes,
-            target_weights=weights,
-            cash_weight=cash_weight,
-            confidence=float(confidence),
-            reasoning=reasoning,
-            detailed_reasoning=detailed_reasoning,
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        log_portfolio_error(
-            "/portfolio/recommend",
-            {"model_path": request.model_path, "stock_count": len(request.stock_codes)},
-            e,
-        )
-        raise HTTPException(status_code=500, detail=f"推荐生成失败: {str(e)}")
+    raise HTTPException(
+        status_code=410,
+        detail="Scorer-based recommendation has been disabled. Generate advice from the trained portfolio policy with T-close observations.",
+    )
 
 
 @router.post("/backtest/start")
@@ -635,6 +524,7 @@ async def start_backtest(
             (item.code, "raw") for item in request.stock_pool
         ]
         config.portfolio.initial_cash = request.initial_cash
+        config.portfolio.execution_price_type = request.execution_price_type
 
         # Load model
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -665,7 +555,7 @@ Traceback:
                 )
 
         # Load policy
-        state_dim = env._get_num_features() + 5  # Phase 2: +2账户 +3预测
+        state_dim = env._get_num_features() + 2  # 市场特征 + 2账户特征
         policy = PortfolioActorCritic(
             state_dim=state_dim,
             max_stocks=config.portfolio.max_stocks,
@@ -673,8 +563,11 @@ Traceback:
         ).to(device)
 
         if os.path.exists(request.model_path):
-            checkpoint = torch.load(request.model_path, map_location=device, weights_only=False)
-            policy.load_state_dict(checkpoint["policy_state_dict"])
+            if not policy.load_checkpoint(request.model_path, strict=False):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Model checkpoint could not be loaded: {request.model_path}",
+                )
         else:
             raise HTTPException(
                 status_code=404, detail=f"Model not found: {request.model_path}"
@@ -844,7 +737,7 @@ async def get_episode_detail(session_id: str, episode_num: int):
 
     包含：states, actions, reward_vectors 等完整信息
     """
-    from portfolio.state_io import get_state_dir
+    from portfolio.state_io import get_state_dir, load_state
     from pathlib import Path
 
     detail_path = get_state_dir() / "details" / session_id / f"ep_{episode_num}.json"
@@ -858,6 +751,131 @@ async def get_episode_detail(session_id: str, episode_num: int):
     try:
         with open(detail_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        steps = data.get("steps") if isinstance(data, dict) else None
+        if isinstance(steps, list) and steps and not any(step.get("date") for step in steps if isinstance(step, dict)):
+            # Older detail files did not persist dates. For episodes that reached
+            # the dataset end before the max step cap, reconstruct the value date
+            # from the aligned raw-date index. Full-length capped episodes cannot
+            # be inferred safely, so the frontend will fall back to Step.
+            try:
+                state = load_state(session_id, include_metrics=False) or {}
+                cfg = state.get("config", {}) or {}
+                max_steps = int(cfg.get("num_steps_per_episode") or 0)
+                if max_steps and len(steps) < max_steps:
+                    stock_pool = cfg.get("stock_pool") or []
+                    codes = []
+                    for item in stock_pool:
+                        if isinstance(item, dict) and item.get("code"):
+                            codes.append(str(item.get("code")))
+                        elif isinstance(item, (list, tuple)) and item:
+                            codes.append(str(item[0]))
+                        elif isinstance(item, str):
+                            codes.append(item)
+                    if codes:
+                        from core.config import default_config
+                        from core.data_manager import DataManager
+
+                        backend_root = Path(__file__).resolve().parents[2]
+                        stock_data_path = Path(default_config.paths.stock_data_path)
+                        if not stock_data_path.is_absolute():
+                            stock_data_path = backend_root / stock_data_path
+                        manager = DataManager(str(stock_data_path))
+                        manager.preload([(code, "raw") for code in codes], seq_length=10)
+                        aligned_dates = manager.get_aligned_dates(codes, dataset_type="raw")
+                        if len(aligned_dates) >= len(steps):
+                            start_idx = len(aligned_dates) - len(steps)
+                            for idx, step in enumerate(steps):
+                                if isinstance(step, dict):
+                                    date = str(aligned_dates[start_idx + idx])
+                                    step["date"] = date
+                                    step["value_date"] = date
+            except Exception as enrich_error:
+                print(f"[Portfolio] Warning: failed to enrich dates for {session_id} ep {episode_num}: {enrich_error}")
+        if isinstance(steps, list) and steps and not any(
+            isinstance(step, dict) and step.get("benchmark_value")
+            for step in steps
+        ):
+            # Older detail files did not persist the equal-weight B&H baseline.
+            # If dates are available, reconstruct a close-to-close equal-weight
+            # series for visualization instead of leaving the comparison blank.
+            try:
+                state = load_state(session_id, include_metrics=False) or {}
+                cfg = state.get("config", {}) or {}
+                stock_pool = cfg.get("stock_pool") or []
+                codes = []
+                for item in stock_pool:
+                    if isinstance(item, dict) and item.get("code"):
+                        codes.append(str(item.get("code")))
+                    elif isinstance(item, (list, tuple)) and item:
+                        codes.append(str(item[0]))
+                    elif isinstance(item, str):
+                        codes.append(item)
+                if codes and all(isinstance(step, dict) and step.get("date") for step in steps):
+                    from core.config import default_config
+                    from core.data_manager import DataManager
+
+                    backend_root = Path(__file__).resolve().parents[2]
+                    stock_data_path = Path(default_config.paths.stock_data_path)
+                    if not stock_data_path.is_absolute():
+                        stock_data_path = backend_root / stock_data_path
+                    manager = DataManager(str(stock_data_path))
+                    manager.preload([(code, "raw") for code in codes], seq_length=10)
+
+                    price_by_code = {}
+                    for code in codes:
+                        cache = manager.get_stock_data(code, "raw")
+                        close_col = "close" if "close" in cache.df.columns else "收盘" if "收盘" in cache.df.columns else None
+                        if not close_col:
+                            continue
+                        date_to_idx = {str(date): idx for idx, date in enumerate(cache.dates)}
+                        price_by_code[code] = {
+                            date: float(cache.df.iloc[idx][close_col]) + float(cache.price_offset or 0.0)
+                            for date, idx in date_to_idx.items()
+                        }
+
+                    first_date = str(steps[0].get("date"))
+                    valid_base_prices = {
+                        code: prices.get(first_date)
+                        for code, prices in price_by_code.items()
+                        if prices.get(first_date) and prices.get(first_date) > 0
+                    }
+                    initial_value = float(
+                        cfg.get("initial_cash")
+                        or data.get("initial_cash")
+                        or steps[0].get("portfolio_value")
+                        or 100000.0
+                    )
+                    if valid_base_prices and initial_value > 0:
+                        shares = {
+                            code: (initial_value / len(valid_base_prices)) / price
+                            for code, price in valid_base_prices.items()
+                        }
+                        prev_benchmark_value = initial_value
+                        for idx, step in enumerate(steps):
+                            date = str(step.get("date"))
+                            benchmark_value = sum(
+                                share * float(price_by_code.get(code, {}).get(date, 0.0) or 0.0)
+                                for code, share in shares.items()
+                            )
+                            if benchmark_value <= 0:
+                                continue
+                            benchmark_return = (
+                                (benchmark_value - prev_benchmark_value) / prev_benchmark_value
+                                if prev_benchmark_value > 0 and idx > 0 else 0.0
+                            )
+                            portfolio_value = float(step.get("portfolio_value") or 0.0)
+                            prev_portfolio_value = float(steps[idx - 1].get("portfolio_value") or 0.0) if idx > 0 else portfolio_value
+                            portfolio_return = (
+                                (portfolio_value - prev_portfolio_value) / prev_portfolio_value
+                                if prev_portfolio_value > 0 and idx > 0 else 0.0
+                            )
+                            step["benchmark_value"] = benchmark_value
+                            step["benchmark_return"] = benchmark_return
+                            step["excess_return"] = portfolio_return - benchmark_return
+                            step["benchmark_estimated"] = True
+                            prev_benchmark_value = benchmark_value
+            except Exception as benchmark_error:
+                print(f"[Portfolio] Warning: failed to enrich benchmark for {session_id} ep {episode_num}: {benchmark_error}")
         return data
     except Exception as e:
         raise HTTPException(
@@ -1198,31 +1216,39 @@ async def delete_session(session_id: str):
 
 
 @router.get("/models/list")
-async def list_models():
+async def list_models(
+    limit: int = Query(100, ge=1, le=1000, description="Maximum number of models to return"),
+):
     """
     列出可用的组合模型
     """
     try:
-        model_dir = "./model/portfolio"
-        if not os.path.exists(model_dir):
-            return {"models": []}
+        def _list_models():
+            model_dir = "./model/portfolio"
+            if not os.path.exists(model_dir):
+                return {"models": []}
 
-        models = []
-        for root, dirs, files in os.walk(model_dir):
-            for file in files:
-                if file.endswith(".pt") or file.endswith(".pth"):
-                    path = os.path.join(root, file)
-                    rel_path = os.path.relpath(path, model_dir)
-                    models.append(
-                        {
-                            "name": file,
-                            "path": path,
-                            "relative_path": rel_path,
-                            "size": os.path.getsize(path),
-                        }
-                    )
+            models = []
+            for root, dirs, files in os.walk(model_dir):
+                for file in files:
+                    if file.endswith(".pt") or file.endswith(".pth"):
+                        path = os.path.join(root, file)
+                        rel_path = os.path.relpath(path, model_dir)
+                        stat = os.stat(path)
+                        models.append(
+                            {
+                                "name": file,
+                                "path": path,
+                                "relative_path": rel_path,
+                                "size": stat.st_size,
+                                "modified_at": stat.st_mtime,
+                            }
+                        )
 
-        return {"models": models}
+            models.sort(key=lambda item: item["modified_at"], reverse=True)
+            return {"models": models[:limit]}
+
+        return await asyncio.to_thread(_list_models)
 
     except Exception as e:
         log_portfolio_error(

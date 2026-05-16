@@ -1,12 +1,12 @@
-"""
-PortfolioReward - 组合级别奖励函数
+"""PortfolioReward - simple portfolio reward aligned with single-stock baseline.
 
-R = w1 * R_portfolio - w2 * Downside + w3 * Differential - w4 * Concentration
+Training reward:
+    absolute_return + alpha_return_vs_equal_weight_BH
+    - transaction_cost_penalty - drawdown_increment_penalty
 
-增强版本：
-- (P1-1) HHI集中度惩罚：防止全仓单一资产
-- (P2-7) 风险调整终端奖励：使用Sharpe-like指标替代绝对收益
-- (P2-8) 滚动累计超额收益：20日窗口替代单日差分，信号更平滑
+Other values may be logged for diagnostics, but rolling excess, terminal Sharpe,
+terminal alpha, downside rolling risk, concentration, uncertainty, and dense
+turnover penalties are intentionally not part of the reward.
 """
 
 import os
@@ -38,67 +38,23 @@ class PortfolioReward:
         self.config = config
         self.risk_metrics = RiskMetrics()
 
-        # Weights (aligned with SingleStockDayEnv, no turnover penalties)
+        # Weights aligned with the single-stock baseline reward.
         self.w1 = config.weight_return
-        self.w2 = config.weight_downside
         self.w3 = config.weight_differential
-
-        # (P1-1) Concentration penalty weight
-        self.concentration_penalty_weight = getattr(config, 'weight_concentration', 0.3)
+        self.return_scale = float(getattr(config, 'reward_return_scale', 6.0))
+        self.alpha_scale = float(getattr(config, 'reward_alpha_scale', 6.0))
+        self.transaction_multiplier = float(getattr(config, 'reward_transaction_multiplier', 3.0))
+        self.transaction_cap = float(getattr(config, 'reward_transaction_cap', 1.0))
+        self.drawdown_penalty_scale = float(getattr(config, 'reward_drawdown_penalty_scale', 5.0))
+        self.drawdown_weight = float(getattr(config, 'reward_drawdown_weight', 0.4))
 
         # History for metrics
         self.portfolio_returns_history: List[float] = []
         self.market_returns_history: List[float] = []
         self.benchmark_returns_history: List[float] = []
-        self.reward_window = 20
-
-    def _compute_concentration_penalty(self, weights: np.ndarray) -> float:
-        """
-        (P1-1) HHI集中度惩罚
-
-        HHI = sum(w_i^2), range [1/N, 1]. Penalty when HHI > threshold.
-        防止全仓单一资产的不健康行为。
-
-        Args:
-            weights: 组合权重数组 (N,)
-
-        Returns:
-            惩罚值 (>= 0)
-        """
-        if weights is None or len(weights) == 0:
-            return 0.0
-        hhi = np.sum(weights ** 2)
-        n_assets = len(weights)
-        min_hhi = 1.0 / n_assets  # perfectly uniform
-        threshold = min_hhi * 2.0  # allow some concentration but not extreme
-        penalty = max(0.0, hhi - threshold)
-        return penalty * self.concentration_penalty_weight
-
-    def _compute_rolling_excess_return(self) -> float:
-        """
-        (P2-8) 滚动累计超额收益
-
-        使用 rolling window (20日) 的累计超额收益替代单日差分，
-        产生更平滑的训练信号，减少噪声。
-
-        Returns:
-            滚动累计超额收益
-        """
-        window = min(len(self.portfolio_returns_history), self.reward_window)
-        if window < 2:
-            # Not enough data, fall back to single-day excess
-            if len(self.portfolio_returns_history) > 0 and len(self.benchmark_returns_history) > 0:
-                return self.portfolio_returns_history[-1] - self.benchmark_returns_history[-1]
-            return 0.0
-
-        recent_portfolio = np.array(self.portfolio_returns_history[-window:])
-        recent_benchmark = np.array(self.benchmark_returns_history[-window:])
-
-        # Cumulative returns over the window
-        cum_portfolio = np.prod(1 + recent_portfolio) - 1
-        cum_benchmark = np.prod(1 + recent_benchmark) - 1
-
-        return cum_portfolio - cum_benchmark
+        self.portfolio_values_history: List[float] = []
+        self.episode_peak_value: float = 0.0
+        self.max_drawdown_pct: float = 0.0
 
     def calculate(
         self,
@@ -107,8 +63,10 @@ class PortfolioReward:
         total_value: float,
         initial_value: float,
         terminated: bool = False,
+        transaction_cost: float = 0.0,
         exposure_uncertainty: float = 0.0,
         weights: np.ndarray = None,
+        turnover: float = 0.0,
     ) -> Tuple[float, Dict, np.ndarray]:
         """
         计算组合奖励
@@ -118,127 +76,84 @@ class PortfolioReward:
             benchmark_return: 基准收益率
             total_value: 当前总资产
             initial_value: 初始资产
-            exposure_uncertainty: 当前持仓不确定性暴露 (0~1)
+            transaction_cost: 当前 step 的真实交易成本金额
             terminated: 是否 episode 结束
-            weights: 当前组合权重 (N,), 用于计算集中度惩罚
+            exposure_uncertainty/weights/turnover: 保留兼容输入，不参与 reward
 
         Returns:
             Tuple of (reward, reward_components, reward_vector)
         """
-        # 1. Portfolio Return (annualized approximation)
-        # Daily return scaled to annual
-        annualized_return = portfolio_return * 100  # Convert to percentage
-        RETURN_SCALE = 10.0
-        normalized_return = RETURN_SCALE * np.tanh(annualized_return / RETURN_SCALE)
+        portfolio_return = float(portfolio_return or 0.0)
+        benchmark_return = float(benchmark_return or 0.0)
+        total_value = float(total_value or 0.0)
+        initial_value = float(initial_value or 0.0)
 
-        # 2. Downside Risk
+        # 1. Absolute close-to-close portfolio return, tanh-compressed.
+        if portfolio_return > -0.999999:
+            log_return_pct = np.log1p(portfolio_return) * 100.0
+        else:
+            log_return_pct = -100.0
+        normalized_return = self.return_scale * np.tanh(log_return_pct / self.return_scale)
+        absolute_return = self.w1 * normalized_return
+
+        # 2. Single-step alpha vs equal-weight Buy & Hold, tanh-compressed.
+        excess_return = portfolio_return - benchmark_return
+        excess_pct = excess_return * 100.0
+        normalized_alpha = self.alpha_scale * np.tanh(excess_pct / self.alpha_scale)
+        alpha_return = self.w3 * normalized_alpha
+
+        # 3. Transaction cost penalty: real execution cost only.
+        transaction_cost = max(0.0, float(transaction_cost or 0.0))
+        denominator = max(initial_value, total_value, 1e-8)
+        transaction_pct = transaction_cost / denominator * 100.0
+        transaction_penalty = min(
+            self.transaction_cap,
+            transaction_pct * self.transaction_multiplier,
+        )
+
+        # 4. Drawdown increment penalty: penalize only newly expanded max drawdown.
+        if not self.portfolio_values_history:
+            self.episode_peak_value = max(initial_value, total_value, 1e-8)
+            self.max_drawdown_pct = 0.0
+        self.episode_peak_value = max(self.episode_peak_value, total_value, 1e-8)
+        current_drawdown_pct = (
+            max(0.0, (self.episode_peak_value - total_value) / self.episode_peak_value * 100.0)
+            if self.episode_peak_value > 0 else 0.0
+        )
+        drawdown_increase_pct = max(0.0, current_drawdown_pct - self.max_drawdown_pct)
+        self.max_drawdown_pct = max(self.max_drawdown_pct, current_drawdown_pct)
+        raw_drawdown_penalty = self.drawdown_penalty_scale * np.tanh(
+            drawdown_increase_pct / max(self.drawdown_penalty_scale, 1e-8)
+        )
+        drawdown_penalty = self.drawdown_weight * raw_drawdown_penalty
+
+        reward = (
+            absolute_return
+            + alpha_return
+            - transaction_penalty
+            - drawdown_penalty
+        )
+
         self.portfolio_returns_history.append(portfolio_return)
         self.benchmark_returns_history.append(benchmark_return)
-        if len(self.portfolio_returns_history) > self.reward_window:
-            self.portfolio_returns_history.pop(0)
-            self.benchmark_returns_history.pop(0)
+        self.portfolio_values_history.append(float(total_value))
 
-        downside_risk = self.risk_metrics.calculate_downside_risk(
-            np.array(self.portfolio_returns_history),
-            scale=2.0
-        )
-
-        # 3. (P2-8) Rolling Cumulative Differential Return (vs benchmark)
-        rolling_excess = self._compute_rolling_excess_return()
-        DIFF_SCALE = 5.0
-        differential_return = DIFF_SCALE * np.tanh(rolling_excess * 100 / DIFF_SCALE)
-
-        # 4. (P1-1) Concentration penalty (HHI-based)
-        concentration_penalty = self._compute_concentration_penalty(weights) if weights is not None else 0.0
-
-        # 5. Drawdown penalty
-        drawdown_penalty = 0.0
-        if total_value < initial_value * 0.8:
-            drawdown = (initial_value - total_value) / initial_value
-            drawdown_penalty = drawdown * 10
-
-        # 6. Uncertainty exposure penalty
-        uncertainty_penalty = self.config.weight_uncertainty * max(
-            0.0,
-            float(exposure_uncertainty) - float(self.config.uncertainty_threshold),
-        )
-
-        # Calculate reward
-        # Tolerance band for downside: small fluctuations shouldn't dominate reward
-        effective_downside = max(0.0, downside_risk - 0.1)
-        reward = (
-            self.w1 * normalized_return -
-            self.w2 * effective_downside +
-            self.w3 * differential_return -
-            concentration_penalty -
-            drawdown_penalty -
-            uncertainty_penalty
-        )
-
-        # (P2-7) Terminal reward: risk-adjusted return (Sharpe-like) instead of absolute
-        terminal_reward = 0.0
-        terminal_diff_reward = 0.0
-        if terminated:
-            # Compute risk-adjusted terminal reward using episode Sharpe ratio
-            total_return = (total_value - initial_value) / initial_value * 100
-            if len(self.portfolio_returns_history) >= 2:
-                returns_arr = np.array(self.portfolio_returns_history)
-                ep_volatility = np.std(returns_arr) * np.sqrt(252)  # annualized
-                ep_mean_return = np.mean(returns_arr) * 252  # annualized
-                # Sharpe-like ratio (risk-adjusted)
-                sharpe_terminal = ep_mean_return / max(ep_volatility, 1e-6)
-                terminal_reward = 30.0 * np.tanh(sharpe_terminal / 3.0)
-            else:
-                # Fallback: raw return if not enough history
-                terminal_reward = 30.0 * np.tanh(total_return / 30.0)
-            reward += terminal_reward
-
-            # Final excess return (vs cumulative benchmark)
-            if len(self.benchmark_returns_history) > 0:
-                cumulative_benchmark = (np.prod(1 + np.array(self.benchmark_returns_history)) - 1) * 100
-            else:
-                cumulative_benchmark = 0.0
-            total_return_raw = (total_value - initial_value) / initial_value * 100
-            final_excess = total_return_raw - cumulative_benchmark
-            terminal_diff_reward = 15.0 * np.tanh(final_excess / 15.0)
-            reward += terminal_diff_reward
-
-        # Single-day excess for logging (not used in reward directly anymore)
-        excess_return = portfolio_return - benchmark_return
-
-        # Reward components for logging
         reward_components = {
-            'annualized_return': self.w1 * normalized_return,
-            'downside_penalty': -self.w2 * downside_risk,
-            'differential_return': self.w3 * differential_return,
-            'concentration_penalty': -concentration_penalty,
-            'drawdown_penalty': -drawdown_penalty,
-            'uncertainty_penalty': -uncertainty_penalty,
-            'terminal_reward': terminal_reward,
-            'terminal_diff_reward': terminal_diff_reward,
+            'absolute_return': float(absolute_return),
+            'alpha_return': float(alpha_return),
+            'transaction_penalty': float(-transaction_penalty),
+            'drawdown_penalty': float(-drawdown_penalty),
             'raw_portfolio_return': portfolio_return,
             'raw_benchmark_return': benchmark_return,
             'excess_return': excess_return,
-            'rolling_excess_return': rolling_excess,
-            'uncertainty_exposure': float(exposure_uncertainty),
-            'max_drawdown': self.risk_metrics.calculate_max_drawdown(
-                np.cumprod(1 + np.array(self.portfolio_returns_history))
-            ) if len(self.portfolio_returns_history) > 0 else 0.0,
+            'transaction_cost': transaction_cost,
+            'transaction_pct': float(transaction_pct),
+            'drawdown_pct': float(current_drawdown_pct),
+            'drawdown_increase_pct': float(drawdown_increase_pct),
         }
 
-        # MHV reward vector (5 heads, aligned with SingleStockDayEnv)
-        # Head 0: Return (annualized_return + terminal_reward)
-        # Head 1: Risk (downside_risk + drawdown_penalty) - negative
-        # Head 2: Alpha (differential_return + terminal_diff_reward)
-        # Head 3: Efficiency (placeholder, Portfolio doesn't use Treynor)
-        # Head 4: Cost (placeholder, transaction cost deducted implicitly in rebalance)
-        reward_vector = np.array([
-            self.w1 * normalized_return + terminal_reward,
-            -(self.w2 * downside_risk + drawdown_penalty + uncertainty_penalty + concentration_penalty),
-            self.w3 * differential_return + terminal_diff_reward,
-            0.0,  # Placeholder for efficiency (Portfolio doesn't compute Treynor)
-            0.0   # Placeholder for cost (transaction cost handled in execution)
-        ], dtype=np.float32)
+        # Compatibility field only. It is no longer a 5-head MHV training target.
+        reward_vector = np.array([float(reward)], dtype=np.float32)
 
         return reward, reward_components, reward_vector
 
@@ -247,6 +162,9 @@ class PortfolioReward:
         self.portfolio_returns_history = []
         self.market_returns_history = []
         self.benchmark_returns_history = []
+        self.portfolio_values_history = []
+        self.episode_peak_value = 0.0
+        self.max_drawdown_pct = 0.0
 
     def get_metrics(self) -> Dict:
         """

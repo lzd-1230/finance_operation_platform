@@ -42,6 +42,7 @@ LOCK_MAX_AGE_SECONDS = 30 * 60
 REQUEST_TIMEOUT = 10
 MIN_DIAGNOSIS_EPISODE = 50
 HISTORY_VERSION = 1
+REPLACED_SESSION_CLEANUP_WAIT_SECONDS = 30
 
 
 def log(message: str) -> None:
@@ -261,6 +262,302 @@ def read_episode_best_reward(session_id: str, window: Optional[int] = None) -> O
     return max(rewards)
 
 
+def read_jsonl_tail(path: Path, limit: int = 50) -> List[Dict[str, Any]]:
+    if not path.exists():
+        return []
+    records: List[Dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict):
+                records.append(item)
+    except Exception as exc:
+        log(f"⚠️ 读取 JSONL 失败 {path}: {exc}")
+    return records
+
+
+def avg_numeric(records: List[Dict[str, Any]], key: str) -> Optional[float]:
+    values: List[float] = []
+    for item in records:
+        try:
+            value = item.get(key)
+            if value is not None:
+                values.append(float(value))
+        except (TypeError, ValueError):
+            continue
+    return statistics.mean(values) if values else None
+
+
+def summarize_single_behavior(session_id: str, window: int = 50) -> Dict[str, Any]:
+    episodes = read_jsonl_tail(SINGLE_STATE_DIR / f"{session_id}_episode_history.jsonl", window)
+    metrics = read_jsonl_tail(SINGLE_STATE_DIR / f"{session_id}_metrics_history.jsonl", window)
+
+    action_counts = {"hold": 0.0, "buy": 0.0, "sell": 0.0}
+    reward_breakdown: Dict[str, float] = {}
+    for ep in episodes:
+        dist = ep.get("action_distribution")
+        if isinstance(dist, dict):
+            for key in action_counts:
+                try:
+                    action_counts[key] += float(dist.get(key, 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+        breakdown = ep.get("reward_breakdown")
+        if isinstance(breakdown, dict):
+            for key, value in breakdown.items():
+                try:
+                    reward_breakdown[key] = reward_breakdown.get(key, 0.0) + float(value)
+                except (TypeError, ValueError):
+                    continue
+
+    total_actions = sum(action_counts.values())
+    action_ratios = {
+        key: (value / total_actions if total_actions > 0 else 0.0)
+        for key, value in action_counts.items()
+    }
+    abs_breakdown = {key: abs(value) for key, value in reward_breakdown.items()}
+    abs_total = sum(abs_breakdown.values())
+    dominant_component = None
+    dominant_share = 0.0
+    if abs_breakdown and abs_total > 0:
+        dominant_component = max(abs_breakdown, key=abs_breakdown.get)
+        dominant_share = abs_breakdown[dominant_component] / abs_total
+
+    latest_metric = metrics[-1] if metrics else {}
+    return {
+        "window": window,
+        "episode_count": len(episodes),
+        "action_counts": action_counts,
+        "action_ratios": action_ratios,
+        "trade_frequency_avg": avg_numeric(episodes, "trade_frequency"),
+        "action_trade_ratio_avg": avg_numeric(episodes, "action_trade_ratio"),
+        "reward_breakdown_sum": reward_breakdown,
+        "dominant_reward_component": dominant_component,
+        "dominant_reward_share": dominant_share,
+        "metrics_avg": {
+            "total_loss": avg_numeric(metrics, "total_loss"),
+            "value_loss": avg_numeric(metrics, "value_loss"),
+            "approx_kl": avg_numeric(metrics, "approx_kl"),
+            "clip_fraction": avg_numeric(metrics, "clip_fraction"),
+            "explained_variance": avg_numeric(metrics, "explained_variance"),
+        },
+        "latest_metrics": {
+            key: latest_metric.get(key)
+            for key in (
+                "total_loss",
+                "value_loss",
+                "policy_loss",
+                "approx_kl",
+                "clip_fraction",
+                "explained_variance",
+            )
+            if key in latest_metric
+        },
+    }
+
+
+def summarize_portfolio_behavior(session_id: str, window: int = 50) -> Dict[str, Any]:
+    episodes = read_jsonl_tail(PORTFOLIO_STATE_DIR / f"{session_id}_episode_history.jsonl", window)
+    metrics = read_jsonl_tail(PORTFOLIO_STATE_DIR / f"{session_id}_metrics_history.jsonl", window)
+    latest_metric = metrics[-1] if metrics else {}
+    return {
+        "window": window,
+        "episode_count": len(episodes),
+        "cash_ratio_avg": avg_numeric(episodes, "cash_ratio"),
+        "cash_ratio_max": max(
+            [float(ep["cash_ratio"]) for ep in episodes if isinstance(ep.get("cash_ratio"), (int, float))],
+            default=None,
+        ),
+        "trade_frequency_avg": avg_numeric(episodes, "trade_frequency"),
+        "portfolio_value_avg": avg_numeric(episodes, "portfolio_value"),
+        "max_drawdown_avg": avg_numeric(episodes, "max_drawdown"),
+        "metrics_avg": {
+            "total_loss": avg_numeric(metrics, "total_loss"),
+            "value_loss": avg_numeric(metrics, "value_loss"),
+            "approx_kl": avg_numeric(metrics, "approx_kl"),
+            "clip_fraction": avg_numeric(metrics, "clip_fraction"),
+            "explained_variance": avg_numeric(metrics, "explained_variance"),
+        },
+        "latest_metrics": {
+            key: latest_metric.get(key)
+            for key in (
+                "total_loss",
+                "value_loss",
+                "policy_loss",
+                "approx_kl",
+                "clip_fraction",
+                "explained_variance",
+            )
+            if key in latest_metric
+        },
+    }
+
+
+def root_cause_adjustment_plan(
+    session_info: Dict[str, Any],
+    stop_conditions: List[str],
+    anomalies: List[Dict[str, Any]],
+    mode: str,
+) -> Dict[str, Any]:
+    config = session_info.get("config") if isinstance(session_info.get("config"), dict) else {}
+    anomaly_types = {str(item.get("type") or "") for item in anomalies}
+    confirmed_single_collapse = bool(
+        mode == "single"
+        and (
+            anomaly_types & {"only_sell", "only_buy", "static_output", "always_hold"}
+            or "reward_instability" in stop_conditions
+        )
+    )
+    confirmed_portfolio_collapse = bool(
+        mode == "portfolio"
+        and (
+            anomaly_types & {"concentration_collapse", "static_policy"}
+            or "concentration_collapse" in stop_conditions
+        )
+    )
+
+    if not confirmed_single_collapse and not confirmed_portfolio_collapse:
+        return {
+            "confirmed_policy_collapse": False,
+            "root_causes": [],
+            "evidence": [],
+            "optimization_plan": [],
+            "config_adjustments": {},
+        }
+
+    evidence: List[str] = []
+    root_causes: List[str] = []
+    plan: List[str] = []
+    adjustments: Dict[str, Any] = {}
+
+    if mode == "single":
+        behavior = summarize_single_behavior(str(session_info.get("session_id")), window=50)
+        ratios = behavior.get("action_ratios", {})
+        metrics = behavior.get("metrics_avg", {})
+        reward_breakdown = behavior.get("reward_breakdown_sum", {})
+        buy_ratio = float(ratios.get("buy", 0.0) or 0.0)
+        sell_ratio = float(ratios.get("sell", 0.0) or 0.0)
+        hold_ratio = float(ratios.get("hold", 0.0) or 0.0)
+        trade_frequency = safe_float(behavior.get("trade_frequency_avg")) or 0.0
+        invalid_share = 0.0
+        abs_breakdown_total = sum(abs(float(v)) for v in reward_breakdown.values()) if reward_breakdown else 0.0
+        if abs_breakdown_total > 0:
+            invalid_share = abs(float(reward_breakdown.get("invalid_penalty", 0.0))) / abs_breakdown_total
+
+        evidence.append(
+            f"recent_action_ratio hold={hold_ratio:.1%}, buy={buy_ratio:.1%}, sell={sell_ratio:.1%}, trade_frequency={trade_frequency:.2f}%"
+        )
+        if reward_breakdown:
+            evidence.append(f"recent_reward_breakdown={json.dumps(reward_breakdown, ensure_ascii=False)}")
+        if metrics:
+            evidence.append(f"recent_metrics={json.dumps(metrics, ensure_ascii=False)}")
+
+        lr_actor = float(config.get("lr_actor", 0.0001))
+        lr_critic = float(config.get("lr_critic", 0.003))
+        k_epochs = int(config.get("K_epochs", 12))
+        entropy_coef = float(config.get("entropy_coef", 0.005))
+        entropy_coef_end = float(config.get("entropy_coef_end", 0.01))
+        alpha_exposure = float(config.get("default_alpha_benchmark_exposure", 0.5))
+        drawdown_weight = float(config.get("default_drawdown_weight", 0.4))
+        invalid_penalty = float(config.get("default_invalid_action_penalty", 0.0005))
+        invalid_scale = float(config.get("default_invalid_action_scale", 0.0045))
+        invalid_cap = float(config.get("default_invalid_action_cap", 0.005))
+
+        # Do not resume from a collapsed checkpoint: keep data/architecture, reset weights.
+        adjustments["resume_from"] = None
+        adjustments["use_mhv"] = False
+        plan.append("从当前数据和架构重新初始化权重，不继承已坍塌 checkpoint")
+
+        if "only_sell" in anomaly_types or (sell_ratio > 0.90 and buy_ratio < 0.05):
+            root_causes.append("empty_sell_noop_shortcut")
+            plan.append("空仓重复 SELL 说明模型在利用低回撤/低交易成本捷径，增强 alpha 缺席成本并保留很小的无效动作惩罚")
+            adjustments["default_alpha_benchmark_exposure"] = min(max(alpha_exposure, 0.35), 0.60)
+            adjustments["default_drawdown_weight"] = max(min(drawdown_weight * 0.85, 0.50), 0.25)
+            if invalid_share > 0.25:
+                root_causes.append("invalid_penalty_dominates_objective")
+                plan.append("invalid_penalty 占比过高，降低辅助惩罚，避免偏离收益/alpha 主目标")
+                adjustments["default_invalid_action_penalty"] = max(invalid_penalty * 0.5, 0.0001)
+                adjustments["default_invalid_action_scale"] = max(invalid_scale * 0.5, 0.0015)
+                adjustments["default_invalid_action_cap"] = max(invalid_cap * 0.5, 0.0015)
+            else:
+                adjustments["default_invalid_action_penalty"] = min(max(invalid_penalty, 0.0005), 0.001)
+                adjustments["default_invalid_action_scale"] = min(max(invalid_scale, 0.0045), 0.008)
+                adjustments["default_invalid_action_cap"] = min(max(invalid_cap, 0.005), 0.008)
+
+        if "only_buy" in anomaly_types or (buy_ratio > 0.90 and sell_ratio < 0.05):
+            root_causes.append("full_position_buy_hold_shortcut")
+            plan.append("满仓重复 BUY/买后不动说明风险约束弱或无效 BUY 成本太低，轻微加强回撤项和无效动作辅助惩罚")
+            adjustments["default_drawdown_weight"] = min(max(drawdown_weight * 1.15, 0.45), 0.65)
+            adjustments["default_invalid_action_penalty"] = min(max(invalid_penalty, 0.0005), 0.001)
+            adjustments["default_invalid_action_scale"] = min(max(invalid_scale, 0.0045), 0.008)
+            adjustments["default_invalid_action_cap"] = min(max(invalid_cap, 0.005), 0.008)
+
+        if "static_output" in anomaly_types or "always_hold" in anomaly_types or hold_ratio > 0.95:
+            root_causes.append("policy_entropy_collapse")
+            plan.append("输出接近静态动作，提高早期 entropy 并重启探索")
+            adjustments["entropy_coef"] = min(max(entropy_coef * 1.5, 0.01), 0.03)
+            adjustments["entropy_coef_end"] = min(max(entropy_coef_end, 0.01), 0.02)
+
+        approx_kl = safe_float(metrics.get("approx_kl"))
+        clip_fraction = safe_float(metrics.get("clip_fraction"))
+        explained_variance = safe_float(metrics.get("explained_variance"))
+        value_loss = safe_float(metrics.get("value_loss"))
+        if (approx_kl is not None and approx_kl > 0.05) or (clip_fraction is not None and clip_fraction > 0.35):
+            root_causes.append("ppo_update_too_aggressive")
+            plan.append("KL/clip_fraction 偏高，降低 actor 更新幅度和 K_epochs")
+            adjustments["lr_actor"] = max(lr_actor * 0.7, 1e-5)
+            adjustments["K_epochs"] = max(6, min(k_epochs, 8))
+        if explained_variance is not None and abs(explained_variance) < 0.01 and value_loss is not None and value_loss > 100:
+            root_causes.append("critic_target_not_explained")
+            plan.append("explained_variance 长期接近 0 且 value_loss 高，提高 critic 学习率上限内的拟合能力")
+            adjustments["lr_critic"] = min(max(lr_critic * 1.5, 0.0015), 0.006)
+
+        if not root_causes:
+            root_causes.append("confirmed_policy_collapse_unspecified")
+            plan.append("已确认策略坍塌但模式不明确，重置权重并提高探索，后续按新日志继续定位")
+            adjustments["entropy_coef"] = min(max(entropy_coef * 1.5, 0.01), 0.03)
+
+        return {
+            "confirmed_policy_collapse": True,
+            "root_causes": sorted(set(root_causes)),
+            "evidence": evidence,
+            "optimization_plan": plan,
+            "config_adjustments": adjustments,
+        }
+
+    behavior = summarize_portfolio_behavior(str(session_info.get("session_id")), window=50)
+    evidence.append(f"portfolio_recent_behavior={json.dumps(behavior, ensure_ascii=False)}")
+    weight_uncertainty = float(config.get("weight_uncertainty", 0.1))
+    weight_concentration = float(config.get("weight_concentration", 3.0))
+    if "concentration_collapse" in anomaly_types or "concentration_collapse" in stop_conditions:
+        root_causes.append("portfolio_concentration_shortcut")
+        plan.append("组合集中到少数资产，增加探索并加强集中度惩罚，而不是只重启")
+        adjustments["weight_uncertainty"] = min(max(weight_uncertainty * 1.5, 0.15), 0.5)
+        adjustments["weight_concentration"] = min(max(weight_concentration * 1.2, 3.5), 6.0)
+        adjustments["pretrained_model_path"] = None
+    else:
+        root_causes.append("portfolio_static_policy")
+        plan.append("组合输出接近静态，重置权重并提高探索噪声")
+        adjustments["weight_uncertainty"] = min(max(weight_uncertainty * 1.5, 0.15), 0.5)
+        adjustments["pretrained_model_path"] = None
+
+    return {
+        "confirmed_policy_collapse": True,
+        "root_causes": sorted(set(root_causes)),
+        "evidence": evidence,
+        "optimization_plan": plan,
+        "config_adjustments": adjustments,
+    }
+
+
 def collect_single_rl(session_filter: Optional[str] = None) -> List[Dict[str, Any]]:
     sessions: List[Dict[str, Any]] = []
     for path in iter_state_files(SINGLE_STATE_DIR):
@@ -285,6 +582,7 @@ def collect_single_rl(session_filter: Optional[str] = None) -> List[Dict[str, An
             "episode": episode,
             "total_episodes": total,
             "best_reward": state.get("best_reward"),
+            "pid": state.get("pid"),
             "config": config,
             "stock_code": stock_code,
             "stock_configs": stock_configs,
@@ -368,6 +666,7 @@ def collect_portfolio(session_filter: Optional[str] = None) -> List[Dict[str, An
             "episode": episode,
             "total_episodes": total,
             "best_reward": state.get("best_reward"),
+            "pid": state.get("pid"),
             "config": config,
             "stock_pool": stock_pool,
             "checkpoint": str(checkpoint) if checkpoint else None,
@@ -392,7 +691,7 @@ def collect_portfolio(session_filter: Optional[str] = None) -> List[Dict[str, An
                 if model is None:
                     info["backtest_error"] = "模型加载失败"
                 else:
-                    initial_cash = float(config.get("initial_cash") or state.get("initial_cash") or 1000000.0)
+                    initial_cash = float(config.get("initial_cash") or state.get("initial_cash") or 100000.0)
                     info["backtest"] = portfolio_monitor.run_quick_backtest(
                         model,
                         stock_codes,
@@ -438,7 +737,7 @@ DEFAULT_SINGLE_RESTART_CONFIG: Dict[str, Any] = {
     "use_gae": True,
     "normalize_advantage": True,
     "random_init": True,
-    "use_mhv": True,
+    "use_mhv": False,
 }
 
 DEFAULT_PORTFOLIO_RESTART_CONFIG: Dict[str, Any] = {
@@ -447,7 +746,7 @@ DEFAULT_PORTFOLIO_RESTART_CONFIG: Dict[str, Any] = {
         {"code": "518880", "dataset": "raw"},
         {"code": "513130", "dataset": "raw"},
     ],
-    "initial_cash": 1000000,
+    "initial_cash": 100000,
     "num_episodes": 1000,
     "num_steps_per_episode": 1000,
     "hidden_dim": 256,
@@ -543,7 +842,12 @@ def execute_restart(
     Returns:
         {"success": bool, "new_session_id": str|None, "error": str|None}
     """
-    result: Dict[str, Any] = {"success": False, "new_session_id": None, "error": None}
+    result: Dict[str, Any] = {
+        "success": False,
+        "new_session_id": None,
+        "error": None,
+        "cleanup_result": None,
+    }
 
     if not api_available:
         result["error"] = "API不可达，无法启动新训练"
@@ -569,6 +873,13 @@ def execute_restart(
         result["payload_used"] = payload
         if not new_sid:
             result["error"] = f"API未返回session_id: {response}"
+        else:
+            result["cleanup_result"] = cleanup_replaced_session(
+                dead_state.get("session_id"),
+                new_sid,
+                mode,
+                dead_state.get("pid"),
+            )
     except Exception as exc:
         result["error"] = f"启动新训练失败: {exc}"
         log(f"❌ {result['error']}")
@@ -586,7 +897,12 @@ def _build_single_restart_payload(
         "stock_configs", "stock_code", "episode_num", "lr_actor", "lr_critic",
         "K_epochs", "eps_clip", "gamma", "buffer_size", "mini_batch_size",
         "hidden_dim", "dropout", "architecture", "use_gae", "normalize_advantage",
-        "random_init", "use_mhv",
+        "random_init", "seq_length", "step_num", "update_num", "use_per",
+        "large_buffer_mode", "gae_lambda", "use_mhv", "reward_mode",
+        "default_alpha_benchmark_exposure", "default_drawdown_weight",
+        "default_invalid_action_penalty", "default_invalid_action_scale",
+        "default_invalid_action_cap", "entropy_coef", "entropy_coef_end",
+        "entropy_decay_steps",
     ]:
         if key in old_config and old_config[key] is not None:
             base[key] = old_config[key]
@@ -602,7 +918,10 @@ def _build_portfolio_restart_payload(
     base = dict(DEFAULT_PORTFOLIO_RESTART_CONFIG)
     for key in [
         "stock_pool", "initial_cash", "num_episodes", "num_steps_per_episode",
-        "hidden_dim", "dropout", "use_curriculum",
+        "hidden_dim", "dropout", "use_curriculum", "variable_context",
+        "min_stocks", "max_stocks", "max_stocks_upper_bound",
+        "execution_price_type", "weight_differential", "weight_concentration",
+        "weight_uncertainty", "uncertainty_threshold",
     ]:
         if key in old_config and old_config[key] is not None:
             base[key] = old_config[key]
@@ -746,6 +1065,12 @@ def diagnose(
     diagnosis["health_score"] = max(0, min(100, int(round(score))))
     diagnosis["stop_conditions"] = sorted(set(stop_conditions))
     diagnosis["warnings"] = warnings
+    diagnosis["root_cause_analysis"] = root_cause_adjustment_plan(
+        session_info,
+        diagnosis["stop_conditions"],
+        diagnosis.get("anomalies", []),
+        mode,
+    )
     return diagnosis
 
 
@@ -782,6 +1107,104 @@ def api_post(path: str, payload: Optional[Dict[str, Any]] = None) -> Any:
     return response.json()
 
 
+def api_delete(path: str) -> Any:
+    response = requests.delete(f"{API_BASE}{path}", timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+def is_pid_alive(pid: Any) -> bool:
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def wait_until_pid_exits(pid: Any, timeout_seconds: int) -> bool:
+    if not is_pid_alive(pid):
+        return True
+    deadline = time.time() + max(0, timeout_seconds)
+    while time.time() < deadline:
+        time.sleep(1)
+        if not is_pid_alive(pid):
+            return True
+    return not is_pid_alive(pid)
+
+
+def cleanup_replaced_session(
+    old_session_id: Any,
+    new_session_id: Any,
+    mode: str,
+    old_pid: Any = None,
+) -> Dict[str, Any]:
+    """Delete an old session only after its replacement is known and old PID is gone."""
+    old_sid = str(old_session_id or "").strip()
+    new_sid = str(new_session_id or "").strip()
+    result: Dict[str, Any] = {
+        "attempted": False,
+        "success": False,
+        "skipped": False,
+        "reason": None,
+        "old_session_id": old_sid or None,
+        "new_session_id": new_sid or None,
+        "old_pid": old_pid,
+        "old_pid_alive_after_wait": None,
+        "files": [],
+        "error": None,
+    }
+
+    if not old_sid:
+        result.update({"skipped": True, "reason": "缺少旧 session_id"})
+        return result
+    if not new_sid:
+        result.update({"skipped": True, "reason": "新 session 未启动成功"})
+        return result
+    if old_sid == new_sid:
+        result.update({"skipped": True, "reason": "新旧 session_id 相同，拒绝清理"})
+        return result
+
+    if old_pid is not None:
+        exited = wait_until_pid_exits(old_pid, REPLACED_SESSION_CLEANUP_WAIT_SECONDS)
+        result["old_pid_alive_after_wait"] = not exited
+        if not exited:
+            result.update({
+                "skipped": True,
+                "reason": f"旧进程 PID {old_pid} 仍存活，跳过删除以避免误清理",
+            })
+            return result
+
+    delete_path = (
+        f"/api/training/{old_sid}"
+        if mode == "single"
+        else f"/api/portfolio/training/{old_sid}"
+    )
+
+    result["attempted"] = True
+    try:
+        response = api_delete(delete_path)
+        result["success"] = True
+        if isinstance(response, dict):
+            files = response.get("files")
+            result["files"] = files if isinstance(files, list) else []
+            result["response"] = response
+        log(f"🧹 已清理旧 session: {old_sid} (mode={mode})")
+    except Exception as exc:
+        result["error"] = str(exc)
+        log(f"⚠️ 旧 session 清理失败 {old_sid}: {exc}")
+    return result
+
+
 def check_api_available() -> Tuple[bool, Optional[str]]:
     try:
         single_sessions = api_get("/api/training/sessions")
@@ -795,8 +1218,20 @@ def check_api_available() -> Tuple[bool, Optional[str]]:
         return False, str(exc)
 
 
-def adjust_single_config(config: Dict[str, Any], stop_conditions: List[str]) -> Dict[str, Any]:
+def adjust_single_config(
+    config: Dict[str, Any],
+    stop_conditions: List[str],
+    diagnosis: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     adjusted: Dict[str, Any] = {}
+    root_cause = (diagnosis or {}).get("root_cause_analysis")
+    confirmed_root_cause = False
+    if isinstance(root_cause, dict) and root_cause.get("confirmed_policy_collapse"):
+        confirmed_root_cause = True
+        root_adjustments = root_cause.get("config_adjustments")
+        if isinstance(root_adjustments, dict):
+            adjusted.update(root_adjustments)
+
     lr_actor = float(config.get("lr_actor", 0.0003))
     lr_critic = float(config.get("lr_critic", 0.003))
     k_epochs = int(config.get("K_epochs", 10))
@@ -805,28 +1240,42 @@ def adjust_single_config(config: Dict[str, Any], stop_conditions: List[str]) -> 
 
     if "no_convergence" in stop_conditions:
         # Critic 不收敛：加大 lr_critic，小幅降低 lr_actor
-        adjusted["lr_critic"] = min(lr_critic * 2.0, 0.01)
-        adjusted["lr_actor"] = max(lr_actor * 0.8, 1e-5)
+        adjusted.setdefault("lr_critic", min(lr_critic * 2.0, 0.01))
+        adjusted.setdefault("lr_actor", max(lr_actor * 0.8, 1e-5))
     if "overfitting" in stop_conditions:
         adjusted["dropout"] = min(dropout + 0.1, 0.5)
-    if "reward_instability" in stop_conditions:
+    if (
+        "reward_instability" in stop_conditions
+        and "K_epochs" not in adjusted
+        and not confirmed_root_cause
+    ):
         adjusted["K_epochs"] = min(k_epochs + 4, 20)
     if "huge_loss" in stop_conditions:
         adjusted["buffer_size"] = min(buffer_size * 2, 8192)
     if "reward_extreme" in stop_conditions:
         # reward 极端值：加大 lr_critic 帮助 Critic 追踪
-        adjusted["lr_critic"] = min(lr_critic * 3.0, 0.01)
+        adjusted.setdefault("lr_critic", min(lr_critic * 3.0, 0.01))
         adjusted["dropout"] = min(dropout + 0.05, 0.5)
 
     return adjusted
 
 
-def adjust_portfolio_config(config: Dict[str, Any], stop_conditions: List[str]) -> Dict[str, Any]:
+def adjust_portfolio_config(
+    config: Dict[str, Any],
+    stop_conditions: List[str],
+    diagnosis: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     adjusted: Dict[str, Any] = {}
+    root_cause = (diagnosis or {}).get("root_cause_analysis")
+    if isinstance(root_cause, dict) and root_cause.get("confirmed_policy_collapse"):
+        root_adjustments = root_cause.get("config_adjustments")
+        if isinstance(root_adjustments, dict):
+            adjusted.update(root_adjustments)
+
     weight_uncertainty = float(config.get("weight_uncertainty", 0.1))
     steps = int(config.get("num_steps_per_episode", config.get("step_num", 1000)))
 
-    if "concentration_collapse" in stop_conditions:
+    if "concentration_collapse" in stop_conditions and "weight_uncertainty" not in adjusted:
         adjusted["weight_uncertainty"] = min(weight_uncertainty * 2, 0.5)
     if "no_convergence" in stop_conditions:
         adjusted["num_steps_per_episode"] = min(steps + 200, 2000)
@@ -845,14 +1294,32 @@ def build_single_payload(session_info: Dict[str, Any], adjustments: Dict[str, An
         "lr_actor": float(config.get("lr_actor", 0.0001)),
         "lr_critic": float(config.get("lr_critic", 0.0001)),
         "K_epochs": int(config.get("K_epochs", 20)),
+        "eps_clip": float(config.get("eps_clip", 0.2)),
+        "gamma": float(config.get("gamma", 0.99)),
         "dropout": float(config.get("dropout", 0.2)),
         "hidden_dim": int(config.get("hidden_dim", 256)),
         "buffer_size": int(config.get("buffer_size", 2048)),
         "mini_batch_size": int(config.get("mini_batch_size", 64)),
         "episode_num": int(config.get("total_episodes") or session_info.get("total_episodes") or config.get("episode_num") or 1),
         "step_num": int(config.get("step_num", 6000)),
+        "seq_length": int(config.get("seq_length", 10)),
+        "update_num": int(config.get("update_num", 100)),
+        "random_init": bool(config.get("random_init", True)),
+        "large_buffer_mode": bool(config.get("large_buffer_mode", False)),
+        "use_gae": bool(config.get("use_gae", True)),
+        "gae_lambda": float(config.get("gae_lambda", 0.95)),
+        "normalize_advantage": bool(config.get("normalize_advantage", True)),
+        "use_mhv": bool(config.get("use_mhv", False)),
         "architecture": str(config.get("architecture", "itransformer")),
         "reward_mode": str(config.get("reward_mode", "default")),
+        "default_alpha_benchmark_exposure": float(config.get("default_alpha_benchmark_exposure", 0.5)),
+        "default_drawdown_weight": float(config.get("default_drawdown_weight", 0.4)),
+        "default_invalid_action_penalty": float(config.get("default_invalid_action_penalty", 0.0005)),
+        "default_invalid_action_scale": float(config.get("default_invalid_action_scale", 0.0045)),
+        "default_invalid_action_cap": float(config.get("default_invalid_action_cap", 0.005)),
+        "entropy_coef": float(config.get("entropy_coef", 0.005)),
+        "entropy_coef_end": float(config.get("entropy_coef_end", 0.01)),
+        "entropy_decay_steps": int(config.get("entropy_decay_steps", 500000)),
         "resume_from": session_info.get("checkpoint"),
         "stock_code": stock_code,
         "stock_configs": stock_configs,
@@ -868,9 +1335,15 @@ def build_portfolio_payload(session_info: Dict[str, Any], adjustments: Dict[str,
         "stock_pool": stock_pool,
         "num_episodes": int(session_info.get("total_episodes") or config.get("num_episodes") or 1000),
         "num_steps_per_episode": int(config.get("num_steps_per_episode", 1000)),
-        "initial_cash": float(config.get("initial_cash", 1000000.0)),
+        "initial_cash": float(config.get("initial_cash", 100000.0)),
+        "min_stocks": int(config.get("min_stocks", 0)),
+        "max_stocks": int(config.get("max_stocks", 0)),
+        "max_stocks_upper_bound": int(config.get("max_stocks_upper_bound", 64)),
+        "execution_price_type": str(config.get("execution_price_type", "next_open")),
         "use_curriculum": bool(config.get("use_curriculum", True)),
         "variable_context": bool(config.get("variable_context", False)),
+        "weight_differential": float(config.get("weight_differential", 1.5)),
+        "weight_concentration": float(config.get("weight_concentration", 3.0)),
         "weight_uncertainty": float(config.get("weight_uncertainty", 0.1)),
         "uncertainty_threshold": float(config.get("uncertainty_threshold", 0.5)),
         "pretrained_model_path": session_info.get("checkpoint"),
@@ -890,6 +1363,7 @@ def execute_action(
     result = {
         "stop_success": None,
         "start_success": None,
+        "cleanup_result": None,
         "error": None,
         "response": None,
     }
@@ -907,17 +1381,18 @@ def execute_action(
     stop_conditions = list(diagnosis.get("stop_conditions", []))
 
     if mode == "single":
-        adjustments = adjust_single_config(config, stop_conditions)
+        adjustments = adjust_single_config(config, stop_conditions, diagnosis)
         payload = build_single_payload(session_info, adjustments)
         stop_path = f"/api/training/{sid}/stop"
         start_path = "/api/training/start"
     else:
-        adjustments = adjust_portfolio_config(config, stop_conditions)
+        adjustments = adjust_portfolio_config(config, stop_conditions, diagnosis)
         payload = build_portfolio_payload(session_info, adjustments)
         stop_path = f"/api/portfolio/training/{sid}/stop"
         start_path = "/api/portfolio/training/start"
 
     result["adjustments"] = adjustments
+    result["root_cause_analysis"] = diagnosis.get("root_cause_analysis")
     try:
         log(f"🛑 停止旧 session: {sid}")
         api_post(stop_path)
@@ -937,6 +1412,13 @@ def execute_action(
         result["response"] = response
         if not new_sid:
             result["error"] = "启动 API 未返回 session_id"
+        else:
+            result["cleanup_result"] = cleanup_replaced_session(
+                sid,
+                new_sid,
+                mode,
+                session_info.get("pid"),
+            )
     except Exception as exc:
         result["start_success"] = False
         result["error"] = f"启动新 session 失败: {exc}"
@@ -990,6 +1472,11 @@ def snapshot_config(session_info: Dict[str, Any], mode: str) -> Dict[str, Any]:
         snap["reward_scales"] = {
             "return_scale": config.get("default_return_scale"),
             "diff_scale": config.get("default_diff_scale"),
+            "alpha_benchmark_exposure": config.get("default_alpha_benchmark_exposure"),
+            "drawdown_weight": config.get("default_drawdown_weight"),
+            "invalid_action_penalty": config.get("default_invalid_action_penalty"),
+            "invalid_action_scale": config.get("default_invalid_action_scale"),
+            "invalid_action_cap": config.get("default_invalid_action_cap"),
             "risk_free_rate": config.get("default_risk_free_rate_annual"),
         }
         snap["inaction_penalty"] = {
@@ -1099,6 +1586,7 @@ def generate_narrative(
     protected = diagnosis.get("protected", False)
     adjustments = api_results.get("adjustments") if isinstance(api_results, dict) else {}
     backtest_summary = snapshot_backtest_summary(session_info.get("backtest"), mode)
+    root_cause = diagnosis.get("root_cause_analysis")
     mode_label = "Portfolio" if mode == "portfolio" else "单股RL"
     sid = str(session_info.get("session_id", "?"))[:12]
     new_sid = api_results.get("new_session_id") if isinstance(api_results, dict) else None
@@ -1182,6 +1670,13 @@ def generate_narrative(
 
     # --- Hypothesis (why we think this change will help) ---
     hyp_parts: List[str] = []
+    if isinstance(root_cause, dict) and root_cause.get("confirmed_policy_collapse"):
+        causes = root_cause.get("root_causes") or []
+        plan = root_cause.get("optimization_plan") or []
+        if causes:
+            hyp_parts.append("根因: " + ", ".join(str(c) for c in causes))
+        if plan:
+            hyp_parts.append("优化: " + "；".join(str(item) for item in plan[:3]))
     if "no_convergence" in stops:
         hyp_parts.append("降低学习率以减缓更新步伐，避免在 reward landscape 中震荡")
     if "concentration_collapse" in stops:
@@ -1245,6 +1740,7 @@ def build_iteration(
         "diagnosis": {
             "stop_conditions": diagnosis.get("stop_conditions", []),
             "warnings": diagnosis.get("warnings", []),
+            "root_cause_analysis": diagnosis.get("root_cause_analysis"),
         },
         "action": action,
         "adjustments": adjustments or {},
@@ -1260,7 +1756,9 @@ def build_iteration(
         "api_results": {
             "stop_success": api_results.get("stop_success") if isinstance(api_results, dict) else None,
             "start_success": api_results.get("start_success") if isinstance(api_results, dict) else None,
+            "cleanup_result": api_results.get("cleanup_result") if isinstance(api_results, dict) else None,
             "error": api_results.get("error") if isinstance(api_results, dict) else None,
+            "root_cause_analysis": api_results.get("root_cause_analysis") if isinstance(api_results, dict) else None,
         },
     }
 
@@ -1283,15 +1781,32 @@ def render_session_line(iteration: Dict[str, Any], mode_label: str) -> str:
     problems = narrative.get("problems") or []
     changes = narrative.get("changes") or []
     cross = narrative.get("cross_session_note", "")
+    root_cause = iteration.get("diagnosis", {}).get("root_cause_analysis") or {}
     parts = [base]
     if problems:
         parts.append(f"  📋 问题: {'; '.join(problems)}")
+    if isinstance(root_cause, dict) and root_cause.get("confirmed_policy_collapse"):
+        causes = root_cause.get("root_causes") or []
+        evidence = root_cause.get("evidence") or []
+        if causes:
+            parts.append(f"  🧠 根因: {', '.join(str(c) for c in causes)}")
+        if evidence:
+            parts.append(f"  🔎 证据: {'; '.join(str(item) for item in evidence[:2])}")
     if changes:
         parts.append(f"  🔧 调整: {'; '.join(changes)}")
     if hypothesis and hypothesis != "无":
         parts.append(f"  💡 假设: {hypothesis}")
     if cross and cross != "首次迭代，无历史对比":
         parts.append(f"  📊 {cross}")
+    cleanup_result = iteration.get("api_results", {}).get("cleanup_result")
+    if isinstance(cleanup_result, dict):
+        if cleanup_result.get("success"):
+            removed_count = len(cleanup_result.get("files") or [])
+            parts.append(f"  🧹 已清理旧 session，删除 {removed_count} 个文件/目录")
+        elif cleanup_result.get("skipped"):
+            parts.append(f"  🧹 旧 session 未清理: {cleanup_result.get('reason')}")
+        elif cleanup_result.get("error"):
+            parts.append(f"  🧹 旧 session 清理失败: {cleanup_result.get('error')}")
     return "\n".join(parts)
 
 
@@ -1378,6 +1893,18 @@ def run(args: argparse.Namespace) -> int:
                         recovery_log.append(
                             f"  ✅ 已启动新单股训练: {restart_result['new_session_id']}"
                         )
+                        cleanup_result = restart_result.get("cleanup_result")
+                        if isinstance(cleanup_result, dict):
+                            if cleanup_result.get("success"):
+                                recovery_log.append("  🧹 已清理被替换的旧单股 session")
+                            elif cleanup_result.get("skipped"):
+                                recovery_log.append(
+                                    f"  🧹 旧单股 session 未清理: {cleanup_result.get('reason')}"
+                                )
+                            elif cleanup_result.get("error"):
+                                recovery_log.append(
+                                    f"  🧹 旧单股 session 清理失败: {cleanup_result.get('error')}"
+                                )
                         # Re-collect to include the new session
                         single_sessions = collect_single_rl(args.session_id)
                     else:
@@ -1399,6 +1926,18 @@ def run(args: argparse.Namespace) -> int:
                         recovery_log.append(
                             f"  ✅ 已启动新Portfolio训练: {restart_result['new_session_id']}"
                         )
+                        cleanup_result = restart_result.get("cleanup_result")
+                        if isinstance(cleanup_result, dict):
+                            if cleanup_result.get("success"):
+                                recovery_log.append("  🧹 已清理被替换的旧 Portfolio session")
+                            elif cleanup_result.get("skipped"):
+                                recovery_log.append(
+                                    f"  🧹 旧 Portfolio session 未清理: {cleanup_result.get('reason')}"
+                                )
+                            elif cleanup_result.get("error"):
+                                recovery_log.append(
+                                    f"  🧹 旧 Portfolio session 清理失败: {cleanup_result.get('error')}"
+                                )
                         portfolio_sessions = collect_portfolio(args.session_id)
                     else:
                         recovery_log.append(

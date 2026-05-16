@@ -203,6 +203,7 @@
                   <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
                     <span>{{ preset.name }}</span>
                     <el-button
+                      v-if="!preset.builtin"
                       text
                       type="danger"
                       size="small"
@@ -405,18 +406,62 @@
           <el-form-item label="股票代码">
             <el-select
               v-model="config.stock_code"
-              placeholder="选择股票"
+              placeholder="输入代码/名称搜索"
+              filterable
+              clearable
+              :filter-method="filterStockOptions"
               style="width: 100%"
-              @change="() => loadKlineData()"
+              @visible-change="onStockSelectVisibleChange"
+              @change="onStockChange"
             >
               <el-option
-                v-for="stock in localStocks"
+                v-for="stock in displayedStockOptions"
                 :key="stock.code"
                 :label="stock.name ? `${stock.code} - ${stock.name}` : stock.code"
                 :value="stock.code"
               />
             </el-select>
           </el-form-item>
+
+          <template v-if="config.agent_type === 'ppo'">
+            <el-form-item label="Rule策略">
+              <el-select
+                v-model="ruleCompareConfig.templateId"
+                placeholder="选择对比策略"
+                filterable
+                :loading="ruleTemplatesLoading"
+                style="width: 100%"
+                @visible-change="visible => visible && getRuleTemplates()"
+                @change="onRuleTemplateChange"
+              >
+                <el-option
+                  v-for="template in ruleTemplates"
+                  :key="template.template_id"
+                  :label="template.name || template.template_id"
+                  :value="template.template_id"
+                />
+              </el-select>
+            </el-form-item>
+
+            <el-form-item label="参数预设">
+              <el-select
+                v-model="ruleCompareConfig.presetId"
+                placeholder="选择对比参数"
+                filterable
+                clearable
+                :disabled="!selectedRuleTemplate"
+                style="width: 100%"
+                @change="onRulePresetChange"
+              >
+                <el-option
+                  v-for="preset in ruleComparisonPresets"
+                  :key="preset.id || preset.name"
+                  :label="formatRulePresetLabel(preset)"
+                  :value="preset.id"
+                />
+              </el-select>
+            </el-form-item>
+          </template>
 
           <!-- 数据集选择器已移除 - 统一使用 raw 数据 -->
           <el-form-item label="数据集">
@@ -520,6 +565,19 @@
           <el-icon><VideoPlay /></el-icon>
           开始回测
         </el-button>
+        <el-button
+          type="success"
+          plain
+          @click="runMultiRangeBacktest"
+          :loading="multiBacktestRunning"
+          :disabled="!canRunMultiBacktest"
+          style="width: 100%; margin-top: 10px; margin-left: 0;"
+        >
+          多区间回测
+        </el-button>
+        <div class="multi-range-hint" v-if="multiBacktestWindows.length">
+          将当前范围拆分为 {{ multiBacktestWindows.length }} 个自然年区间综合评估
+        </div>
       </div>
 
       <!-- Metrics -->
@@ -592,6 +650,189 @@
           </div>
         </div>
       </div>
+
+      <div v-if="backtestResult" class="card rl-rule-compare-card" style="grid-column: span 2;">
+        <div class="card-header">
+          <h3>RL vs Rule 对比</h3>
+          <div class="header-controls">
+            <el-tag v-if="ruleComparison?.ruleName" type="info" effect="plain">
+              {{ ruleComparison.ruleName }}
+            </el-tag>
+            <el-button
+              type="primary"
+              size="small"
+              :loading="ruleComparisonLoading"
+              :disabled="!canRunRuleComparison"
+              @click="runRuleComparison"
+            >
+              运行对比
+            </el-button>
+          </div>
+        </div>
+
+        <el-alert
+          v-if="ruleComparisonError"
+          :title="ruleComparisonError"
+          type="warning"
+          show-icon
+          :closable="false"
+          style="margin-bottom: 12px;"
+        />
+
+        <div class="rule-compare-controls">
+          <el-select
+            v-model="ruleCompareConfig.templateId"
+            placeholder="选择Rule策略"
+            filterable
+            :loading="ruleTemplatesLoading"
+            style="width: 260px;"
+            @change="onRuleTemplateChange"
+          >
+            <el-option
+              v-for="template in ruleTemplates"
+              :key="template.template_id"
+              :label="template.name || template.template_id"
+              :value="template.template_id"
+            />
+          </el-select>
+          <el-select
+            v-model="ruleCompareConfig.presetId"
+            placeholder="选择参数预设"
+            filterable
+            clearable
+            :disabled="!selectedRuleTemplate"
+            style="width: 300px;"
+            @change="onRulePresetChange"
+          >
+            <el-option
+              v-for="preset in ruleComparisonPresets"
+              :key="preset.id || preset.name"
+              :label="formatRulePresetLabel(preset)"
+              :value="preset.id"
+            />
+          </el-select>
+        </div>
+
+        <div v-if="!ruleComparison" class="compare-empty">
+          使用当前回测区间，对比 PPO/RL 策略和上方选择的规则策略。
+        </div>
+
+        <template v-else>
+          <div class="comparison-table">
+            <div class="comparison-row comparison-head">
+              <span>指标</span>
+              <span>RL 策略</span>
+              <span>Rule 策略</span>
+              <span>差值</span>
+            </div>
+            <div
+              v-for="row in comparisonRows"
+              :key="row.key"
+              class="comparison-row"
+            >
+              <span>{{ row.label }}</span>
+              <span :class="row.rlClass">{{ row.rl }}</span>
+              <span :class="row.ruleClass">{{ row.rule }}</span>
+              <span :class="row.deltaClass">{{ row.delta }}</span>
+            </div>
+          </div>
+
+          <div class="chart-container comparison-chart">
+            <v-chart :option="comparisonChartOption" autoresize />
+          </div>
+        </template>
+      </div>
+
+      <div v-if="multiBacktestRunning || multiBacktestResults.length || multiBacktestError" class="card multi-backtest-card" style="grid-column: span 2;">
+        <div class="card-header">
+          <h3>多区间回测结果</h3>
+          <el-tag v-if="multiBacktestResults.length" type="info" effect="plain">
+            {{ multiBacktestResults.length }}/{{ multiBacktestProgress.total || multiBacktestWindows.length }} 个区间
+          </el-tag>
+        </div>
+
+        <el-alert
+          v-if="multiBacktestRunning"
+          :title="`正在运行 ${multiBacktestProgress.label || '多区间回测'} (${multiBacktestProgress.current}/${multiBacktestProgress.total})`"
+          type="info"
+          show-icon
+          :closable="false"
+          style="margin-bottom: 12px;"
+        />
+        <el-alert
+          v-if="multiBacktestError"
+          :title="multiBacktestError"
+          type="warning"
+          show-icon
+          :closable="false"
+          style="margin-bottom: 12px;"
+        />
+
+        <div v-if="multiBacktestSummary" class="multi-summary-grid">
+          <div class="stat-card">
+            <div class="stat-value">{{ multiBacktestSummary.totalWindows }}</div>
+            <div class="stat-label">有效区间</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value" :class="metricClass(multiBacktestSummary.avgRlReturn)">
+              {{ formatPercentValue(multiBacktestSummary.avgRlReturn) }}
+            </div>
+            <div class="stat-label">RL平均收益</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value" :class="metricClass(multiBacktestSummary.avgRuleReturn)">
+              {{ formatPercentValue(multiBacktestSummary.avgRuleReturn) }}
+            </div>
+            <div class="stat-label">Rule平均收益</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">{{ multiBacktestSummary.rlWins }} / {{ multiBacktestSummary.ruleWins }}</div>
+            <div class="stat-label">RL/Rule胜出</div>
+          </div>
+        </div>
+
+        <el-table
+          :data="multiBacktestRows"
+          size="small"
+          stripe
+          class="multi-result-table"
+          empty-text="暂无多区间回测结果"
+        >
+          <el-table-column prop="label" label="时间段" min-width="160" />
+          <el-table-column label="RL收益" width="100">
+            <template #default="{ row }">
+              <span :class="metricClass(row.rlReturn)">{{ formatPercentValue(row.rlReturn) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="Rule收益" width="100">
+            <template #default="{ row }">
+              <span :class="metricClass(row.ruleReturn)">{{ formatPercentValue(row.ruleReturn) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="Buy&Hold" width="100">
+            <template #default="{ row }">
+              <span :class="metricClass(row.buyHoldReturn)">{{ formatPercentValue(row.buyHoldReturn) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="RL回撤" width="100">
+            <template #default="{ row }">{{ formatPercentValue(row.rlDrawdown) }}</template>
+          </el-table-column>
+          <el-table-column label="Rule回撤" width="100">
+            <template #default="{ row }">{{ formatPercentValue(row.ruleDrawdown) }}</template>
+          </el-table-column>
+          <el-table-column label="交易次数" width="110">
+            <template #default="{ row }">{{ row.rlTradeCount }} / {{ row.ruleTradeCount }}</template>
+          </el-table-column>
+          <el-table-column prop="winner" label="结论" width="110">
+            <template #default="{ row }">
+              <el-tag :type="row.winner === 'RL' ? 'primary' : row.winner === 'Rule' ? 'success' : 'info'" size="small">
+                {{ row.winner }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="sessionId" label="Session" min-width="130" show-overflow-tooltip />
+        </el-table>
+      </div>
     </div>
 
     <!-- K-Line Chart with Range Selection -->
@@ -648,32 +889,135 @@
     <!-- Backtest Results on K-Line -->
     <div v-if="backtestResult" class="card" style="margin-top: 24px;">
       <div class="card-header">
-        <h3>回测K线图 + 交易信号</h3>
+        <h3>策略决策对比</h3>
       </div>
-      <!-- Position Status Panel -->
-      <div class="position-status-panel">
-        <div class="status-item">
-          <span class="label">当前持仓</span>
-          <span class="value highlight-blue">{{ currentPosition.stock_owned?.toLocaleString() }}</span>
-          <span class="unit">股</span>
-        </div>
-        <div class="status-item">
-          <span class="label">可用现金</span>
-          <span class="value highlight-green">¥{{ currentPosition.balance?.toLocaleString() }}</span>
-        </div>
-        <div class="status-item">
-          <span class="label">总资产</span>
-          <span class="value">¥{{ currentPosition.asset?.toLocaleString() }}</span>
-        </div>
-      </div>
-      <div class="chart-container" style="height: 500px;">
-        <v-chart
-          ref="backtestChartRef"
-          :option="backtestChartOption"
-          autoresize
-          @click="onBacktestChartClick"
-        />
-      </div>
+      <el-tabs v-model="decisionTab" class="decision-tabs">
+        <el-tab-pane label="RL决策" name="rl">
+          <!-- Position Status Panel -->
+          <div class="position-status-panel">
+            <div class="status-item">
+              <span class="label">当前持仓</span>
+              <span class="value highlight-blue">{{ currentPosition.stock_owned?.toLocaleString() }}</span>
+              <span class="unit">股</span>
+            </div>
+            <div class="status-item">
+              <span class="label">可用现金</span>
+              <span class="value highlight-green">¥{{ currentPosition.balance?.toLocaleString() }}</span>
+            </div>
+            <div class="status-item">
+              <span class="label">总资产</span>
+              <span class="value">¥{{ currentPosition.asset?.toLocaleString() }}</span>
+            </div>
+          </div>
+          <div class="chart-container" style="height: 500px;">
+            <v-chart
+              ref="backtestChartRef"
+              :option="backtestChartOption"
+              autoresize
+              @click="onBacktestChartClick"
+            />
+          </div>
+          <div class="decision-table-block">
+            <div class="decision-table-title">RL 实际成交</div>
+            <el-table :data="rlDecisionRows" size="small" stripe empty-text="该区间无实际成交">
+              <el-table-column prop="date" label="日期" width="120" />
+              <el-table-column label="动作" width="90">
+                <template #default="{ row }">
+                  <el-tag :type="row.action_type === 'buy' ? 'success' : 'danger'" size="small">
+                    {{ formatActionLabel(row.action_type) }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column prop="price" label="价格" width="100">
+                <template #default="{ row }">{{ formatDecisionPrice(row.price) }}</template>
+              </el-table-column>
+              <el-table-column prop="trade_shares" label="股数" width="100" />
+              <el-table-column prop="stock_owned" label="成交后持仓" width="120" />
+              <el-table-column prop="balance" label="现金" width="130">
+                <template #default="{ row }">{{ formatDecisionMoney(row.balance) }}</template>
+              </el-table-column>
+              <el-table-column prop="asset" label="总资产" width="130">
+                <template #default="{ row }">{{ formatDecisionMoney(row.asset) }}</template>
+              </el-table-column>
+              <el-table-column prop="action" label="动作值" min-width="90">
+                <template #default="{ row }">{{ formatPlainNumber(row.action, 3) }}</template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane label="Rule决策" name="rule">
+          <div v-if="!ruleComparison" class="compare-empty">
+            Rule 对比完成后会显示规则策略成交和非 HOLD 信号。当前会在 RL 回测完成后自动运行对比，也可以在上方点击“运行对比”。
+          </div>
+          <template v-else>
+            <div class="position-status-panel rule-status-panel">
+              <div class="status-item">
+                <span class="label">Rule策略</span>
+                <span class="value">{{ ruleComparison.ruleName }}</span>
+              </div>
+              <div class="status-item">
+                <span class="label">交易次数</span>
+                <span class="value highlight-blue">{{ ruleTradeRows.length }}</span>
+              </div>
+              <div class="status-item">
+                <span class="label">最终资产</span>
+                <span class="value highlight-green">{{ formatDecisionMoney(ruleComparison.ruleResult?.metrics?.final_value) }}</span>
+              </div>
+            </div>
+
+            <div class="decision-table-block">
+              <div class="decision-table-title">Rule 实际成交</div>
+              <el-table :data="ruleTradeRows" size="small" stripe empty-text="该区间无实际成交">
+                <el-table-column prop="trade_id" label="#" width="70" align="center" />
+                <el-table-column prop="buy_date" label="买入日" width="120" />
+                <el-table-column prop="buy_price" label="买入价" width="100">
+                  <template #default="{ row }">{{ formatDecisionPrice(row.buy_price) }}</template>
+                </el-table-column>
+                <el-table-column prop="sell_date" label="卖出日" width="120">
+                  <template #default="{ row }">{{ row.sell_date || '持有中' }}</template>
+                </el-table-column>
+                <el-table-column prop="sell_price" label="卖出价" width="100">
+                  <template #default="{ row }">{{ formatDecisionPrice(row.sell_price) }}</template>
+                </el-table-column>
+                <el-table-column prop="shares" label="股数" width="100" />
+                <el-table-column prop="holding_days" label="持仓天数" width="100">
+                  <template #default="{ row }">{{ row.holding_days ?? '-' }}</template>
+                </el-table-column>
+                <el-table-column prop="pnl" label="盈亏" width="120">
+                  <template #default="{ row }">
+                    <span :class="Number(row.pnl || 0) >= 0 ? 'positive-text' : 'negative-text'">
+                      {{ row.pnl == null ? '-' : formatDecisionMoney(row.pnl) }}
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="return_pct" label="收益率" width="100">
+                  <template #default="{ row }">{{ row.return_pct == null ? '-' : `${Number(row.return_pct).toFixed(2)}%` }}</template>
+                </el-table-column>
+                <el-table-column prop="status" label="状态" width="90" />
+              </el-table>
+            </div>
+
+            <div class="decision-table-block">
+              <div class="decision-table-title">Rule 非 HOLD 信号</div>
+              <el-table :data="ruleSignalRows" size="small" stripe empty-text="该区间无买卖信号">
+                <el-table-column prop="date" label="日期" width="120" />
+                <el-table-column label="信号" width="90">
+                  <template #default="{ row }">
+                    <el-tag :type="row.signal === 'BUY' ? 'success' : 'danger'" size="small">
+                      {{ row.signal === 'BUY' ? '买入' : '卖出' }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="price" label="信号价" width="100">
+                  <template #default="{ row }">{{ formatDecisionPrice(row.price) }}</template>
+                </el-table-column>
+                <el-table-column prop="reason" label="规则原因" min-width="260" show-overflow-tooltip />
+              </el-table>
+            </div>
+          </template>
+        </el-tab-pane>
+      </el-tabs>
     </div>
 
     <!-- Asset Curve -->
@@ -997,7 +1341,7 @@ import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { VideoPlay, TrendCharts, Loading, InfoFilled, Edit, Plus, ArrowDown, Bottom, Clock, DocumentCopy, FolderAdd, Delete, Warning } from '@element-plus/icons-vue'
-import { backtestApi, modelsApi, dataApi, llmApi, createBacktestSSE } from '../api/index'
+import { backtestApi, modelsApi, dataApi, llmApi, ruleBacktestApi, createBacktestSSE } from '../api/index'
 import LlmProfileDialog from '../components/LlmProfileDialog.vue'
 
 const route = useRoute()
@@ -1028,6 +1372,8 @@ const config = ref({
 // Data
 const models = ref([])
 const localStocks = ref([])
+const stockSearchKeyword = ref('')
+const MAX_STOCK_OPTIONS = 120
 const loadingModels = ref(false)
 const klineData = ref([])
 const loadingKline = ref(false)
@@ -1061,6 +1407,15 @@ const availableMAs = [
 // Backtest
 const running = ref(false)
 const backtestResult = ref(null)
+const ruleComparison = ref(null)
+const ruleComparisonLoading = ref(false)
+const ruleComparisonError = ref('')
+const ruleTemplateCache = ref(null)
+const ruleTemplatesLoading = ref(false)
+const ruleCompareConfig = ref({
+  templateId: 'pid_ma_control',
+  presetId: 'cosco_601919_defensive_trend_plus'
+})
 
 // LLM Profiles
 const llmProfiles = ref([])
@@ -1074,6 +1429,22 @@ let llmProfilesLoadingTask = null
 const backtestPresets = ref([])
 const selectedPresetId = ref('')
 const PRESETS_STORAGE_KEY = 'backtest_presets'
+const BUILTIN_BACKTEST_PRESETS = [
+  {
+    id: 'builtin_cosco_601919_rl_rule_compare',
+    name: '中远海控RL vs Rule全周期对比',
+    stock_code: '601919',
+    start_date: 'earliest',
+    end_date: 'latest',
+    initial_balance: 10000,
+    initial_stock_owned: 0,
+    seq_length: 60,
+    agent_type: 'ppo',
+    rule_template_id: 'pid_ma_control',
+    rule_preset_id: 'cosco_601919_defensive_trend_plus',
+    builtin: true
+  }
+]
 
   // Progress tracking
   const showProgressDialog = ref(false)
@@ -1120,6 +1491,80 @@ const llmRunningBacktests = computed(() =>
 )
 const runningCollapseActive = ref(['ppo', 'llm'])  // Default: both expanded
 
+const isRlBacktestResult = computed(() => {
+  const agentType = backtestResult.value?.agent_type || backtestResult.value?.config?.agent_type || config.value.agent_type
+  return agentType !== 'llm'
+})
+
+const canRunRuleComparison = computed(() => (
+  !!backtestResult.value &&
+  isRlBacktestResult.value &&
+  !running.value &&
+  !ruleComparisonLoading.value
+))
+
+const multiBacktestRunning = ref(false)
+const multiBacktestResults = ref([])
+const multiBacktestError = ref('')
+const multiBacktestProgress = ref({
+  current: 0,
+  total: 0,
+  label: ''
+})
+const MULTI_BACKTEST_POLL_INTERVAL_MS = 1000
+const MULTI_BACKTEST_MIN_TIMEOUT_MS = 15 * 60 * 1000
+
+const canRunMultiBacktest = computed(() => (
+  canRunBacktest.value &&
+  config.value.agent_type === 'ppo' &&
+  !running.value &&
+  !multiBacktestRunning.value &&
+  multiBacktestWindows.value.length > 0
+))
+
+const findDefaultPpoModel = () => (
+  models.value.find(model => String(model.path || '').includes('/training_state/') || String(model.path || '').includes('training_state/')) ||
+  models.value.find(model => String(model.name || '').includes('Checkpoint')) ||
+  models.value[0] ||
+  null
+)
+
+const ensurePpoModelSelected = () => {
+  if (config.value.agent_type !== 'ppo' || config.value.model_path) return
+  const defaultModel = findDefaultPpoModel()
+  if (defaultModel?.path) {
+    config.value.model_path = defaultModel.path
+  }
+}
+
+const filteredLocalStocks = computed(() => {
+  const keyword = stockSearchKeyword.value.trim().toLowerCase()
+  if (!keyword) return localStocks.value
+  return localStocks.value.filter(stock => {
+    const code = String(stock.code || '').toLowerCase()
+    const name = String(stock.name || '').toLowerCase()
+    return code.includes(keyword) || name.includes(keyword)
+  })
+})
+
+const displayedStockOptions = computed(() => {
+  const limited = filteredLocalStocks.value.slice(0, MAX_STOCK_OPTIONS)
+  const selectedCode = config.value.stock_code
+  if (!selectedCode || limited.some(stock => stock.code === selectedCode)) {
+    return limited
+  }
+  const selected = localStocks.value.find(stock => stock.code === selectedCode)
+  return selected ? [selected, ...limited.slice(0, MAX_STOCK_OPTIONS - 1)] : limited
+})
+
+const ruleTemplates = computed(() => ruleTemplateCache.value || [])
+
+const selectedRuleTemplate = computed(() =>
+  ruleTemplates.value.find(item => item.template_id === ruleCompareConfig.value.templateId) || null
+)
+
+const ruleComparisonPresets = computed(() => selectedRuleTemplate.value?.param_presets || [])
+
 // History backtests
 const backtestHistory = ref([])
 const loadingHistory = ref(false)
@@ -1137,6 +1582,7 @@ const actionDetailDialogVisible = ref(false)
 const actionDetailLoading = ref(false)
 const selectedActionDetail = ref(null)
 const selectedActionDate = ref('')
+const decisionTab = ref('rl')
 
 const INITIAL_DEBUG_STEP_WINDOW = 200
 const INITIAL_CHART_STEP_LIMIT = 500
@@ -1154,6 +1600,30 @@ const visibleStepLogs = computed(() => {
   return stepLogs.value.slice(-debugVisibleStepLimit.value)
 })
 const hiddenStepLogCount = computed(() => Math.max(0, stepLogs.value.length - visibleStepLogs.value.length))
+
+const rlDecisionRows = computed(() => (
+  (backtestResult.value?.results || [])
+    .filter(row => ['buy', 'sell'].includes(row?.action_type) && Number(row?.trade_shares || 0) > 0)
+    .map(row => ({
+      ...row,
+      price: row.action_type === 'buy'
+        ? (row.open ?? row.close)
+        : (row.open ?? row.close)
+    }))
+))
+
+const ruleTradeRows = computed(() => ruleComparison.value?.ruleResult?.trades || [])
+const ruleSignalRows = computed(() => (
+  (ruleComparison.value?.ruleResult?.signals || []).filter(row => row?.signal && row.signal !== 'HOLD')
+))
+
+watch(
+  () => backtestResult.value?.session_id || currentSessionId.value,
+  () => {
+    ruleComparison.value = null
+    ruleComparisonError.value = ''
+  }
+)
 
 const klineCache = new Map()
 const backtestStepSet = new Set()
@@ -1716,6 +2186,103 @@ const canRunBacktest = computed(() => {
   }
 })
 
+const getKlineDates = () => klineData.value.map(row => row?.date).filter(Boolean)
+
+const findDateIndex = (dates, target, mode = 'start') => {
+  if (!dates.length || !target) return -1
+  if (mode === 'end') {
+    for (let i = dates.length - 1; i >= 0; i--) {
+      if (dates[i] <= target) return i
+    }
+    return -1
+  }
+  return dates.findIndex(date => date >= target)
+}
+
+const resolvePresetDateRange = (preset) => {
+  const dates = getKlineDates()
+  const firstDate = dates[0] || ''
+  const lastDate = dates[dates.length - 1] || ''
+  return {
+    startDate: preset.start_date === 'earliest' ? firstDate : preset.start_date,
+    endDate: preset.end_date === 'latest' ? lastDate : preset.end_date
+  }
+}
+
+const multiBacktestWindows = computed(() => {
+  const dates = getKlineDates()
+  if (!dates.length || !selectedRange.value.startDate || !selectedRange.value.endDate) return []
+
+  const startIdx = findDateIndex(dates, selectedRange.value.startDate, 'start')
+  const endIdx = findDateIndex(dates, selectedRange.value.endDate, 'end')
+  if (startIdx < 0 || endIdx < startIdx) return []
+
+  const startYear = Number(dates[startIdx].slice(0, 4))
+  const endYear = Number(dates[endIdx].slice(0, 4))
+  if (!Number.isFinite(startYear) || !Number.isFinite(endYear)) return []
+
+  const windows = []
+  for (let year = startYear; year <= endYear; year++) {
+    const rawStart = year === startYear ? dates[startIdx] : `${year}-01-01`
+    const rawEnd = year === endYear ? dates[endIdx] : `${year}-12-31`
+    const windowStartIdx = findDateIndex(dates, rawStart, 'start')
+    const windowEndIdx = findDateIndex(dates, rawEnd, 'end')
+    if (windowStartIdx < 0 || windowEndIdx <= windowStartIdx) continue
+    windows.push({
+      label: `${dates[windowStartIdx]} ~ ${dates[windowEndIdx]}`,
+      startDate: dates[windowStartIdx],
+      endDate: dates[windowEndIdx],
+      startIndex: Math.max(config.value.seq_length || 60, windowStartIdx),
+      endIndex: windowEndIdx,
+      dayCount: Math.max(0, windowEndIdx - Math.max(config.value.seq_length || 60, windowStartIdx))
+    })
+  }
+
+  return windows.filter(window => window.dayCount > 0)
+})
+
+const multiBacktestRows = computed(() => (
+  multiBacktestResults.value.map(item => {
+    const rlMetrics = item.rlMetrics || {}
+    const ruleMetrics = item.ruleMetrics || {}
+    const rlReturn = normalizePercent(rlMetrics.total_return)
+    const ruleReturn = normalizePercent(ruleMetrics.total_return)
+    const winner = rlReturn === null || ruleReturn === null
+      ? '-'
+      : (Math.abs(rlReturn - ruleReturn) < 0.01 ? '接近' : (rlReturn > ruleReturn ? 'RL' : 'Rule'))
+
+    return {
+      label: item.label,
+      sessionId: item.sessionId,
+      rlReturn,
+      ruleReturn,
+      buyHoldReturn: normalizePercent(rlMetrics.baseline_return ?? ruleMetrics.benchmark_return),
+      rlDrawdown: normalizePercent(rlMetrics.max_drawdown),
+      ruleDrawdown: normalizePercent(ruleMetrics.max_drawdown),
+      rlTradeCount: Number(rlMetrics.buy_count || 0) + Number(rlMetrics.sell_count || 0),
+      ruleTradeCount: Number(ruleMetrics.trade_count || 0),
+      winner
+    }
+  })
+))
+
+const averageNumeric = (values) => {
+  const valid = values.filter(value => value !== null && value !== undefined && !Number.isNaN(Number(value))).map(Number)
+  if (!valid.length) return null
+  return valid.reduce((sum, value) => sum + value, 0) / valid.length
+}
+
+const multiBacktestSummary = computed(() => {
+  if (!multiBacktestRows.value.length) return null
+  return {
+    totalWindows: multiBacktestRows.value.length,
+    avgRlReturn: averageNumeric(multiBacktestRows.value.map(row => row.rlReturn)),
+    avgRuleReturn: averageNumeric(multiBacktestRows.value.map(row => row.ruleReturn)),
+    rlWins: multiBacktestRows.value.filter(row => row.winner === 'RL').length,
+    ruleWins: multiBacktestRows.value.filter(row => row.winner === 'Rule').length
+  }
+})
+
 // Selected LLM profile details
 const selectedLlmProfile = computed(() => {
   if (!config.value.llm_profile_id) return null
@@ -2135,11 +2702,407 @@ const assetChartOption = computed(() => {
   }
 })
 
+const getComparisonRange = () => {
+  const resultRows = backtestResult.value?.results || []
+  const firstDate = resultRows[0]?.date || ''
+  const lastDate = resultRows[resultRows.length - 1]?.date || ''
+  return {
+    startDate: selectedRange.value.startDate || backtestResult.value?.config?.start_date || firstDate,
+    endDate: selectedRange.value.endDate || backtestResult.value?.config?.end_date || lastDate
+  }
+}
+
+const normalizePercent = (value) => {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return null
+  return Number(value)
+}
+
+const formatPercentValue = (value) => {
+  const numeric = normalizePercent(value)
+  if (numeric === null) return '-'
+  return `${numeric >= 0 ? '+' : ''}${numeric.toFixed(2)}%`
+}
+
+const formatPlainNumber = (value, digits = 2) => {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '-'
+  return Number(value).toFixed(digits)
+}
+
+const metricClass = (value, lowerIsBetter = false) => {
+  const numeric = normalizePercent(value)
+  if (numeric === null || numeric === 0) return ''
+  const positive = lowerIsBetter ? numeric < 0 : numeric > 0
+  return positive ? 'positive-text' : 'negative-text'
+}
+
+const buildComparisonRows = (rlMetrics = {}, ruleMetrics = {}) => {
+  const rlTradeCount = (Number(rlMetrics.buy_count || 0) + Number(rlMetrics.sell_count || 0)) || null
+  const rows = [
+    {
+      key: 'total_return',
+      label: '总收益率',
+      type: 'percent',
+      rlValue: rlMetrics.total_return,
+      ruleValue: ruleMetrics.total_return
+    },
+    {
+      key: 'excess_return',
+      label: '超额收益',
+      type: 'percent',
+      rlValue: rlMetrics.excess_return,
+      ruleValue: ruleMetrics.excess_return
+    },
+    {
+      key: 'max_drawdown',
+      label: '最大回撤',
+      type: 'percent',
+      lowerIsBetter: true,
+      rlValue: rlMetrics.max_drawdown,
+      ruleValue: ruleMetrics.max_drawdown
+    },
+    {
+      key: 'final_asset',
+      label: '最终资产',
+      type: 'money',
+      rlValue: rlMetrics.final_asset,
+      ruleValue: ruleMetrics.final_value
+    },
+    {
+      key: 'trade_count',
+      label: '交易次数',
+      type: 'number',
+      lowerIsBetter: true,
+      rlValue: rlTradeCount,
+      ruleValue: ruleMetrics.trade_count
+    },
+    {
+      key: 'sharpe_ratio',
+      label: '夏普',
+      type: 'ratio',
+      rlValue: null,
+      ruleValue: ruleMetrics.sharpe_ratio
+    },
+    {
+      key: 'win_rate',
+      label: '胜率',
+      type: 'percent',
+      rlValue: null,
+      ruleValue: ruleMetrics.win_rate
+    }
+  ]
+
+  return rows.map(row => {
+    const rlValue = row.rlValue === null || row.rlValue === undefined ? null : Number(row.rlValue)
+    const ruleValue = row.ruleValue === null || row.ruleValue === undefined ? null : Number(row.ruleValue)
+    const delta = rlValue !== null && ruleValue !== null ? rlValue - ruleValue : null
+    const format = (value) => {
+      if (row.type === 'percent') return formatPercentValue(value)
+      if (row.type === 'money') return value === null || value === undefined ? '-' : formatNumber(Number(value))
+      return formatPlainNumber(value, row.type === 'ratio' ? 3 : 0)
+    }
+    return {
+      ...row,
+      rl: format(rlValue),
+      rule: format(ruleValue),
+      delta: row.type === 'percent' ? formatPercentValue(delta) : (delta === null ? '-' : `${delta >= 0 ? '+' : ''}${format(delta)}`),
+      rlClass: metricClass(rlValue, row.lowerIsBetter),
+      ruleClass: metricClass(ruleValue, row.lowerIsBetter),
+      deltaClass: metricClass(delta, row.lowerIsBetter)
+    }
+  })
+}
+
+const comparisonRows = computed(() => {
+  if (!ruleComparison.value) return []
+  return buildComparisonRows(
+    ruleComparison.value.rlMetrics || {},
+    ruleComparison.value.ruleResult?.metrics || {}
+  )
+})
+
+const comparisonChartOption = computed(() => {
+  if (!ruleComparison.value) return {}
+  const rlRows = ruleComparison.value.rlResults || []
+  const ruleRows = ruleComparison.value.ruleResult?.equity_curve || []
+  const dates = Array.from(new Set([
+    ...rlRows.map(row => row.date),
+    ...ruleRows.map(row => row.date)
+  ].filter(Boolean))).sort()
+
+  const mapByDate = (rows, valueKey) => {
+    const map = new Map()
+    for (const row of rows) {
+      if (row?.date && row[valueKey] !== undefined && row[valueKey] !== null) {
+        map.set(row.date, Number(row[valueKey]))
+      }
+    }
+    return map
+  }
+  const rlAsset = mapByDate(rlRows, 'asset')
+  const ruleAsset = mapByDate(ruleRows, 'asset')
+  const benchmarkAsset = mapByDate(ruleRows, 'benchmark_asset')
+
+  return {
+    backgroundColor: 'transparent',
+    tooltip: { trigger: 'axis' },
+    legend: {
+      data: ['RL 策略', 'Rule 策略', 'Buy & Hold'],
+      textStyle: { color: '#94a3b8' },
+      top: 8
+    },
+    grid: { left: 48, right: 24, top: 52, bottom: 36 },
+    xAxis: {
+      type: 'category',
+      data: dates,
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8', show: false }
+    },
+    yAxis: {
+      type: 'value',
+      axisLine: { lineStyle: { color: '#334155' } },
+      axisLabel: { color: '#94a3b8' },
+      splitLine: { lineStyle: { color: '#334155' } }
+    },
+    series: [
+      {
+        name: 'RL 策略',
+        type: 'line',
+        smooth: true,
+        data: dates.map(date => rlAsset.get(date) ?? null),
+        lineStyle: { color: '#60a5fa', width: 2 },
+        itemStyle: { color: '#60a5fa' }
+      },
+      {
+        name: 'Rule 策略',
+        type: 'line',
+        smooth: true,
+        data: dates.map(date => ruleAsset.get(date) ?? null),
+        lineStyle: { color: '#22c55e', width: 2 },
+        itemStyle: { color: '#22c55e' }
+      },
+      {
+        name: 'Buy & Hold',
+        type: 'line',
+        smooth: true,
+        data: dates.map(date => benchmarkAsset.get(date) ?? null),
+        lineStyle: { color: '#f59e0b', width: 2, type: 'dashed' },
+        itemStyle: { color: '#f59e0b' }
+      }
+    ]
+  }
+})
+
 // Methods
 const formatNumber = (num) => {
   if (!num) return '0'
   return num.toLocaleString('zh-CN', { maximumFractionDigits: 0 })
 }
+
+const formatDecisionMoney = (value) => {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '-'
+  return `¥${Number(value).toLocaleString('zh-CN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`
+}
+
+const formatDecisionPrice = (value) => {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '-'
+  return Number(value).toFixed(2)
+}
+
+const formatActionLabel = (actionType) => {
+  if (actionType === 'buy') return '买入'
+  if (actionType === 'sell') return '卖出'
+  return '持有'
+}
+
+const filterStockOptions = (keyword = '') => {
+  stockSearchKeyword.value = keyword
+}
+
+const onStockSelectVisibleChange = (visible) => {
+  if (!visible) {
+    stockSearchKeyword.value = ''
+  }
+}
+
+const onStockChange = () => {
+  stockSearchKeyword.value = ''
+  if (!config.value.stock_code) {
+    klineData.value = []
+    backtestResult.value = null
+    ruleComparison.value = null
+    ruleComparisonError.value = ''
+    return
+  }
+  loadKlineData()
+}
+
+const formatRulePresetLabel = (preset) => {
+  const stockCode = preset.stock_code ? ` · ${preset.stock_code}` : ''
+  return `${preset.name || preset.id}${stockCode}`
+}
+
+const pickDefaultRulePreset = (template) => {
+  const presets = template?.param_presets || []
+  return presets.find(item => item.id === 'cosco_601919_defensive_trend_plus') ||
+    presets.find(item => item.stock_code === config.value.stock_code) ||
+    presets[0] ||
+    null
+}
+
+const getRuleTemplates = async () => {
+  if (ruleTemplateCache.value) return ruleTemplateCache.value
+  ruleTemplatesLoading.value = true
+  try {
+    const response = await ruleBacktestApi.listTemplates()
+    ruleTemplateCache.value = response.templates || []
+    const currentTemplate = ruleTemplateCache.value.find(item => item.template_id === ruleCompareConfig.value.templateId)
+    const template = currentTemplate ||
+      ruleTemplateCache.value.find(item => item.template_id === 'pid_ma_control') ||
+      ruleTemplateCache.value[0]
+
+    if (template) {
+      ruleCompareConfig.value.templateId = template.template_id
+      const preset = (template.param_presets || []).find(item => item.id === ruleCompareConfig.value.presetId) ||
+        pickDefaultRulePreset(template)
+      ruleCompareConfig.value.presetId = preset?.id || ''
+    }
+    return ruleTemplateCache.value
+  } finally {
+    ruleTemplatesLoading.value = false
+  }
+}
+
+const onRuleTemplateChange = () => {
+  const preset = pickDefaultRulePreset(selectedRuleTemplate.value)
+  ruleCompareConfig.value.presetId = preset?.id || ''
+  ruleComparison.value = null
+  ruleComparisonError.value = ''
+}
+
+const onRulePresetChange = () => {
+  ruleComparison.value = null
+  ruleComparisonError.value = ''
+}
+
+const resolveRuleComparisonStrategy = async () => {
+  const templates = await getRuleTemplates()
+  const template = templates.find(item => item.template_id === ruleCompareConfig.value.templateId) ||
+    templates.find(item => item.template_id === 'pid_ma_control') ||
+    templates[0]
+  if (!template) {
+    throw new Error('未找到可用规则策略模板')
+  }
+
+  const presets = template.param_presets || []
+  const preset = presets.find(item => item.id === ruleCompareConfig.value.presetId) || null
+
+  return {
+    templateId: template.template_id,
+    templateName: template.name,
+    presetName: preset?.name || '默认参数',
+    params: preset?.params || template.defaults || {}
+  }
+}
+
+const runRuleComparison = async (options = {}) => {
+  const { silent = false } = options
+  if (!backtestResult.value) {
+    if (!silent) ElMessage.warning('请先完成一次RL回测')
+    return
+  }
+  if (!isRlBacktestResult.value) {
+    if (!silent) ElMessage.warning('当前结果不是RL/PPO回测，不能作为RL策略对比基准')
+    return
+  }
+
+  const { startDate, endDate } = getComparisonRange()
+  if (!startDate || !endDate) {
+    if (!silent) ElMessage.warning('缺少可对齐的回测日期区间')
+    return
+  }
+
+  ruleComparisonLoading.value = true
+  ruleComparisonError.value = ''
+
+  try {
+    ruleComparison.value = await runRuleComparisonForResult(backtestResult.value, { startDate, endDate })
+    if (!silent) ElMessage.success('规则策略对比完成')
+  } catch (error) {
+    const detail = error.response?.data?.detail
+    ruleComparisonError.value = typeof detail === 'string'
+      ? detail
+      : (detail?.warnings?.join('；') || error.message || '规则策略对比失败')
+  } finally {
+    ruleComparisonLoading.value = false
+  }
+}
+
+const runRuleComparisonForResult = async (rlResult, range = {}) => {
+  const strategy = await resolveRuleComparisonStrategy()
+  const rlMetrics = rlResult.metrics || calculatePartialMetrics(rlResult.results || [])
+  const startDate = range.startDate || rlResult.config?.start_date || rlResult.results?.[0]?.date
+  const endDate = range.endDate || rlResult.config?.end_date || rlResult.results?.[rlResult.results.length - 1]?.date
+  const payload = {
+    stock_code: config.value.stock_code || rlResult.stock_code,
+    start_date: startDate,
+    end_date: endDate,
+    dataset: config.value.dataset || rlResult.config?.dataset || 'raw',
+    initial_balance: Number(rlMetrics.initial_asset || config.value.initial_balance || 100000),
+    initial_stock_owned: 0,
+    execution: {
+      price_mode: 'next_open',
+      fee_rate: 0.0003,
+      stamp_tax_rate: 0.001,
+      slippage_rate: 0.0005,
+      position_mode: 'all_in_all_out',
+      lot_size: 100
+    },
+    strategy: {
+      source_type: 'template',
+      template_id: strategy.templateId,
+      params: strategy.params
+    }
+  }
+
+  const ruleResult = await ruleBacktestApi.run(payload)
+  if (ruleResult.status !== 'success') {
+    throw new Error(ruleResult.message || '规则策略回测失败')
+  }
+
+  return {
+    ruleName: `${strategy.templateName} / ${strategy.presetName}`,
+    payload,
+    rlMetrics,
+    rlResults: rlResult.results || [],
+    ruleResult
+  }
+}
+
+let autoRuleComparisonToken = 0
+const scheduleAutoRuleComparison = async () => {
+  const token = ++autoRuleComparisonToken
+  await nextTick()
+  if (
+    token !== autoRuleComparisonToken ||
+    !backtestResult.value ||
+    !isRlBacktestResult.value ||
+    running.value ||
+    ruleComparison.value ||
+    ruleComparisonLoading.value
+  ) {
+    return
+  }
+  await runRuleComparison({ silent: true })
+}
+
+watch(backtestResult, () => {
+  if (backtestResult.value) {
+    void scheduleAutoRuleComparison()
+  }
+}, { flush: 'post' })
 
 const formatTime = (seconds) => {
   if (!seconds || seconds <= 0) return '--'
@@ -2250,6 +3213,7 @@ const loadModels = async () => {
   loadingModels.value = true
   try {
     models.value = await modelsApi.list() || []
+    ensurePpoModelSelected()
   } catch (e) {
     console.error('Failed to load models:', e)
   } finally {
@@ -2397,15 +3361,25 @@ const onProfileDeleted = async (profileId) => {
 const loadPresets = () => {
   try {
     const raw = localStorage.getItem(PRESETS_STORAGE_KEY)
-    backtestPresets.value = raw ? JSON.parse(raw) : []
+    const savedPresets = raw ? JSON.parse(raw) : []
+    backtestPresets.value = [
+      ...BUILTIN_BACKTEST_PRESETS,
+      ...savedPresets.filter(preset =>
+        !preset.builtin &&
+        !BUILTIN_BACKTEST_PRESETS.some(builtin => builtin.id === preset.id)
+      )
+    ]
   } catch (e) {
     console.error('Failed to load presets:', e)
-    backtestPresets.value = []
+    backtestPresets.value = [...BUILTIN_BACKTEST_PRESETS]
   }
 }
 
 const savePresets = () => {
-  localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(backtestPresets.value))
+  localStorage.setItem(
+    PRESETS_STORAGE_KEY,
+    JSON.stringify(backtestPresets.value.filter(preset => !preset.builtin))
+  )
 }
 
 const saveCurrentAsPreset = async () => {
@@ -2438,6 +3412,9 @@ const saveCurrentAsPreset = async () => {
       initial_balance: config.value.initial_balance,
       initial_stock_owned: config.value.initial_stock_owned,
       seq_length: config.value.seq_length,
+      agent_type: config.value.agent_type,
+      rule_template_id: ruleCompareConfig.value.templateId,
+      rule_preset_id: ruleCompareConfig.value.presetId,
       created_at: new Date().toISOString()
     }
     backtestPresets.value.push(preset)
@@ -2453,31 +3430,60 @@ const applyPreset = async (presetId) => {
   const preset = backtestPresets.value.find(p => p.id === presetId)
   if (!preset) return
 
+  // 清除旧回测状态，确保可以开始新回测
+  if (running.value) {
+    ElMessage.warning('请等待当前回测完成或取消后再切换预设')
+    return
+  }
+  backtestResult.value = null
+  ruleComparison.value = null
+  ruleComparisonError.value = ''
+  resetBacktestStepSet([])
+  clearLogs()
+
   // 填充 config
+  config.value.agent_type = preset.agent_type || config.value.agent_type || 'ppo'
   config.value.stock_code = preset.stock_code
   config.value.initial_balance = preset.initial_balance
   config.value.initial_stock_owned = preset.initial_stock_owned
   config.value.seq_length = preset.seq_length
+  if (preset.rule_template_id) {
+    ruleCompareConfig.value.templateId = preset.rule_template_id
+  }
+  if (preset.rule_preset_id) {
+    ruleCompareConfig.value.presetId = preset.rule_preset_id
+  }
+  if (config.value.agent_type === 'ppo' && !models.value.length) {
+    await loadModels()
+  }
+  ensurePpoModelSelected()
 
-  // 加载K线并定位到日期范围
-  await loadKlineData(preset.start_date, preset.end_date)
+  // 保存旧的 selectedRange，以便失败时回退
+  const prevRange = { ...selectedRange.value }
+
+  // 加载全量K线后再定位日期范围，避免日期过滤后行号从0开始导致 seq_length > 区间长度。
+  await loadKlineData()
 
   // 定位 date picker 和 selectedRange
   await nextTick()
-  datePickerStart.value = preset.start_date
-  datePickerEnd.value = preset.end_date
 
   if (klineData.value.length > 0) {
     const dates = klineData.value.map(d => d.date)
-    const startIdx = dates.findIndex(d => d >= preset.start_date)
-    const endIdx = dates.findLastIndex(d => d <= preset.end_date)
+    const { startDate, endDate } = resolvePresetDateRange(preset)
+    datePickerStart.value = startDate
+    datePickerEnd.value = endDate
+
+    const startIdx = findDateIndex(dates, startDate, 'start')
+    const endIdx = findDateIndex(dates, endDate, 'end')
     if (startIdx >= 0 && endIdx >= startIdx) {
+      const rangeStart = Math.max(config.value.seq_length || 30, startIdx)
+      const rangeEnd = endIdx + 1
       selectedRange.value = {
-        start: Math.max(config.value.seq_length || 30, startIdx),
-        end: endIdx + 1,
-        startDate: preset.start_date,
-        endDate: preset.end_date,
-        dayCount: endIdx + 1 - Math.max(config.value.seq_length || 30, startIdx)
+        start: rangeStart,
+        end: rangeEnd,
+        startDate: dates[startIdx] || startDate,
+        endDate: dates[endIdx] || endDate,
+        dayCount: Math.max(0, rangeEnd - rangeStart)
       }
       const startPercent = (startIdx / dates.length) * 100
       const endPercent = ((endIdx + 1) / dates.length) * 100
@@ -2491,16 +3497,23 @@ const applyPreset = async (presetId) => {
       if (backtestChartRef.value) {
         backtestChartRef.value.dispatchAction({ type: 'dataZoom', start: startPercent, end: endPercent })
       }
+      ElMessage.success(`已加载预设: ${preset.name}`)
+    } else {
+      ElMessage.warning(`预设日期范围(${startDate}~${endDate})不在K线数据范围内`)
     }
+  } else {
+    ElMessage.error(`加载 ${preset.stock_code} K线数据失败，请确认该股票数据已下载`)
   }
-
-  ElMessage.success(`已加载预设: ${preset.name}`)
 }
 
 const deletePreset = async (presetId, event) => {
   event?.stopPropagation()
   const preset = backtestPresets.value.find(p => p.id === presetId)
   if (!preset) return
+  if (preset.builtin) {
+    ElMessage.info('内置预设不能删除')
+    return
+  }
 
   try {
     await ElMessageBox.confirm(
@@ -2619,7 +3632,11 @@ const runRangeBacktest = async () => {
 
   running.value = true
   sessionLifecycle.value = 'running'
+  resetStaleDetection()
+  startStaleDetection()
   backtestResult.value = null
+  ruleComparison.value = null
+  ruleComparisonError.value = ''
   resetBacktestStepSet([])
   clearLogs()  // Clear step logs
 
@@ -2683,6 +3700,7 @@ const runRangeBacktest = async () => {
     backtestWebSocket.value = createBacktestSSE(startResult.session_id, {
       onOpen: () => {
         console.log('[Backtest SSE] Connection established, session_id:', startResult.session_id)
+        resetStaleDetection()
       },
       onProgress: (data) => {
         handleBacktestProgressUpdate(data, {
@@ -2694,6 +3712,7 @@ const runRangeBacktest = async () => {
       onComplete: (data) => {
         console.log('[Backtest SSE] Complete:', { type: data.type, status: data.status, has_result: !!data.result })
         running.value = false
+        stopStaleDetection()
         stopBackgroundPolling()
 
         // 后端发送 type: "completed" 和 status: "completed"，两者都需要检查
@@ -2740,6 +3759,9 @@ const runRangeBacktest = async () => {
       onError: (error) => {
         console.error('[Backtest SSE] Error:', error)
       },
+      onReconnect: ({ attempt, maxAttempts }) => {
+        console.log(`[Backtest SSE] Reconnecting (${attempt}/${maxAttempts})`)
+      },
       onClose: (event) => {
         console.log('[Backtest SSE] Closed:', { code: event.code, reason: event.reason })
         // 【新增】检查是否是用户主动取消
@@ -2757,6 +3779,7 @@ const runRangeBacktest = async () => {
 
             if (backendStatus === 'cancelled' || backendStatus === 'completed' || backendStatus === 'failed') {
               // 后端已完成，清理状态
+              stopStaleDetection()
               stopBackgroundPolling()
               running.value = false
               showProgressDialog.value = false
@@ -2807,9 +3830,14 @@ const runRangeBacktest = async () => {
             // 1. 后端崩溃/重启（无法连接）
             // 2. Session已清理（404）
             // 3. 网络问题
-            // 保守处理：不立即标记为失败，提示用户检查
-            ElMessage.warning('无法连接到后端，请检查服务状态')
-            // 保留running状态，让用户可以手动取消
+            // 安全恢复：重置 running 状态，避免按钮永久 disabled
+            console.warn('[Backtest SSE] Auto-recovering from stuck running state')
+            running.value = false
+            showProgressDialog.value = false
+            sessionLifecycle.value = 'failed'
+            stopStaleDetection()
+            stopBackgroundPolling()
+            ElMessage.warning('连接已断开，回测状态已重置，可重新开始回测')
           })
         }
       }
@@ -2819,7 +3847,145 @@ const runRangeBacktest = async () => {
     showProgressDialog.value = false
     running.value = false
     sessionLifecycle.value = 'failed'
+    stopStaleDetection()
     ElMessage.error('回测启动失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+const buildPpoBacktestRequest = (range) => ({
+  stock_code: config.value.stock_code,
+  start_date: range.startDate,
+  end_date: range.endDate,
+  start_index: range.startIndex ?? range.start,
+  end_index: range.endIndex ?? range.end,
+  seq_length: config.value.seq_length,
+  initial_balance: config.value.initial_balance,
+  initial_stock_owned: config.value.initial_stock_owned,
+  dataset: config.value.dataset,
+  agent_type: 'ppo',
+  model_path: config.value.model_path,
+  deterministic: config.value.deterministic,
+  uncertainty_enabled: config.value.uncertainty_enabled,
+  uncertainty_shrink_factor: config.value.uncertainty_shrink_factor,
+  uncertainty_perturbation_ratio: config.value.uncertainty_perturbation_ratio,
+  uncertainty_num_perturbations: config.value.uncertainty_num_perturbations
+})
+
+const waitForBacktestResult = async (sessionId, label) => {
+  const timeoutMs = Math.max(Number(config.value.timeout_minutes || 5) * 60 * 1000, MULTI_BACKTEST_MIN_TIMEOUT_MS)
+  const startedAt = Date.now()
+
+  while (Date.now() - startedAt < timeoutMs) {
+    const status = await backtestApi.getStatus(sessionId)
+    const backendStatus = status?.status || status?.type || ''
+    if (status?.progress_percent !== undefined) {
+      multiBacktestProgress.value = {
+        ...multiBacktestProgress.value,
+        label: `${label} ${Math.round(Number(status.progress_percent || 0))}%`
+      }
+    }
+
+    if (backendStatus === 'completed') {
+      try {
+        const fullResult = await backtestApi.getFullResult(sessionId)
+        return {
+          ...fullResult,
+          session_id: fullResult?.session_id || sessionId
+        }
+      } catch (error) {
+        if (status?.result) {
+          return {
+            ...status.result,
+            session_id: sessionId
+          }
+        }
+        throw error
+      }
+    }
+    if (backendStatus === 'failed') {
+      throw new Error(status?.error || `${label} 回测失败`)
+    }
+    if (backendStatus === 'cancelled') {
+      throw new Error(`${label} 回测被取消`)
+    }
+
+    await sleep(MULTI_BACKTEST_POLL_INTERVAL_MS)
+  }
+
+  throw new Error(`${label} 回测超时`)
+}
+
+const runMultiRangeBacktest = async () => {
+  if (!canRunMultiBacktest.value) {
+    ElMessage.warning('请先选择PPO模型、股票和有效日期范围')
+    return
+  }
+
+  const windows = [...multiBacktestWindows.value]
+  if (!windows.length) {
+    ElMessage.warning('当前日期范围无法拆分为有效多区间')
+    return
+  }
+
+  multiBacktestRunning.value = true
+  multiBacktestResults.value = []
+  multiBacktestError.value = ''
+  multiBacktestProgress.value = {
+    current: 0,
+    total: windows.length,
+    label: ''
+  }
+
+  try {
+    await getRuleTemplates()
+    for (let index = 0; index < windows.length; index++) {
+      const window = windows[index]
+      multiBacktestProgress.value = {
+        current: index + 1,
+        total: windows.length,
+        label: window.label
+      }
+
+      const startResult = await backtestApi.startAsync(buildPpoBacktestRequest(window))
+      const rlResult = await waitForBacktestResult(startResult.session_id, window.label)
+      const normalizedRlResult = {
+        ...rlResult,
+        stock_code: rlResult.stock_code || config.value.stock_code,
+        agent_type: rlResult.agent_type || 'ppo',
+        config: {
+          ...(rlResult.config || {}),
+          start_date: window.startDate,
+          end_date: window.endDate,
+          dataset: config.value.dataset
+        },
+        metrics: rlResult.metrics || calculatePartialMetrics(rlResult.results || [])
+      }
+      const comparison = await runRuleComparisonForResult(normalizedRlResult, {
+        startDate: window.startDate,
+        endDate: window.endDate
+      })
+
+      multiBacktestResults.value.push({
+        label: window.label,
+        startDate: window.startDate,
+        endDate: window.endDate,
+        sessionId: startResult.session_id,
+        rlMetrics: comparison.rlMetrics,
+        ruleMetrics: comparison.ruleResult?.metrics || {},
+        ruleName: comparison.ruleName
+      })
+    }
+    ElMessage.success('多区间回测完成')
+  } catch (error) {
+    const detail = error.response?.data?.detail
+    multiBacktestError.value = typeof detail === 'string'
+      ? detail
+      : (detail?.warnings?.join('；') || error.message || '多区间回测失败')
+    ElMessage.warning(multiBacktestError.value)
+  } finally {
+    multiBacktestRunning.value = false
   }
 }
 
@@ -3458,7 +4624,7 @@ const setupVisibilityHandler = () => {
     if (isPageVisible) {
       console.log('[Visibility] Page visible')
       // Page is visible, ensure WebSocket is connected
-      if (running.value && !backtestWebSocket.value?.isConnected) {
+      if (running.value && !backtestWebSocket.value?.isConnected?.()) {
         console.log('[Visibility] Reconnecting WebSocket...')
         connectBacktestWebSocket(currentSessionId.value)
       }
@@ -4090,7 +5256,13 @@ onMounted(async () => {
   // 加载自定义 System Prompt
   loadSystemPromptFromStorage()
 
-  const initTasks = [loadModels(), loadStocks()]
+  const initTasks = [
+    loadModels(),
+    loadStocks(),
+    getRuleTemplates().catch(error => {
+      console.error('Failed to load rule templates:', error)
+    })
+  ]
   if (config.value.agent_type === 'llm') {
     initTasks.push(loadLlmProfiles())
   }
@@ -4131,6 +5303,15 @@ onMounted(async () => {
     lazyTasks.push(loadKlineData())
   }
   await Promise.all(lazyTasks)
+
+  // 安全恢复：如果页面加载时没有正在运行的回测，重置 running 状态
+  // 防止上次页面异常关闭导致 running 永远为 true
+  if (running.value && runningBacktests.value.length === 0) {
+    console.warn('[Backtest] Recovering stuck running state on mount')
+    running.value = false
+    showProgressDialog.value = false
+    sessionLifecycle.value = 'idle'
+  }
 })
 
 // Cleanup on unmount
@@ -4937,6 +6118,105 @@ onUnmounted(() => {
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.rl-rule-compare-card .header-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rule-compare-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.decision-tabs {
+  margin-top: 4px;
+}
+
+.decision-table-block {
+  margin-top: 14px;
+}
+
+.decision-table-title {
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.rule-status-panel .status-item:first-child {
+  flex: 2;
+}
+
+.compare-empty {
+  color: #94a3b8;
+  font-size: 13px;
+  padding: 8px 0;
+}
+
+.multi-range-hint {
+  margin-top: 8px;
+  color: #94a3b8;
+  font-size: 12px;
+  text-align: center;
+}
+
+.multi-backtest-card {
+  margin-top: 0;
+}
+
+.multi-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.multi-result-table {
+  margin-top: 8px;
+}
+
+.comparison-table {
+  display: grid;
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: #334155;
+}
+
+.comparison-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.2fr) repeat(3, minmax(90px, 1fr));
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #cbd5e1;
+  font-size: 13px;
+}
+
+.comparison-head {
+  background: rgba(30, 41, 59, 0.98);
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+.positive-text {
+  color: #22c55e;
+}
+
+.negative-text {
+  color: #ef4444;
+}
+
+.comparison-chart {
+  height: 280px;
+  margin-top: 16px;
 }
 
 </style>

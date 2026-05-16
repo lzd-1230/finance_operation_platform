@@ -13,7 +13,7 @@ from typing import Tuple
 
 class ReturnPredictionHead(nn.Module):
     """
-    可复用的收益率分类预测头（输出 logits）
+    可复用的收益率预测头
 
     设计要点:
     - 独立模块，可挂载到任意backbone
@@ -23,14 +23,18 @@ class ReturnPredictionHead(nn.Module):
     单股票: (B, hidden_dim) -> (B, num_horizons)
     多股票: (B, N, hidden_dim) -> (B, N, num_horizons)
 
-    预测目标: 未来收益率是否超过阈值的概率（logits）
+    预测目标:
+    - direction_value: tanh 标量，-1=偏跌，0=中性，+1=偏涨
+    - large_trend_binary: 单 logit，sigmoid 后表示中期大上涨概率
+    - threshold_binary: 未来收益率是否超过阈值的分类 logits
     """
 
     def __init__(
         self,
         hidden_dim: int,
         horizons: Tuple[int, ...] = (1, 5, 10),
-        dropout: float = 0.1
+        dropout: float = 0.1,
+        target_mode: str = "direction_value",
     ):
         """
         初始化收益率预测头
@@ -39,10 +43,12 @@ class ReturnPredictionHead(nn.Module):
             hidden_dim: 输入特征维度（来自backbone）
             horizons: 预测周期元组，如 (1, 5, 10) 天
             dropout: Dropout比率
+            target_mode: direction_value、large_trend_binary 或 threshold_binary
         """
         super().__init__()
         self.horizons = horizons
-        self.num_horizons = len(horizons)
+        self.target_mode = str(target_mode or "threshold_binary").lower()
+        self.num_horizons = 1 if self.target_mode in {"direction_value", "large_trend_binary"} else len(horizons)
         # 预测网络：MLP with hidden layer
         self.predictor = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
@@ -72,11 +78,14 @@ class ReturnPredictionHead(nn.Module):
                 - 多股票: (B, N, hidden_dim)
 
         Returns:
-            predictions: 预测的分类 logits（收益率是否超过阈值）
+            predictions: 预测值
                 - 单股票: (B, num_horizons)
                 - 多股票: (B, N, num_horizons)
         """
-        return self.predictor(features)
+        output = self.predictor(features)
+        if self.target_mode == "direction_value":
+            return torch.tanh(output)
+        return output
 
     def get_horizon_indices(self) -> Tuple[int, ...]:
         """返回预测的horizon列表"""

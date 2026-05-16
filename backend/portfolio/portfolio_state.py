@@ -9,7 +9,7 @@ import numpy as np
 class PortfolioState:
     """多股票持仓状态管理"""
 
-    def __init__(self, initial_cash: float = 1000000.0):
+    def __init__(self, initial_cash: float = 100000.0):
         """
         初始化组合状态
 

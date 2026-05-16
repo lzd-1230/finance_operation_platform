@@ -1,0 +1,75 @@
+# Local agent and workflow scratch
+.agent/
+.agent
+.agents/
+.agents
+.autobuild/
+.autobuild
+.claude/
+.claude
+.codex/
+.codex
+.gsd/
+.gsd
+.planning/
+.planning
+backend/.autobuild/
+backend/.claude/
+backend/.codex
+backend/.planning/
+backend/agent_loop_config.yaml
+frontend/.claude/
+docs/superpowers/
+docs/plans/
+docs/completion/
+model_capabilities.yaml
+scripts/search_repo.*
+scripts/setup_search.*
+scripts/validate-*
+CLAUDE.md
+
+# Training runtime artifacts - never commit portfolio sessions/checkpoints/logs
+backend/portfolio_state/
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime logs and generated state
+log/
+logs/
+backend/logs/
+results/
+training_state/
+backend/benchmark_state/
+backend/llm_backtest_data/
+backend/model/
+backend/rule_backtest_state/
+backend/training_state/
+backend/tuning_state/
+
+# Local data and secrets
+database/stockData/
+backend/config/llm_profiles/*.json
+backend/config/system_prompt.json
+backend/scripts/iteration_history.json
+backend/scripts/iteration_history.jsonl
+backend/rule_backtest/experiments/**/experiments.jsonl
+backend/rule_backtest/experiments/**/report.json
+backend/rule_backtest/experiments/**/summary.json
+backend/rule_backtest/experiments/**/summary.md
+
+# Model artifacts
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.onnx
+*.bin
+*.safetensors
+*.h5
+*.joblib
+
+# OS/browser sidecar files
+*:Zone.Identifier

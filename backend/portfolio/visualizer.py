@@ -21,7 +21,6 @@ from datetime import datetime
 from collections import defaultdict
 
 from core.config import SystemConfig, PortfolioConfig
-from portfolio.stock_scorer import PortfolioStockScorer
 
 
 @dataclass
@@ -103,14 +102,14 @@ class PortfolioVisualizer:
     def __init__(
         self,
         config: SystemConfig,
-        scorer: Optional[PortfolioStockScorer] = None
+        scorer: Optional[Any] = None
     ):
         """
         初始化可视化器
 
         Args:
             config: 系统配置
-            scorer: 股票评分器实例（可选，懒加载）
+            scorer: 已停用；保留参数仅为兼容旧调用
         """
         self.config = config
         self.portfolio_config = config.portfolio
@@ -126,14 +125,8 @@ class PortfolioVisualizer:
         self._last_update: Optional[datetime] = None
 
     def _ensure_scorer(self):
-        """确保scorer已加载"""
-        if self.scorer is None:
-            try:
-                model_path = self.portfolio_config.pretrained_model_path
-                if model_path and os.path.exists(model_path):
-                    self.scorer = PortfolioStockScorer(model_path=model_path)
-            except Exception as e:
-                print(f"[PortfolioVisualizer] Warning: Could not load scorer: {e}")
+        """Stock scorer 已停用，避免非日期约束预测通道造成泄露。"""
+        self.scorer = None
 
     # ========== 1. 股票排序快照 ==========
 

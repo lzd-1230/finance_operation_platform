@@ -19,18 +19,39 @@ router = APIRouter()
 orchestrator = BacktestOrchestrator()
 
 
+def _schema_to_list(param_schema):
+    """Convert internal dict schema into frontend-friendly list items."""
+    if isinstance(param_schema, list):
+        return param_schema
+    if not isinstance(param_schema, dict):
+        return []
+    fields = []
+    for name, meta in param_schema.items():
+        if isinstance(meta, dict):
+            fields.append({"name": name, **meta})
+        else:
+            fields.append({"name": name, "type": "float", "default": meta})
+    return fields
+
+
+def _template_payload(template_id: str, strategy):
+    schema = _schema_to_list(strategy.param_schema)
+    return {
+        "template_id": template_id,
+        "name": strategy.name,
+        "description": strategy.description,
+        "param_schema": schema,
+        "defaults": strategy.get_param_defaults(),
+        "param_presets": getattr(strategy, "param_presets", []),
+    }
+
+
 @router.get("/templates", summary="获取策略模板列表")
 async def list_templates():
     """返回所有可用的策略模板"""
     templates = []
     for tid, strategy in STRATEGY_TEMPLATES.items():
-        templates.append({
-            "template_id": tid,
-            "name": strategy.name,
-            "description": strategy.description,
-            "param_schema": strategy.param_schema,
-            "defaults": strategy.get_param_defaults(),
-        })
+        templates.append(_template_payload(tid, strategy))
     return {"templates": templates}
 
 
@@ -41,13 +62,7 @@ async def get_template(template_id: str):
         raise HTTPException(status_code=404, detail=f"模板不存在: {template_id}")
 
     strategy = STRATEGY_TEMPLATES[template_id]
-    return {
-        "template_id": template_id,
-        "name": strategy.name,
-        "description": strategy.description,
-        "param_schema": strategy.param_schema,
-        "defaults": strategy.get_param_defaults(),
-    }
+    return _template_payload(template_id, strategy)
 
 
 @router.post("/run", summary="运行规则策略回测")

@@ -6,5 +6,5 @@
   "model": "Qwen3-Coder-Next",
   "temperature": 0.1,
   "include_history_days": 30,
-  "api_key": "Token-123!!"
+  "api_key": ""
 }

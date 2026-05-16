@@ -34,8 +34,8 @@ def test_config():
 
     portfolio_config = PortfolioConfig(
         stock_pool=[
-            ("159692", "train"),
-            ("159770", "train"),
+            ("600519", "train"),
+            ("000858", "train"),
         ],
         min_stocks=2,
         max_stocks=2,
@@ -239,6 +239,28 @@ class TestPortfolioEnvTransactions:
 
         # 换手率应该很高
         assert info['turnover'] > 0, "Turnover should be positive after rebalancing"
+
+    def test_rebalance_threshold_skips_small_weight_drift(self, env):
+        """测试权重变化低于阈值时不真实调仓"""
+        state, _ = env.reset()
+
+        # 第一步：建立一个可复现持仓
+        env.portfolio_config.rebalance_threshold = 0.0
+        _, _, _, _, first_info = env.step(np.array([0.5, 0.3, 0.2]))
+        assert first_info['turnover'] > 0
+
+        # 第二步：提交与当前实际权重一致的目标，应被阈值门控为 no-op
+        env.portfolio_config.rebalance_threshold = 0.05
+        action = np.array([
+            first_info['weights'].get(code, 0.0)
+            for code in env.active_stocks
+        ] + [first_info['cash_weight']])
+        _, _, _, _, info = env.step(action)
+
+        assert info['rebalance_skipped'] is True
+        assert info['turnover'] == 0
+        assert all(shares == 0 for shares in info['shares_traded'].values())
+        assert info['proposed_l1_weight_change'] <= info['rebalance_threshold']
 
 
 class TestPortfolioEnvEpisodeFlow:

@@ -13,6 +13,9 @@ class PositionState:
     has_stock: bool = False
     shares: int = 0
     avg_cost: float = 0.0
+    entry_index: int = -1
+    high_since_entry: float = 0.0
+    last_exit_index: int = -10**9
 
 
 @dataclass

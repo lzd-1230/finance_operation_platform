@@ -287,9 +287,9 @@ class PortfolioTrainer:
         # 网络
         # 维度计算：
         # - _get_num_features() 返回基础特征数（OHLCV + 技术指标）
-        # - env._build_state() 在基础特征上添加：2个账户特征 + 3个预测特征
-        # - 所以总维度 = 基础特征 + 5
-        state_dim = self.env._get_num_features() + 5
+        # - env._build_state() 在基础特征上添加 2个账户特征
+        # - 所以总维度 = 基础特征 + 2
+        state_dim = self.env._get_num_features() + 2
         actual_num_stocks = self.portfolio_config.max_stocks
         upper_bound = (
             self.portfolio_config.max_stocks_upper_bound
@@ -309,13 +309,19 @@ class PortfolioTrainer:
         ).to(self.device)
 
         # 优化器
-        self.optimizer = optim.Adam([
+        optimizer_groups = [
             {'params': self.policy.backbone.parameters(), 'lr': config.training.lr_actor * 0.1},
             {'params': self.policy.cross_attention.parameters(), 'lr': config.training.lr_actor},
             {'params': self.policy.actor_weight_head.parameters(), 'lr': config.training.lr_actor},
-            {'params': self.policy.cash_logit, 'lr': config.training.lr_actor},
+            {'params': self.policy.cash_logit.parameters(), 'lr': config.training.lr_actor},
             {'params': self.policy.critic_value_head.parameters(), 'lr': config.training.lr_critic}
-        ])
+        ]
+        if self.policy.return_prediction_head is not None:
+            optimizer_groups.append({
+                'params': self.policy.return_prediction_head.parameters(),
+                'lr': config.training.lr_actor,
+            })
+        self.optimizer = optim.Adam(optimizer_groups)
 
         # 学习率调度器
         self.scheduler = optim.lr_scheduler.StepLR(
@@ -444,9 +450,15 @@ class PortfolioTrainer:
                     'portfolio_value': info.get('total_value', 0),
                     'cash': info.get('cash', 0),
                     'cash_ratio': info.get('cash_ratio', 0),
+                    'benchmark_value': info.get('benchmark_value', 0),
+                    'benchmark_return': info.get('benchmark_return', 0),
+                    'excess_return': info.get('excess_return', 0),
                     'weights': info.get('weights', {}),
                     'target_weights': info.get('target_weights', {}),
                     'weight_delta': info.get('weight_delta', {}),
+                    'turnover': info.get('turnover', 0),
+                    'transaction_cost': info.get('transaction_cost', 0),
+                    'shares_traded': info.get('shares_traded', {}),
                     'uncertainty_exposure': info.get('uncertainty_exposure', 0.0),
                     'is_trade_step': bool(
                         sum(abs(v) for v in (info.get('weight_delta', {}) or {}).values())
@@ -832,9 +844,15 @@ class PortfolioTrainer:
                         'portfolio_value': float(step_detail.get('portfolio_value', 0)),
                         'cash': float(step_detail.get('cash', 0)),
                         'cash_ratio': float(step_detail.get('cash_ratio', 0)),
+                        'benchmark_value': float(step_detail.get('benchmark_value', 0)),
+                        'benchmark_return': float(step_detail.get('benchmark_return', 0)),
+                        'excess_return': float(step_detail.get('excess_return', 0)),
                         'weights': {k: float(v) for k, v in step_detail.get('weights', {}).items()},
                         'target_weights': {k: float(v) for k, v in step_detail.get('target_weights', {}).items()},
                         'weight_delta': {k: float(v) for k, v in step_detail.get('weight_delta', {}).items()},
+                        'turnover': float(step_detail.get('turnover', 0)),
+                        'transaction_cost': float(step_detail.get('transaction_cost', 0)),
+                        'shares_traded': {k: int(v) for k, v in step_detail.get('shares_traded', {}).items()},
                         'uncertainty_exposure': float(step_detail.get('uncertainty_exposure', 0.0)),
                         'is_trade_step': bool(step_detail.get('is_trade_step', False)),
                         'positions': {k: int(v) for k, v in step_detail.get('positions', {}).items()},
@@ -880,7 +898,6 @@ class PortfolioTrainer:
 
 def train_portfolio(
     config: SystemConfig,
-    pretrained_model_path: Optional[str] = None,
     num_episodes: int = 1000
 ) -> None:
     """
@@ -888,14 +905,9 @@ def train_portfolio(
 
     Args:
         config: SystemConfig 实例
-        pretrained_model_path: 预训练单股票模型路径（可选）
         num_episodes: 训练 episode 数量
     """
     trainer = PortfolioTrainer(config)
-
-    if pretrained_model_path and os.path.exists(pretrained_model_path):
-        trainer.load_pretrained_single_stock(pretrained_model_path)
-
     trainer.train(num_episodes)
 
 

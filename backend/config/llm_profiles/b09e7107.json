@@ -3,7 +3,7 @@
   "name": "Kimi-K2.5",
   "description": "",
   "api_base_url": "http://gpu-new.myslab.site:8000/v1",
-  "api_key": "Token-123!!",
+  "api_key": "",
   "model": "gpt-4o-mini",
   "temperature": 0.1,
   "include_history_days": 60

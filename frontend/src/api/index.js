@@ -97,6 +97,11 @@ export const checkApiHealth = () => api.get('/health', { timeout: HEALTH_REQUEST
 export const dataApi = {
     listSources: () => api.get('/data/sources'),
     listFiles: (options = {}) => api.get('/data/files', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
+    getNames: (codes = []) => api.get('/data/names', {
+        timeout: SHORT_REQUEST_TIMEOUT,
+        params: { codes },
+        paramsSerializer: { indexes: null }
+    }),
     switchSource: (sourceId) => api.post(`/data/sources/${sourceId}/switch`),
     listStocks: (params) => api.get('/data/stocks', { params }),
     searchStocks: (keyword) => api.get('/data/stocks/search', { params: { keyword } }),
@@ -120,6 +125,11 @@ export const trainingApi = {
     getMetrics: (sessionId) => api.get(`/training/${sessionId}/metrics`),
     getDetail: (sessionId) => api.get(`/training/${sessionId}/detail`),
     delete: (sessionId) => api.delete(`/training/${sessionId}`),
+    deleteFailedSessions: async () => {
+        const result = await api.delete('/training/sessions/failed')
+        invalidateCache('training-sessions:')
+        return result
+    },
     getLossChart: (sessionId) => api.get(`/training/${sessionId}/loss-chart`),
     getEpisode: (sessionId, episodeNum) => api.get(`/training/${sessionId}/episode/${episodeNum}`)
 }
@@ -239,7 +249,7 @@ export const portfolioApi = {
     stopTraining: (sessionId) => api.post(`/portfolio/training/${sessionId}/stop`),
     resumeTraining: (sessionId, config) => api.post(`/portfolio/training/${sessionId}/resume`, config),
     getTrainingStatus: (sessionId) => api.get(`/portfolio/training/${sessionId}/status`),
-    listSessions: () => api.get('/portfolio/training/sessions'),
+    listSessions: (options = {}) => api.get('/portfolio/training/sessions', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
     getMetrics: (sessionId) => api.get(`/portfolio/training/${sessionId}/metrics`),
     getEpisode: (sessionId, episodeNum) => api.get(`/portfolio/training/${sessionId}/episode/${episodeNum}`),
     deleteSession: async (sessionId) => {
@@ -260,7 +270,7 @@ export const portfolioApi = {
     // Backtest
     startBacktest: (config) => api.post('/portfolio/backtest/start', config),
     // Models
-    listModels: () => api.get('/portfolio/models/list')
+    listModels: (options = {}) => api.get('/portfolio/models/list', { timeout: SHORT_REQUEST_TIMEOUT, ...options })
 }
 
 // Training SSE connection - uses EventSource for Server-Sent Events
@@ -341,15 +351,23 @@ export const createBacktestSSE = (sessionId, callbacks = {}) => {
             console.error('[Backtest SSE] Connection error:', error)
             isConnected = false
 
-            if (callbacks.onClose) {
-                callbacks.onClose({ code: -1, reason: 'SSE error' })
-            }
-
             // Auto-reconnect unless manually closed
             if (!isManualClose && reconnectAttempts < maxReconnectAttempts) {
                 reconnectAttempts++
                 console.log(`[Backtest SSE] Reconnecting (${reconnectAttempts}/${maxReconnectAttempts})...`)
+                if (callbacks.onReconnect) {
+                    callbacks.onReconnect({ attempt: reconnectAttempts, maxAttempts: maxReconnectAttempts })
+                }
+                if (eventSource) {
+                    eventSource.close()
+                    eventSource = null
+                }
                 reconnectTimer = setTimeout(connect, reconnectDelay * reconnectAttempts)
+                return
+            }
+
+            if (!isManualClose && callbacks.onClose) {
+                callbacks.onClose({ code: -1, reason: 'SSE reconnect failed' })
             }
         }
     }
@@ -638,26 +656,30 @@ export const createPortfolioSSE = (sessionId, callbacks = {}) => {
             }
         })
 
-        eventSource.addEventListener('error', (event) => {
-            console.error('[Portfolio SSE] Error event:', event)
-            if (callbacks.onError) {
-                callbacks.onError(new Error('SSE connection error'))
-            }
-        })
-
         eventSource.onerror = (error) => {
             console.error('[Portfolio SSE] Connection error:', error)
             isConnected = false
-
-            if (callbacks.onClose) {
-                callbacks.onClose({ code: -1, reason: 'SSE error' })
-            }
 
             // Auto-reconnect unless manually closed
             if (!isManualClose && reconnectAttempts < maxReconnectAttempts) {
                 reconnectAttempts++
                 console.log(`[Portfolio SSE] Reconnecting (${reconnectAttempts}/${maxReconnectAttempts})...`)
+                if (callbacks.onReconnecting) {
+                    callbacks.onReconnecting(reconnectAttempts, maxReconnectAttempts)
+                }
+                if (eventSource) {
+                    eventSource.close()
+                    eventSource = null
+                }
                 reconnectTimer = setTimeout(connect, reconnectDelay * reconnectAttempts)
+                return
+            }
+
+            if (callbacks.onClose) {
+                callbacks.onClose({ code: -1, reason: 'SSE error' })
+            }
+            if (callbacks.onError) {
+                callbacks.onError(new Error('SSE connection error'))
             }
         }
     }
@@ -689,6 +711,38 @@ export const ruleBacktestApi = {
     listTemplates: () => api.get('/rule-backtest/templates'),
     getTemplate: (templateId) => api.get(`/rule-backtest/templates/${templateId}`),
     run: (payload) => api.post('/rule-backtest/run', payload, { timeout: 300000 }),
+}
+
+export const strategyRadarApi = {
+    start: (payload) => api.post('/strategy-radar/start', payload),
+    listSessions: () => api.get('/strategy-radar/sessions'),
+    getStatus: (sessionId) => api.get(`/strategy-radar/${sessionId}/status`),
+    getResult: (sessionId) => api.get(`/strategy-radar/${sessionId}/result`),
+    getRanking: (sessionId, params = {}) => api.get(`/strategy-radar/${sessionId}/ranking`, { params }),
+    cancel: (sessionId) => api.post(`/strategy-radar/${sessionId}/cancel`),
+    delete: (sessionId) => api.delete(`/strategy-radar/${sessionId}`)
+}
+
+export const createStrategyRadarSSE = (sessionId, callbacks = {}) => {
+    const eventSource = new EventSource(`/api/strategy-radar/stream/${sessionId}`)
+    const handle = (event, type) => {
+        let data = null
+        try {
+            data = JSON.parse(event.data)
+        } catch {
+            data = event.data
+        }
+        callbacks.onEvent?.(data, type)
+        callbacks[type]?.(data)
+    }
+    ;['started', 'progress', 'completed', 'cancelled', 'error'].forEach(type => {
+        eventSource.addEventListener(type, event => handle(event, type))
+    })
+    eventSource.onerror = (event) => callbacks.onError?.(event)
+    return {
+        close: () => eventSource.close(),
+        eventSource
+    }
 }
 
 export default api

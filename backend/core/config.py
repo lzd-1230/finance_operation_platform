@@ -4,6 +4,7 @@ Provides dataclass-based configuration with YAML serialization support.
 """
 
 import os
+import math
 from dataclasses import dataclass, field, asdict, fields
 from typing import Optional, Dict, Any, List, Tuple, Literal
 import yaml
@@ -35,20 +36,16 @@ class TrainingConfig:
     use_gae: bool = True             # Use Generalized Advantage Estimation
     gae_lambda: float = 0.95         # GAE lambda parameter (0.95-0.99 typical)
     normalize_advantage: bool = True # Normalize advantages to zero mean, unit variance
+    normalize_returns: bool = False  # Normalize cumulative returns before value loss
+    return_normalization_mode: str = "std"  # "std" divides by running std; "zscore" also centers
+    return_normalization_clip: float = 10.0 # Clip normalized critic targets
 
-    # MHV (Multi-Head Value) configuration
-    # Based on "Towards Playing Full MOBA Games with Deep Reinforcement Learning"
-    # Decomposes value estimation into multiple specialized heads for lower variance
-    use_mhv: bool = True             # Enable multi-head value estimation
-    num_value_heads: int = 5         # Number of value heads
-    # Weights for each head (corresponds to reward component weights)
-    # Head 0: Return - weight 1.0
-    # Head 1: Risk - weight 1.0
-    # Head 2: Alpha - weight 3.0
-    # Head 3: Efficiency - weight 0.5
-    # Head 4: Cost - weight 1.0
-    value_head_weights: tuple = (1.0, 1.0, 3.0, 0.5, 1.0)
-    mhv_head_names: tuple = ("Return", "Risk", "Alpha", "Efficiency", "Cost")
+    # Keep PPO as the default baseline: one scalar critic, no value decomposition.
+    use_mhv: bool = False            # Enable multi-head value estimation
+    num_value_heads: int = 1         # Number of value heads
+    # Kept for checkpoint/config compatibility.
+    value_head_weights: tuple = (1.0,)
+    mhv_head_names: tuple = ("Value",)
 
     # Entropy coefficient with linear annealing
     entropy_coef: float = 0.005          # Initial entropy coefficient (was hardcoded 0.01)
@@ -349,15 +346,22 @@ class LLMConfig:
 
 @dataclass
 class ReturnPredictionConfig:
-    """收益率分类预测辅助任务配置"""
+    """收益率方向值预测辅助任务配置"""
     enabled: bool = False                          # 是否启用收益率预测辅助任务
-    horizons: Tuple[int, ...] = (1, 5, 10)         # 预测周期（天）
-    horizon_weights: Tuple[float, ...] = (0.5, 0.3, 0.2)  # 各horizon的损失权重
-    loss_weight_initial: float = 0.5               # 辅助任务初始权重
-    loss_weight_final: float = 0.01                # 辅助任务最终权重
-    aux_weight_min: float = 0.05                   # 联合训练阶段的辅助损失最小权重下限
+    # Positive horizon means "future +threshold return"; negative horizon
+    # means "future -threshold return". Example: (20, -20) learns two
+    # one-month trend channels: >= +20% and <= -20%.
+    horizons: Tuple[int, ...] = (20, -20)          # 预测周期（交易日），20约等于1个月
+    horizon_weights: Tuple[float, ...] = (1.0, 1.0)  # 各趋势通道的损失权重
+    target_mode: str = "direction_value"           # "direction_value" | "large_trend_binary" | "threshold_binary"
+    direction_value_scale: float = math.log(1.2)   # tanh(log_return / scale)，约以20%涨幅为参考尺度
+    loss_weight_initial: float = 0.005             # Stage2 辅助任务初始权重，Stage1 仍使用未缩放监督损失
+    loss_weight_final: float = 0.001               # Stage2 辅助任务最终权重
+    aux_weight_min: float = 0.001                  # Stage2 辅助损失最小权重下限
+    stage2_aux_decay_steps: int = 100000           # Stage2 内分类权重线性衰减步数
+    stage2_aux_backbone_grad: bool = False         # Stage2 是否允许分类损失反传到 actor backbone
     apply_to: str = "actor"                        # 应用到哪个网络: "actor" | "critic" | "both"
-    threshold_return: float = 0.05                 # 简单收益率阈值 (如 0.05 表示 5%)
+    threshold_return: float = 0.20                 # 简单收益率阈值 (如 0.20 表示20%)
     # 两阶段训练: "joint" | "two_stage"
     training_stage: str = "two_stage"
     stage1_steps: int = 20000
@@ -368,8 +372,16 @@ class ReturnPredictionConfig:
     stage1_steps_per_round: int = 512              # Stage1 每轮训练step数(1 step = 1 batch反传)
     stage1_eval_every_steps: int = 100             # Stage1 每N步在固定验证集上评估一次
     stage1_val_dataset_batches: int = 64           # Stage1 固定验证集 batch 数
-    # 分类不平衡处理: "bce" | "focal"
-    aux_loss_type: str = "focal"
+    stage1_imitation_enabled: bool = True          # Stage1 同时模仿 rule-based 策略动作
+    stage1_imitation_weight: float = 0.35          # 模仿损失权重，保持为辅助项避免覆盖分类目标
+    stage1_imitation_event_sample_ratio: float = 0.25  # Stage1 batch 中非HOLD规则事件的目标占比
+    stage1_rule_preset: str = "cosco_601919_defensive_trend_plus"  # 默认 rule-based 策略预设
+    stage2_imitation_enabled: bool = True          # Stage2 初期用 Stage1 actor 作为行为锚点，避免 PPO 过快漂移
+    stage2_imitation_weight_initial: float = 0.08  # Stage2 行为锚点初始权重
+    stage2_imitation_weight_final: float = 0.01    # Stage2 行为锚点最终权重
+    stage2_imitation_decay_steps: int = 80000      # Stage2 行为锚点线性衰减步数
+    # 分类/回归损失: direction_value 固定使用 smooth_l1；threshold_binary 支持 "bce" | "focal"
+    aux_loss_type: str = "smooth_l1"
     focal_gamma: float = 2.0
     focal_alpha_mode: str = "auto"                 # "auto" | "fixed"
     focal_alpha: float = 0.25
@@ -391,7 +403,7 @@ class PortfolioConfig:
     min_stocks: int = 0                 # Minimum number of stocks in portfolio (0 = allow empty position)
     max_stocks: int = 0                 # Maximum number of stocks (0 = auto from stock_pool size)
     max_stocks_upper_bound: int = 0     # Global upper bound for dynamic-N policy compatibility (0 = auto)
-    initial_cash: float = 1000000.0     # Initial cash for portfolio (larger than single stock)
+    initial_cash: float = 100000.0      # Initial cash for portfolio
 
     # Variable context length training
     variable_context: bool = False      # Enable random context length
@@ -402,20 +414,19 @@ class PortfolioConfig:
     # Reward function weights (aligned with SingleStockDayEnv)
     weight_return: float = 1.0          # Portfolio return weight
     weight_downside: float = 0.5        # Downside risk weight
-    weight_differential: float = 2.0    # Differential vs benchmark weight
+    weight_differential: float = 1.5    # 降低alpha权重避免reward hacking
     weight_uncertainty: float = 0.1     # Uncertainty exposure penalty weight
     uncertainty_threshold: float = 0.5  # No-penalty threshold for uncertainty exposure
-    # 移除 weight_turnover 和 weight_concentration
-    # Agent应自主学习交易频率和持仓集中度
+    weight_concentration: float = 3.0   # HHI集中度惩罚权重（0.3 → 3.0）
+    weight_turnover: float = 0.8        # Explicit turnover cost to discourage per-step churn
+    turnover_tolerance: float = 0.02    # Daily turnover below this is treated as normal drift
+    turnover_penalty_scale: float = 2.0 # Bounded cost scale for high turnover
 
     # Rebalancing settings
     rebalance_threshold: float = 0.05   # Minimum weight change to trigger rebalance
+    max_rebalance_l1_change: float = 0.30  # Max per-step L1 allocation change actually executed
     cash_buffer: float = 0.02           # Minimum cash buffer (2%)
-
-    # Prediction features (混合方案)
-    use_prediction_features: bool = False  # 是否使用预测特征（rank_score, uncertainty, predicted_return）
-    pretrained_model_path: Optional[str] = None  # 预训练模型路径（用于PortfolioStockScorer）
-    prediction_cache_enabled: bool = True  # 启用预测缓存（避免重复计算）
+    execution_price_type: str = "next_open"  # T收盘后建议，T+1开盘执行；可选 next_close
 
     # Curriculum learning settings
     use_curriculum: bool = True         # Enable curriculum learning from single-stock model
@@ -449,33 +460,43 @@ class RewardConfig:
     # Reward mode: "default" (current multi-component) or "swing" (swing trading)
     reward_mode: str = "default"
 
-    # --- Default mode parameters (matching current hardcoded values) ---
-    # Step-level weights (override the above when reward_mode="default")
-    default_weight_return: float = 1.0          # was w1
-    default_weight_downside: float = 0.0        # was w2
-    default_weight_differential: float = 2.5    # was w3 (1.5 → 2.5: 温和增大alpha权重)
-    default_weight_treynor: float = 0.5         # was w4
+    # --- Default mode parameters ---
+    # Baseline reward only uses:
+    # absolute return + alpha return - transaction cost - max drawdown.
+    default_weight_return: float = 2.0
+    default_weight_downside: float = 0.0        # unused in baseline reward
+    default_weight_differential: float = 2.5
+    default_weight_treynor: float = 0.0         # unused in baseline reward
+    default_alpha_benchmark_exposure: float = 0.5
     # Scale factors
-    default_return_scale: float = 10.0          # was RETURN_SCALE
-    default_diff_scale: float = 8.0             # was DIFF_SCALE (5.0 → 8.0: 放宽alpha响应范围)
+    default_return_scale: float = 6.0
+    default_diff_scale: float = 6.0
     default_risk_free_rate_annual: float = 0.03 # was 0.03 / 252
     # Terminal reward
     default_terminal_return_scale: float = 30.0
     default_terminal_diff_scale: float = 25.0      # 终端alpha奖励scale (15.0 → 25.0)
     # Drawdown
     default_drawdown_threshold: float = 0.8
-    default_drawdown_penalty_scale: float = 1.0
+    default_drawdown_penalty_scale: float = 5.0
+    default_drawdown_weight: float = 0.4
     # Transaction
-    default_transaction_multiplier: float = 5.0
+    default_transaction_multiplier: float = 3.0
     default_transaction_cap: float = 1.0
 
     # --- Default mode: position-based loss/profit ---
-    default_loss_tolerance_pct: float = 10.0       # 浮亏容忍度（%）
-    default_position_loss_scale: float = 10.0      # 亏损惩罚 tanh scale（越大越平滑）
+    default_loss_tolerance_pct: float = 10.0       # Deprecated: 持仓浮亏惩罚已移除
+    default_position_loss_scale: float = 10.0      # Deprecated: 风险由 drawdown/terminal reward 表达
     default_profit_hold_bonus: float = 0.02        # 盈利持仓正激励幅度 (0.10 → 0.02: 削弱"持有者溢价")
     default_profit_bonus_scale: float = 10.0       # 盈利激励 tanh scale
-    default_invalid_action_penalty: float = 0.05   # 最低无效操作惩罚
-    default_invalid_action_scale: float = 0.3      # 无效操作按动作幅度缩放
+    # Auxiliary invalid/no-op penalty for ineffective trade intents. The base
+    # term stays bounded; repeated flat no-op trades get a separate escalating
+    # penalty so empty-position SELL collapse cannot harvest down-market alpha.
+    default_invalid_action_penalty: float = 0.005
+    default_invalid_action_scale: float = 0.045
+    default_invalid_action_cap: float = 0.05
+    default_flat_noop_penalty_warmup: int = 3
+    default_flat_noop_penalty_scale: float = 0.03
+    default_flat_noop_penalty_cap: float = 1.5
 
     # --- Default mode: alpha lock bonus (卖出盈利锁定奖励) ---
     default_alpha_lock_bonus: float = 0.5         # 卖出盈利时的一次性锁定奖励幅度

@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 import pandas as pd
 import numpy as np
+import torch
 
 # Thread pool for running synchronous backtest operations
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
@@ -66,6 +67,60 @@ from streaming.sse_endpoint import (
 )
 
 router = APIRouter()
+
+
+def _format_return_prediction_outputs(pred_logits, return_prediction_config) -> List[float]:
+    """Format auxiliary return head output for API consumers.
+
+    direction_value models already emit a signed tanh score in [-1, 1].
+    Binary heads emit logits and need sigmoid conversion to probabilities.
+    """
+    target_mode = getattr(return_prediction_config, "target_mode", "threshold_binary")
+    if target_mode == "direction_value":
+        values = pred_logits
+    else:
+        values = torch.sigmoid(pred_logits)
+    return [round(float(x), 6) for x in values.squeeze(0).detach().cpu().numpy().tolist()]
+
+
+def _resolve_model_path(model_path: Optional[str]) -> Optional[str]:
+    """Resolve model paths returned by the model API under common backend roots."""
+    if not model_path:
+        return model_path
+
+    raw_path = Path(model_path).expanduser()
+    if raw_path.is_absolute():
+        return str(raw_path)
+
+    backend_root = Path(__file__).resolve().parents[2]
+    repo_root = backend_root.parent
+    stripped_path = Path(str(model_path)[2:] if str(model_path).startswith("./") else str(model_path))
+    candidates = [
+        Path.cwd() / raw_path,
+        backend_root / stripped_path,
+        repo_root / stripped_path,
+        backend_root / raw_path,
+        repo_root / raw_path,
+    ]
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return model_path
+
+
+def _ensure_ppo_model_path(request: BaseModel) -> None:
+    if not getattr(request, "model_path", None):
+        raise HTTPException(
+            status_code=400, detail="model_path is required for PPO agent"
+        )
+
+    resolved_path = _resolve_model_path(request.model_path)
+    if not resolved_path or not os.path.exists(resolved_path):
+        raise HTTPException(
+            status_code=404, detail=f"Model not found: {request.model_path}"
+        )
+    request.model_path = resolved_path
 
 
 _LLM_PARSE_FAILURE_STATUSES = {"fallback_default", "action_only_regex", "error"}
@@ -297,7 +352,15 @@ def _terminate_backtest_process_by_pid(
                     stderr or f"taskkill failed with code {completed.returncode}"
                 )
         else:
-            os.kill(pid, signal.SIGTERM)
+            try:
+                pgid = os.getpgid(pid)
+            except Exception:
+                pgid = None
+
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
             deadline = time.time() + max(0.5, timeout_sec / 2.0)
             while time.time() < deadline:
                 if not _is_pid_running(pid):
@@ -305,7 +368,10 @@ def _terminate_backtest_process_by_pid(
                 time.sleep(0.1)
 
             if _is_pid_running(pid):
-                os.kill(pid, signal.SIGKILL)
+                if pgid == pid:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
     except Exception as e:
         result["error"] = str(e)
 
@@ -867,10 +933,7 @@ async def run_backtest(request: BacktestRequest):
     from datetime import datetime
 
     # Check model exists
-    if not os.path.exists(request.model_path):
-        raise HTTPException(
-            status_code=404, detail=f"Model not found: {request.model_path}"
-        )
+    _ensure_ppo_model_path(request)
 
     try:
         # Create config
@@ -909,7 +972,12 @@ async def run_backtest(request: BacktestRequest):
             )
             model_config.seq_len = request.seq_length
             agent = PPOAgent(
-                state_dim=state_dim, model_config=model_config, continuous=True
+                state_dim=state_dim,
+                model_config=model_config,
+                continuous=True,
+                return_prediction_config=PPOAgent.return_prediction_config_from_checkpoint(
+                    model_config_dict
+                ),
             )
         else:
             agent = PPOAgent(state_dim=state_dim, continuous=True)
@@ -1390,14 +1458,7 @@ async def _run_range_backtest_with_env(
         # 开始 session
         manager.start_session(session_id)
 
-    if not request.model_path:
-        raise HTTPException(
-            status_code=400, detail="model_path is required for PPO agent"
-        )
-    if not os.path.exists(request.model_path):
-        raise HTTPException(
-            status_code=404, detail=f"Model not found: {request.model_path}"
-        )
+    _ensure_ppo_model_path(request)
 
     try:
         print(f"[Backtest Range] 使用 SingleStockDayEnv 环境类运行回测...")
@@ -1416,6 +1477,9 @@ async def _run_range_backtest_with_env(
 
         architecture = model_config_dict.get("architecture", "lstm_base")
         checkpoint_seq_len = model_config_dict.get("seq_len", request.seq_length)
+        return_prediction_config = PPOAgent.return_prediction_config_from_checkpoint(
+            model_config_dict
+        )
         if architecture == "itransformer" and checkpoint_seq_len != request.seq_length:
             print(
                 f"[Backtest Range] Warning: iTransformer checkpoint seq_len={checkpoint_seq_len}, "
@@ -1435,6 +1499,11 @@ async def _run_range_backtest_with_env(
             start_date=request.start_date,
             end_date=request.end_date,
         )
+        if return_prediction_config is not None:
+            env.return_pred_horizons = tuple(return_prediction_config.horizons)
+            env.return_pred_threshold = float(
+                getattr(return_prediction_config, "threshold_return", 0.20)
+            )
 
         # 创建 agent
         from core.config import ModelConfig
@@ -1498,7 +1567,10 @@ async def _run_range_backtest_with_env(
                 )
 
         agent = PPOAgent(
-            state_dim=state_dim, model_config=model_config, continuous=True
+            state_dim=state_dim,
+            model_config=model_config,
+            continuous=True,
+            return_prediction_config=return_prediction_config,
         )
         agent.load(request.model_path, load_actor_only=True)
 
@@ -1586,6 +1658,23 @@ async def _run_range_backtest_with_env(
             step_start_time = time.time()
             # 获取动作
             action = agent.select_action(state, deterministic=request.deterministic)
+            return_pred_probs = None
+            if getattr(agent, "use_return_prediction", False):
+                try:
+                    with torch.no_grad():
+                        state_tensor = torch.as_tensor(
+                            state, dtype=torch.float32, device=agent.device
+                        )
+                        if state_tensor.dim() == 2:
+                            state_tensor = state_tensor.unsqueeze(0)
+                        pred_logits = agent.policy_old.predict_returns(state_tensor)
+                        if pred_logits is not None:
+                            return_pred_probs = _format_return_prediction_outputs(
+                                pred_logits,
+                                return_prediction_config,
+                            )
+                except Exception as e:
+                    print(f"[Backtest Range] Return prediction failed at step {i}: {e}")
 
             # 记录执行前持仓，用于计算成交
             prev_stock = env.stock_owned
@@ -1671,6 +1760,22 @@ async def _run_range_backtest_with_env(
                 "close_asset_basis": close_price_for_asset,
                 "close_chart_basis": close_price_for_chart,
             }
+            if return_pred_probs is not None:
+                result_row["return_pred"] = [float(x) for x in return_pred_probs]
+                result_row["return_pred_horizons"] = list(
+                    getattr(agent, "return_pred_horizons", ())
+                )
+                result_row["return_pred_threshold"] = float(
+                    getattr(env, "return_pred_threshold", 0.20)
+                )
+            if "return_targets" in info:
+                result_row["return_targets"] = [
+                    float(x) for x in info.get("return_targets", [])
+                ]
+            if "return_masks" in info:
+                result_row["return_masks"] = [
+                    float(x) for x in info.get("return_masks", [])
+                ]
             results.append(result_row)
 
             step_time_ms = (time.time() - step_start_time) * 1000
@@ -1841,14 +1946,7 @@ async def run_range_backtest(request: RangeBacktestRequest):
         pass
     else:
         # PPO agent requires model_path
-        if not request.model_path:
-            raise HTTPException(
-                status_code=400, detail="model_path is required for PPO agent"
-            )
-        if not os.path.exists(request.model_path):
-            raise HTTPException(
-                status_code=404, detail=f"Model not found: {request.model_path}"
-            )
+        _ensure_ppo_model_path(request)
 
     try:
         config = SystemConfig()
@@ -2093,7 +2191,12 @@ async def run_range_backtest(request: RangeBacktestRequest):
                         )
 
                 agent = PPOAgent(
-                    state_dim=state_dim, model_config=model_config, continuous=True
+                    state_dim=state_dim,
+                    model_config=model_config,
+                    continuous=True,
+                    return_prediction_config=PPOAgent.return_prediction_config_from_checkpoint(
+                        model_config_dict
+                    ),
                 )
             else:
                 # Fallback to default config for legacy models
@@ -2610,6 +2713,8 @@ def start_llm_backtest_process(session_id: str, config_dict: dict) -> bool:
             kwargs["creationflags"] = (
                 subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
             )
+        else:
+            kwargs["start_new_session"] = True
 
         # Create log file for subprocess output (to debug issues like index out of range)
         from core.config import SystemConfig
@@ -2804,14 +2909,7 @@ async def start_async_backtest(request: RangeBacktestRequest):
     is_llm_agent = request.agent_type.lower() == "llm"
 
     if not is_llm_agent:
-        if not request.model_path:
-            raise HTTPException(
-                status_code=400, detail="model_path is required for PPO agent"
-            )
-        if not os.path.exists(request.model_path):
-            raise HTTPException(
-                status_code=404, detail=f"Model not found: {request.model_path}"
-            )
+        _ensure_ppo_model_path(request)
 
     # Create session
     manager = get_session_manager()
@@ -4119,7 +4217,12 @@ def run_backtest_sync(session_id: str, request: RangeBacktestRequest):
                     state_dim = len(feature_cols)
 
                 agent = PPOAgent(
-                    state_dim=state_dim, model_config=model_config, continuous=True
+                    state_dim=state_dim,
+                    model_config=model_config,
+                    continuous=True,
+                    return_prediction_config=PPOAgent.return_prediction_config_from_checkpoint(
+                        model_config_dict
+                    ),
                 )
             else:
                 agent = PPOAgent(state_dim=state_dim, continuous=True)

@@ -94,14 +94,29 @@ class BacktestProcessManager:
             if resume:
                 cmd.append("--resume")
 
-            # Start process
+            # Start process independently from the API server. Writing logs to
+            # disk avoids broken stdout/stderr pipes if the backend restarts.
+            kwargs = {}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = (
+                    subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                )
+            else:
+                kwargs["start_new_session"] = True
+
+            log_dir = Path(__file__).resolve().parents[2] / "logs" / "backtest_process"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / f"{session_id}.log"
+            log_fh = open(log_file, "w", encoding="utf-8")
+
             process = subprocess.Popen(
                 cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1  # Line buffered
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                **kwargs,
             )
+            log_fh.close()
 
             # Track the process
             self._processes[session_id] = ManagedBacktest(
@@ -112,7 +127,7 @@ class BacktestProcessManager:
                 status="running"
             )
 
-            print(f"[BacktestProcessManager] Started backtest process: {session_id} (PID: {process.pid})")
+            print(f"[BacktestProcessManager] Started backtest process: {session_id} (PID: {process.pid}, log={log_file})")
             return True
 
         except Exception as e:

@@ -7,7 +7,7 @@ import sys
 import time
 from copy import deepcopy
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel
 import asyncio
 import json
@@ -23,6 +23,7 @@ from training.trainer import (
     get_training_manager,
     TrainingStatus,
     get_state_file,
+    is_training_session_state_file,
     load_state_from_file,
     save_state_to_file,
     STATE_DIR as TRAINING_STATE_DIR,
@@ -30,6 +31,7 @@ from training.trainer import (
 from training.state_io import (
     read_metrics_jsonl,
     delete_metrics_sidecars,
+    get_stop_signal_file,
 )
 from pydantic import Field
 from datetime import datetime
@@ -45,6 +47,130 @@ def _request_to_explicit_dict(request: "TrainingRequest") -> Dict[str, Any]:
     else:
         data = request.dict(exclude_unset=True, exclude_none=True)
     return data or {}
+
+
+def _list_recent_session_summaries(limit: int) -> List[Dict[str, Any]]:
+    """Read recent session metadata without instantiating the training manager."""
+    if not TRAINING_STATE_DIR.exists():
+        return []
+
+    state_files = sorted(
+        (
+            path
+            for path in TRAINING_STATE_DIR.glob("*.json")
+            if is_training_session_state_file(path)
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )[:limit]
+
+    sessions = []
+    for state_file in state_files:
+        session_id = state_file.stem
+        state = load_state_from_file(session_id, include_metrics=False)
+        if not state:
+            continue
+        sessions.append({
+            "id": state.get("id") or session_id,
+            "status": state.get("status", "pending"),
+            "config": state.get("config"),
+            "start_time": state.get("start_time"),
+            "end_time": state.get("end_time"),
+            "current_episode": state.get("current_episode", 0),
+            "current_step": state.get("current_step", 0),
+            "total_reward": state.get("total_reward", 0),
+            "error_message": state.get("error_message"),
+            "pid": state.get("pid"),
+            "model_path": state.get("model_path"),
+            "partial_weight_loaded": state.get("partial_weight_loaded", False),
+            "mode": state.get("mode", "single"),
+            "current_stage": state.get("current_stage", "stage2"),
+            "stage1_completed": bool(state.get("stage1_completed", False)),
+            "stage_switch_step": state.get("stage_switch_step"),
+            "stage1_train_steps_done": int(state.get("stage1_train_steps_done", 0)),
+            "stage1_round": int(state.get("stage1_round", 0)),
+            "stage1_val_last_step": int(state.get("stage1_val_last_step", 0)),
+        })
+
+    return sessions
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    """Best-effort process liveness check used for zombie session cleanup."""
+    try:
+        pid_int = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except (OSError, PermissionError):
+        return False
+
+
+def _is_deletable_abnormal_session(state: Optional[Dict[str, Any]]) -> bool:
+    """Return true for failed/cancelled/stale sessions and dead running zombies."""
+    if not state:
+        return True
+
+    status = str(state.get("status", "") or "").lower()
+    if status in {"failed", "cancelled", "stopped", "stale"}:
+        return True
+
+    # Only treat running sessions as abnormal when they explicitly carry a dead PID.
+    # Missing PID can happen for just-created sessions, so it is not deleted here.
+    if status == "running" and state.get("pid") is not None:
+        return not _is_pid_alive(state.get("pid"))
+
+    return False
+
+
+def _delete_session_files(session_id: str) -> List[str]:
+    """Delete persisted files for a single-stock training session."""
+    import shutil
+
+    state_dir = TRAINING_STATE_DIR
+    state_file = state_dir / f"{session_id}.json"
+    checkpoint_file = state_dir / f"{session_id}_checkpoint.pth"
+    best_file = state_dir / f"{session_id}_best.pt"
+    stop_signal_file = get_stop_signal_file(state_dir, session_id)
+    lock_file = state_dir / f"{session_id}.json.lock"
+    log_file = state_dir / "logs" / f"{session_id}.log"
+
+    deleted_files = []
+
+    for file_path in (state_file, checkpoint_file, best_file, stop_signal_file, lock_file, log_file):
+        if file_path.exists() and file_path.is_file():
+            try:
+                file_path.unlink()
+                deleted_files.append(str(file_path))
+            except Exception:
+                pass
+
+    deleted_files.extend(delete_metrics_sidecars(state_dir, session_id))
+
+    details_dir = state_dir / "details" / session_id
+    if details_dir.exists() and details_dir.is_dir():
+        shutil.rmtree(details_dir)
+        deleted_files.append(str(details_dir))
+
+    return deleted_files
+
+
+def _remove_session_from_runtime(session_id: str) -> None:
+    """Best-effort runtime cleanup after deleting persisted state."""
+    manager = get_training_manager()
+    if session_id in manager.sessions:
+        del manager.sessions[session_id]
+
+    try:
+        from training.gateway import get_training_gateway
+
+        get_training_gateway().unregister_session(session_id)
+    except Exception:
+        pass
 
 
 def _deep_merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -130,6 +256,19 @@ class TrainingRequest(BaseModel):
 
     # Reward configuration
     reward_mode: str = "default"  # "default" or "swing"
+    default_alpha_benchmark_exposure: float = 0.5
+    default_drawdown_weight: float = 0.4
+    default_invalid_action_penalty: float = 0.005
+    default_invalid_action_scale: float = 0.045
+    default_invalid_action_cap: float = 0.05
+    default_flat_noop_penalty_warmup: int = 3
+    default_flat_noop_penalty_scale: float = 0.03
+    default_flat_noop_penalty_cap: float = 1.5
+
+    # PPO exploration schedule
+    entropy_coef: float = 0.005
+    entropy_coef_end: float = 0.01
+    entropy_decay_steps: int = 500000
 
     # Large Buffer Mode parameters
     large_buffer_mode: bool = False
@@ -138,6 +277,7 @@ class TrainingRequest(BaseModel):
     use_gae: bool = True
     gae_lambda: float = 0.95
     normalize_advantage: bool = True
+    use_mhv: bool = False
 
     # Dual-Layer Reward Function parameters
     use_dual_layer: bool = False
@@ -186,7 +326,11 @@ class TrainingRequest(BaseModel):
                 mini_batch_size=self.mini_batch_size,
                 use_gae=self.use_gae,
                 gae_lambda=self.gae_lambda,
-                normalize_advantage=self.normalize_advantage
+                normalize_advantage=self.normalize_advantage,
+                use_mhv=self.use_mhv,
+                entropy_coef=self.entropy_coef,
+                entropy_coef_end=self.entropy_coef_end,
+                entropy_decay_steps=self.entropy_decay_steps,
             ),
             model=ModelConfig(
                 architecture=self.architecture,
@@ -208,6 +352,14 @@ class TrainingRequest(BaseModel):
             ),
             reward=RewardConfig(
                 reward_mode=self.reward_mode,
+                default_alpha_benchmark_exposure=self.default_alpha_benchmark_exposure,
+                default_drawdown_weight=self.default_drawdown_weight,
+                default_invalid_action_penalty=self.default_invalid_action_penalty,
+                default_invalid_action_scale=self.default_invalid_action_scale,
+                default_invalid_action_cap=self.default_invalid_action_cap,
+                default_flat_noop_penalty_warmup=self.default_flat_noop_penalty_warmup,
+                default_flat_noop_penalty_scale=self.default_flat_noop_penalty_scale,
+                default_flat_noop_penalty_cap=self.default_flat_noop_penalty_cap,
             ),
             train_mode=True
         )
@@ -434,6 +586,17 @@ async def start_training(request: TrainingRequest):
                 'return_prediction': request.return_prediction,
                 # Reward mode configuration
                 'reward_mode': request.reward_mode,
+                'default_alpha_benchmark_exposure': request.default_alpha_benchmark_exposure,
+                'default_drawdown_weight': request.default_drawdown_weight,
+                'default_invalid_action_penalty': request.default_invalid_action_penalty,
+                'default_invalid_action_scale': request.default_invalid_action_scale,
+                'default_invalid_action_cap': request.default_invalid_action_cap,
+                'default_flat_noop_penalty_warmup': request.default_flat_noop_penalty_warmup,
+                'default_flat_noop_penalty_scale': request.default_flat_noop_penalty_scale,
+                'default_flat_noop_penalty_cap': request.default_flat_noop_penalty_cap,
+                'entropy_coef': request.entropy_coef,
+                'entropy_coef_end': request.entropy_coef_end,
+                'entropy_decay_steps': request.entropy_decay_steps,
                 # Optional pretrained weights
                 'resume_from': request.resume_from
             })
@@ -703,10 +866,16 @@ async def get_training_status(session_id: str):
 
 
 @router.get("/sessions")
-async def list_sessions():
+async def list_sessions(
+    refresh: bool = Query(False, description="Refresh session metadata from disk before listing"),
+    limit: int = Query(50, ge=1, le=500, description="Maximum number of sessions to return"),
+):
     """List all training sessions."""
+    if not refresh:
+        return await asyncio.to_thread(_list_recent_session_summaries, limit)
+
     manager = get_training_manager()
-    return await asyncio.to_thread(manager.list_sessions)
+    return await asyncio.to_thread(manager.list_sessions, refresh=True, limit=limit)
 
 
 @router.get("/{session_id}/metrics")
@@ -766,51 +935,82 @@ async def get_session_detail(session_id: str):
     return state
 
 
+@router.delete("/sessions/failed")
+async def delete_failed_sessions():
+    """
+    Delete abnormal single-stock training sessions.
+
+    Deletes failed/cancelled/stopped/stale sessions and running sessions whose
+    recorded PID is no longer alive. Keeps completed, pending, paused, and
+    running sessions with live processes.
+    """
+
+    def _collect_and_delete():
+        state_dir = TRAINING_STATE_DIR
+        deleted_sessions = []
+        deleted_files = []
+        skipped_sessions = []
+        seen = set()
+
+        state_files = sorted(state_dir.glob("*.json")) if state_dir.exists() else []
+        for state_file in state_files:
+            if state_file.is_dir():
+                continue
+            session_id = state_file.stem
+            seen.add(session_id)
+            state = load_state_from_file(session_id, include_metrics=False)
+            if _is_deletable_abnormal_session(state):
+                files = _delete_session_files(session_id)
+                if files:
+                    deleted_sessions.append({
+                        "session_id": session_id,
+                        "status": (state or {}).get("status", "unreadable"),
+                        "pid": (state or {}).get("pid"),
+                        "files": files,
+                    })
+                    deleted_files.extend(files)
+            else:
+                skipped_sessions.append({
+                    "session_id": session_id,
+                    "status": (state or {}).get("status", "unknown"),
+                    "pid": (state or {}).get("pid"),
+                })
+
+        manager = get_training_manager()
+        for session_id, session in list(manager.sessions.items()):
+            if session_id in seen:
+                continue
+            state = session.to_dict()
+            if _is_deletable_abnormal_session(state):
+                files = _delete_session_files(session_id)
+                if files or session_id in manager.sessions:
+                    deleted_sessions.append({
+                        "session_id": session_id,
+                        "status": state.get("status", "unknown"),
+                        "pid": state.get("pid"),
+                        "files": files,
+                    })
+                    deleted_files.extend(files)
+
+        return {
+            "deleted_count": len(deleted_sessions),
+            "deleted_sessions": deleted_sessions,
+            "deleted_files": deleted_files,
+            "skipped_count": len(skipped_sessions),
+            "message": f"已删除 {len(deleted_sessions)} 个异常训练会话",
+        }
+
+    result = await asyncio.to_thread(_collect_and_delete)
+    for item in result.get("deleted_sessions", []):
+        _remove_session_from_runtime(item["session_id"])
+    return result
+
+
 @router.delete("/{session_id}")
 async def delete_session(session_id: str):
     """Delete a training session and its state file."""
-    from pathlib import Path
-    from training.state_io import get_stop_signal_file
-    
-    def _do_delete():
-        state_dir = Path("./training_state")
-        state_file = state_dir / f"{session_id}.json"
-        checkpoint_file = state_dir / f"{session_id}_checkpoint.pth"
-        stop_signal_file = get_stop_signal_file(state_dir, session_id)
-
-        deleted_files = []
-
-        if state_file.exists():
-            state_file.unlink()
-            deleted_files.append(str(state_file))
-
-        import shutil
-
-        if checkpoint_file.exists():
-            checkpoint_file.unlink()
-            deleted_files.append(str(checkpoint_file))
-
-        if stop_signal_file.exists():
-            stop_signal_file.unlink()
-            deleted_files.append(str(stop_signal_file))
-
-        # Delete metrics JSONL sidecars
-        deleted_files.extend(delete_metrics_sidecars(state_dir, session_id))
-
-        # Delete details directory
-        details_dir = Path("training_state/details") / session_id
-        if details_dir.exists() and details_dir.is_dir():
-            shutil.rmtree(details_dir)
-            deleted_files.append(str(details_dir))
-
-        return deleted_files
-
-    deleted_files = await asyncio.to_thread(_do_delete)
-    
-    # Remove from manager's sessions dict
-    manager = get_training_manager()
-    if session_id in manager.sessions:
-        del manager.sessions[session_id]
+    deleted_files = await asyncio.to_thread(_delete_session_files, session_id)
+    _remove_session_from_runtime(session_id)
     
     if deleted_files:
         return {"status": "deleted", "files": deleted_files}
@@ -822,7 +1022,7 @@ async def delete_session(session_id: str):
 @router.get("/{session_id}/episode/{episode_num}")
 async def get_episode_detail(session_id: str, episode_num: int):
     """Get detailed trajectory for a specific episode."""
-    detail_path = Path("training_state/details") / session_id / f"ep_{episode_num}.json"
+    detail_path = TRAINING_STATE_DIR / "details" / session_id / f"ep_{episode_num}.json"
     
     if not detail_path.exists():
         raise HTTPException(status_code=404, detail="Episode details not found")

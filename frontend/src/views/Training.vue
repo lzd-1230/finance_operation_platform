@@ -35,12 +35,12 @@
               <el-option
                 v-for="stock in localStocks"
                 :key="stock.code"
-                :label="`${stock.code} ${stock.name ? '- ' + stock.name : ''} (${stock.row_count}条)`"
+                :label="`${stock.code} ${stock.name ? '- ' + stock.name : ''}${formatRowCountSuffix(stock.row_count)}`"
                 :value="stock.code"
               >
                 <span>{{ stock.code }} - {{ stock.name || '未知' }}</span>
                 <span style="float: right; color: #94a3b8; font-size: 12px;">
-                  {{ stock.row_count }}条
+                  {{ formatRowCount(stock.row_count) }}
                 </span>
               </el-option>
             </el-select>
@@ -194,7 +194,7 @@
           <el-form-item label="Return预测">
             <el-switch v-model="config.return_prediction.enabled" />
              <span style="margin-left: 10px; color: #94a3b8; font-size: 12px;">
-               预测未来收益率是否超过阈值(默认5%) (horizons: {{ config.return_prediction.horizons.join(', ') }})
+               预测未来方向值：-1=偏跌，0=中性，+1=偏涨 (horizons: {{ config.return_prediction.horizons.join(', ') }})
             </span>
           </el-form-item>
 
@@ -295,6 +295,7 @@
               clearable
               style="width: 100%"
               :loading="loadingModels"
+              @visible-change="handleModelsDropdownVisible"
             >
               <el-option
                 v-for="model in availableModels"
@@ -442,7 +443,7 @@
 
         <div class="card" style="margin-top: 20px;">
           <div class="card-header">
-            <h3>分类验证曲线 (每N步评估)</h3>
+            <h3>方向值验证曲线 (每N步评估)</h3>
             <div class="chart-controls">
               <el-switch
                 v-model="stage1ValSmoothEnabled"
@@ -459,15 +460,19 @@
                 controls-position="right"
                 style="width: 80px"
               />
-              <el-checkbox-group v-model="stage1ValShownHorizons" size="small">
+              <el-checkbox-group
+                v-if="config.return_prediction.target_mode !== 'direction_value'"
+                v-model="stage1ValShownHorizons"
+                size="small"
+              >
                 <el-checkbox v-for="h in stage1ValAvailableHorizons" :key="`val-h-${h}`" :value="h">
-                  {{ `H${h}` }}
+                  {{ getReturnPredLabel(h) }}
                 </el-checkbox>
               </el-checkbox-group>
             </div>
           </div>
           <div v-if="metricsHistoryStage1Val.length === 0" class="chart-container" style="height: 300px; display: flex; align-items: center; justify-content: center; color: #94a3b8;">
-            暂无分类验证评估数据（达到验证间隔步数后会自动生成）
+            暂无方向值验证评估数据（达到验证间隔步数后会自动生成）
           </div>
           <div v-else class="chart-container" style="height: 300px;">
             <v-chart :option="stage1ValChartOption" autoresize />
@@ -665,7 +670,7 @@
                   />
                 </div>
               </div>
-              <div class="chart-container" style="height: 310px;">
+              <div class="chart-container" style="height: 360px;">
                 <v-chart :option="rewardBreakdownChartOption" autoresize />
               </div>
             </div>
@@ -707,7 +712,17 @@
     <div class="card" style="margin-top: 24px;">
       <div class="card-header">
         <h3>训练历史</h3>
-        <el-button size="small" @click="loadSessions">刷新</el-button>
+        <div style="display: flex; gap: 8px;">
+          <el-button
+            size="small"
+            type="danger"
+            :loading="cleaningAbnormalSessions"
+            @click="cleanupAbnormalSessions"
+          >
+            一键清理异常任务{{ abnormalSessionsCount > 0 ? ` (${abnormalSessionsCount})` : '' }}
+          </el-button>
+          <el-button size="small" :loading="loadingSessions" @click="loadSessions({ refresh: true })">刷新</el-button>
+        </div>
       </div>
       <table class="data-table">
         <thead>
@@ -783,60 +798,28 @@
 
     <!-- Episode Analysis Dialog -->
     <el-dialog v-model="episodeDetailVisible" :title="episodeDialogTitle" width="90%" top="5vh" append-to-body>
-       <div v-loading="loadingDetail" style="height: 900px; width: 100%; display: flex; flex-direction: column; gap: 16px;">
+       <div v-loading="loadingDetail" class="episode-detail-body">
           <div style="height: 420px; width: 100%;">
             <v-chart class="chart-container" :option="episodeDetailOption" autoresize />
           </div>
-          <div v-if="hasEpisodeReturnPredSeries" class="return-pred-panel">
+          <div v-if="hasEpisodeReturnPredSeries" class="return-pred-panel compact">
             <div class="chart-wrapper">
               <div class="chart-header">
-                <span class="chart-title">收益分类头可视化</span>
+                <span class="chart-title">分类头趋势预测子图</span>
                 <div class="chart-controls return-pred-controls">
-                  <el-radio-group v-model="returnPredAlignMode" size="small">
-                    <el-radio-button value="future">未来日对齐</el-radio-button>
-                    <el-radio-button value="decision">决策日对齐</el-radio-button>
-                  </el-radio-group>
-                  <el-select
-                    v-model="returnPredSelectedHorizons"
-                    @change="onReturnPredHorizonsChange"
-                    multiple
-                    collapse-tags
-                    collapse-tags-tooltip
-                    size="small"
-                    placeholder="选择 Horizon"
-                    style="width: 180px"
-                  >
-                    <el-option
-                      v-for="h in episodeReturnPredHorizonOptions"
-                      :key="`rp-h-${h}`"
-                      :label="`H${h}d`"
-                      :value="h"
-                    />
-                  </el-select>
-                  <el-switch v-model="returnPredEventOnly" active-text="事件窗口" inactive-text="" size="small" />
-                  <el-input-number
-                    v-model="returnPredEventWindowRadius"
-                    :min="1"
-                    :max="30"
-                    size="small"
-                    controls-position="right"
-                    style="width: 78px"
-                    :disabled="!returnPredEventOnly"
-                  />
                   <el-switch v-model="returnPredSmoothEnabled" active-text="平滑" inactive-text="" size="small" />
                   <el-input-number
+                    v-if="returnPredSmoothEnabled"
                     v-model="returnPredSmoothWindow"
                     :min="3"
-                    :max="51"
-                    :step="2"
+                    :max="31"
                     size="small"
                     controls-position="right"
                     style="width: 78px"
-                    :disabled="!returnPredSmoothEnabled"
                   />
                 </div>
               </div>
-              <div style="height: 420px; width: 100%;">
+              <div class="return-pred-chart">
                 <v-chart
                   class="chart-container"
                   :option="episodeReturnPredOption"
@@ -845,33 +828,27 @@
                 />
               </div>
               <div v-if="episodeReturnPredMetricsRows.length > 0" class="return-pred-metrics">
-                <div class="metrics-caption">分类统计（每个 Horizon 自动阈值：F1 最大）</div>
+                <div class="metrics-caption">方向值统计（仅模型决策日预测；红=偏未来上涨，绿=偏未来下跌，灰=不明确）</div>
                 <table class="metrics-table">
                   <thead>
                     <tr>
-                      <th>Horizon</th>
-                      <th>阈值</th>
-                      <th>TP</th>
-                      <th>FP</th>
-                      <th>FN</th>
-                      <th>Precision</th>
-                      <th>Recall</th>
-                      <th>F1</th>
-                      <th>正样本率</th>
+                      <th>方向阈值</th>
+                      <th>看涨天数</th>
+                      <th>看跌天数</th>
+                      <th>不明确</th>
+                      <th>平均分</th>
+                      <th>强信号均值</th>
                       <th>有效样本</th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="row in episodeReturnPredMetricsRows" :key="`rp-m-${row.h}`">
-                      <td>{{ `H${row.h}d` }}</td>
+                    <tr v-for="row in episodeReturnPredMetricsRows" :key="row.name">
                       <td>{{ row.threshold.toFixed(2) }}</td>
-                      <td>{{ row.tp }}</td>
-                      <td>{{ row.fp }}</td>
-                      <td>{{ row.fn }}</td>
-                      <td>{{ (row.precision * 100).toFixed(1) }}%</td>
-                      <td>{{ (row.recall * 100).toFixed(1) }}%</td>
-                      <td>{{ (row.f1 * 100).toFixed(1) }}%</td>
-                      <td>{{ (row.posRate * 100).toFixed(1) }}%</td>
+                      <td>{{ row.bullish }}</td>
+                      <td>{{ row.bearish }}</td>
+                      <td>{{ row.neutral }}</td>
+                      <td>{{ row.meanScore.toFixed(3) }}</td>
+                      <td>{{ row.meanAbsSignal.toFixed(3) }}</td>
                       <td>{{ row.valid }}</td>
                     </tr>
                   </tbody>
@@ -1026,6 +1003,10 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { View, Delete, VideoPlay, TrendCharts } from '@element-plus/icons-vue'
 import { trainingApi, createTrainingSSE, dataApi, modelsApi } from '../api/index'
+import {
+  RETURN_PRED_DIRECTION_THRESHOLD,
+  buildReturnPredictionDirectionOverlay
+} from '../utils/returnPredictionOverlay'
 
 const router = useRouter()
 const activeMainTab = ref('training')
@@ -1033,10 +1014,12 @@ const activeMainTab = ref('training')
 // Local stocks
 const localStocks = ref([])
 const loadingStocks = ref(false)
+const securityNameLookup = ref({})
 
 // Available pretrained models
 const availableModels = ref([])
 const loadingModels = ref(false)
+const modelsLoaded = ref(false)
 const profileLoading = ref(false)
 const profileError = ref('')
 const modelProfileResult = ref(null)
@@ -1052,7 +1035,7 @@ const config = ref({
   stock_code: '',           // Backward compatibility
   stock_configs: [],        // New: [{code: '600019', dataset: 'train'}, ...]
   seq_length: 60,
-  initial_balance: 10000,
+  initial_balance: 100000,
   initial_stock_owned: 0,
   K_epochs: 20,           // 标准PPO推荐值
   eps_clip: 0.15,        // 降低：更保守的策略更新
@@ -1102,13 +1085,17 @@ const config = ref({
   // Return Prediction (预测头)
   return_prediction: {
     enabled: true,
-    horizons: [1, 5, 10],
-    horizon_weights: [0.5, 0.3, 0.2],
-    loss_weight_initial: 0.5,
-    loss_weight_final: 0.01,
-    aux_weight_min: 0.05,
+    horizons: [20, -20],
+    horizon_weights: [1.0, 1.0],
+    loss_weight_initial: 0.005,
+    loss_weight_final: 0.001,
+    aux_weight_min: 0.001,
+    stage2_aux_decay_steps: 100000,
+    stage2_aux_backbone_grad: false,
     apply_to: 'actor',
-    threshold_return: 0.05,
+    threshold_return: 0.20,
+    target_mode: 'direction_value',
+    direction_value_scale: Math.log(1.2),
     training_stage: 'two_stage',
     stage1_steps: 10000,
     stage1_policy_coef: 0.0,
@@ -1118,7 +1105,7 @@ const config = ref({
     stage1_steps_per_round: 64,
     stage1_eval_every_steps: 50,
     stage1_val_dataset_batches: 64,
-    aux_loss_type: 'focal',
+    aux_loss_type: 'smooth_l1',
     focal_gamma: 2.0,
     focal_alpha_mode: 'auto',
     focal_alpha: 0.25
@@ -1131,13 +1118,17 @@ const resumingSessionId = ref(null)
 
 const defaultReturnPredictionConfig = {
   enabled: true,
-  horizons: [1, 5, 10],
-  horizon_weights: [0.5, 0.3, 0.2],
-  loss_weight_initial: 0.5,
-  loss_weight_final: 0.01,
-  aux_weight_min: 0.05,
+  horizons: [20, -20],
+  horizon_weights: [1.0, 1.0],
+  loss_weight_initial: 0.005,
+  loss_weight_final: 0.001,
+  aux_weight_min: 0.001,
+  stage2_aux_decay_steps: 100000,
+  stage2_aux_backbone_grad: false,
   apply_to: 'actor',
-  threshold_return: 0.05,
+  threshold_return: 0.20,
+  target_mode: 'direction_value',
+  direction_value_scale: Math.log(1.2),
   training_stage: 'two_stage',
   stage1_steps: 1000,
   stage1_policy_coef: 0.0,
@@ -1147,7 +1138,7 @@ const defaultReturnPredictionConfig = {
   stage1_steps_per_round: 64,
   stage1_eval_every_steps: 50,
   stage1_val_dataset_batches: 64,
-  aux_loss_type: 'focal',
+  aux_loss_type: 'smooth_l1',
   focal_gamma: 2.0,
   focal_alpha_mode: 'auto',
   focal_alpha: 0.25
@@ -1183,8 +1174,12 @@ const normalizeReturnPredictionConfig = (rp) => {
     loss_weight_initial: rp?.loss_weight_initial ?? defaultReturnPredictionConfig.loss_weight_initial,
     loss_weight_final: rp?.loss_weight_final ?? defaultReturnPredictionConfig.loss_weight_final,
     aux_weight_min: rp?.aux_weight_min ?? defaultReturnPredictionConfig.aux_weight_min,
+    stage2_aux_decay_steps: rp?.stage2_aux_decay_steps ?? defaultReturnPredictionConfig.stage2_aux_decay_steps,
+    stage2_aux_backbone_grad: rp?.stage2_aux_backbone_grad ?? defaultReturnPredictionConfig.stage2_aux_backbone_grad,
     apply_to: rp?.apply_to ?? defaultReturnPredictionConfig.apply_to,
     threshold_return: rp?.threshold_return ?? defaultReturnPredictionConfig.threshold_return,
+    target_mode: rp?.target_mode ?? defaultReturnPredictionConfig.target_mode,
+    direction_value_scale: rp?.direction_value_scale ?? defaultReturnPredictionConfig.direction_value_scale,
     training_stage: rp?.training_stage ?? defaultReturnPredictionConfig.training_stage,
     stage1_steps: rp?.stage1_steps ?? defaultReturnPredictionConfig.stage1_steps,
     stage1_policy_coef: rp?.stage1_policy_coef ?? defaultReturnPredictionConfig.stage1_policy_coef,
@@ -1232,7 +1227,19 @@ const removeStock = (code) => {
   selectedStockCodes.value = selectedStockCodes.value.filter(c => c !== code)
 }
 
+const formatRowCount = (rowCount) => {
+  const count = Number(rowCount)
+  return Number.isFinite(count) && count > 0 ? `${count}条` : '未统计'
+}
+
+const formatRowCountSuffix = (rowCount) => {
+  const count = Number(rowCount)
+  return Number.isFinite(count) && count > 0 ? ` (${count}条)` : ''
+}
+
 const sessions = ref([])
+const loadingSessions = ref(false)
+const cleaningAbnormalSessions = ref(false)
 const currentSession = ref(null)
 const currentSessionId = ref(null)
 const metricsHistory = ref([])
@@ -1246,7 +1253,7 @@ const episodeHistory = ref([])
 const episodeHistoryVersion = ref(0)  // Version counter for forcing reactivity
 const stage1ValSmoothEnabled = ref(false)
 const stage1ValSmoothWindow = ref(7)
-const stage1ValShownHorizons = ref([1, 5, 10])
+const stage1ValShownHorizons = ref([20, -20])
 
 const stageLabelMap = {
   stage1: '分类阶段',
@@ -1606,10 +1613,17 @@ const statusMap = {
   completed: '已完成',
   failed: '失败',
   pending: '等待中',
-  cancelled: '已取消'
+  cancelled: '已取消',
+  stopped: '已停止',
+  stale: '僵尸',
+  paused: '已暂停'
 }
 
 const isTraining = computed(() => currentSession.value?.status === 'running')
+const abnormalSessionStatuses = ['failed', 'cancelled', 'stopped', 'stale']
+const abnormalSessionsCount = computed(() => {
+  return sessions.value.filter(session => abnormalSessionStatuses.includes(session.status)).length
+})
 const updateCount = computed(() => metricsHistory.value.length)
 const profileBreakdownRows = computed(() => {
   const breakdown = modelProfileResult.value?.parameter_count?.breakdown
@@ -1761,13 +1775,14 @@ const rewardChartOption = computed(() => ({
 }))
 
 const stage1ValAvailableHorizons = computed(() => {
+  if (config.value?.return_prediction?.target_mode === 'direction_value') return []
   const cfgHorizons = Array.isArray(config.value?.return_prediction?.horizons)
-    ? config.value.return_prediction.horizons.map(h => Number(h)).filter(h => Number.isFinite(h) && h > 0)
+    ? config.value.return_prediction.horizons.map(h => Number(h)).filter(h => Number.isFinite(h) && h !== 0)
     : []
   const metricHorizons = new Set()
   const latest = metricsHistoryStage1Val.value[metricsHistoryStage1Val.value.length - 1] || {}
   Object.keys(latest).forEach(k => {
-    const matched = /^return_pred_f1_h(\d+)$/.exec(k)
+    const matched = /^return_pred_f1_h(-?\d+)$/.exec(k)
     if (matched) metricHorizons.add(Number(matched[1]))
   })
   return Array.from(new Set([...cfgHorizons, ...Array.from(metricHorizons)])).sort((a, b) => a - b)
@@ -1805,25 +1820,50 @@ const stage1ValChartOption = computed(() => {
     itemStyle: { color: '#38bdf8' }
   }]
 
-  shownHorizons.forEach((h, idx) => {
-    const key = `return_pred_f1_h${h}`
-    const raw = metrics.map(m => {
-      const val = m[key]
-      return Number.isFinite(Number(val)) ? Number(val) : null
+  const directionValueMode = config.value?.return_prediction?.target_mode === 'direction_value'
+  if (directionValueMode) {
+    const addDirectionMetric = (name, key, color, yAxisIndex = 1) => {
+      const raw = metrics.map(m => {
+        const val = Number(m[key])
+        return Number.isFinite(val) ? val : null
+      })
+      const data = stage1ValSmoothEnabled.value
+        ? calculateMA(raw.map(v => v === null ? 0 : v), stage1ValSmoothWindow.value)
+        : raw
+      series.push({
+        name,
+        type: 'line',
+        data,
+        smooth: true,
+        yAxisIndex,
+        lineStyle: { width: 1.6, color },
+        itemStyle: { color }
+      })
+    }
+    addDirectionMetric('Direction MAE', 'return_pred_direction_mae', '#f59e0b', 0)
+    addDirectionMetric('Direction Sign Acc', 'return_pred_direction_sign_acc', '#10b981', 1)
+    addDirectionMetric('Direction Corr', 'return_pred_direction_corr', '#ec4899', 1)
+  } else {
+    shownHorizons.forEach((h, idx) => {
+      const key = `return_pred_f1_h${h}`
+      const raw = metrics.map(m => {
+        const val = m[key]
+        return Number.isFinite(Number(val)) ? Number(val) : null
+      })
+      const data = stage1ValSmoothEnabled.value
+        ? calculateMA(raw.map(v => v === null ? 0 : v), stage1ValSmoothWindow.value)
+        : raw
+      series.push({
+        name: `Val F1 ${getReturnPredLabel(h)}`,
+        type: 'line',
+        data,
+        smooth: true,
+        yAxisIndex: 1,
+        lineStyle: { width: 1.6, color: ['#f59e0b', '#10b981', '#ec4899', '#a855f7', '#22d3ee'][idx % 5] },
+        itemStyle: { color: ['#f59e0b', '#10b981', '#ec4899', '#a855f7', '#22d3ee'][idx % 5] }
+      })
     })
-    const data = stage1ValSmoothEnabled.value
-      ? calculateMA(raw.map(v => v === null ? 0 : v), stage1ValSmoothWindow.value)
-      : raw
-    series.push({
-      name: `Val F1 H${h}`,
-      type: 'line',
-      data,
-      smooth: true,
-      yAxisIndex: 1,
-      lineStyle: { width: 1.6, color: ['#f59e0b', '#10b981', '#ec4899', '#a855f7', '#22d3ee'][idx % 5] },
-      itemStyle: { color: ['#f59e0b', '#10b981', '#ec4899', '#a855f7', '#22d3ee'][idx % 5] }
-    })
-  })
+  }
 
   return {
     backgroundColor: 'transparent',
@@ -1852,8 +1892,8 @@ const stage1ValChartOption = computed(() => {
       },
       {
         type: 'value',
-        name: 'Val F1',
-        min: 0,
+        name: directionValueMode ? 'Acc/Corr' : 'Val F1',
+        min: directionValueMode ? -1 : 0,
         max: 1,
         nameTextStyle: { color: '#94a3b8' },
         axisLine: { lineStyle: { color: '#334155' } },
@@ -2064,23 +2104,9 @@ const episodeDetailVisible = ref(false)
 const loadingDetail = ref(false)
 const episodeDetailData = ref(null)
 const episodeReturnPredSnapshot = ref(null) // Freeze sub-chart data while dialog is open
-const returnPredAlignMode = ref('future') // future=t+h, decision=t
-const returnPredSelectedHorizons = ref([])
-const returnPredUserTouchedSelection = ref(false)
-const returnPredLastManualHorizons = ref([])
 const returnPredLegendSelected = ref({})
-const returnPredEventOnly = ref(true)
-const returnPredEventWindowRadius = ref(3)
 const returnPredSmoothEnabled = ref(false)
 const returnPredSmoothWindow = ref(5)
-
-const onReturnPredHorizonsChange = () => {
-  returnPredUserTouchedSelection.value = true
-  const selected = normalizeHorizons(returnPredSelectedHorizons.value)
-  if (selected.length > 0) {
-    returnPredLastManualHorizons.value = selected
-  }
-}
 
 const onReturnPredLegendSelectChanged = (evt) => {
   if (!evt || typeof evt.selected !== 'object') return
@@ -2114,15 +2140,13 @@ const loadEpisodeDetail = async (episodeNum) => {
   loadingDetail.value = true
   episodeDetailData.value = null
   episodeReturnPredSnapshot.value = null
-  returnPredUserTouchedSelection.value = false
-  returnPredLastManualHorizons.value = []
-  returnPredSelectedHorizons.value = []
   returnPredLegendSelected.value = {}
   
   try {
     const data = await trainingApi.getEpisode(currentSession.value.id, episodeNum)
     episodeDetailData.value = data
     episodeReturnPredSnapshot.value = JSON.parse(JSON.stringify(data))
+    await resolveSecurityNames([data.stock_code])
   } catch (error) {
     ElMessage.error('无法加载 Episode 详情')
     episodeDetailVisible.value = false
@@ -2134,12 +2158,60 @@ const loadEpisodeDetail = async (episodeNum) => {
 watch(episodeDetailVisible, (visible) => {
   if (!visible) {
     episodeReturnPredSnapshot.value = null
-    returnPredUserTouchedSelection.value = false
-    returnPredLastManualHorizons.value = []
-    returnPredSelectedHorizons.value = []
     returnPredLegendSelected.value = {}
   }
 })
+
+const normalizeSecurityCode = (code) => String(code || '').trim()
+
+const isUsefulSecurityName = (name, code) => {
+  const normalizedName = String(name || '').trim()
+  const normalizedCode = normalizeSecurityCode(code)
+  return Boolean(normalizedName) && normalizedName !== normalizedCode
+}
+
+const findLocalStockName = (code) => {
+  const normalizedCode = normalizeSecurityCode(code)
+  if (!normalizedCode) return ''
+
+  const stock = localStocks.value.find(s => {
+    const localCode = normalizeSecurityCode(s.code)
+    return localCode === normalizedCode || localCode.endsWith(normalizedCode) || normalizedCode.endsWith(localCode)
+  })
+  return stock?.name || ''
+}
+
+const resolveSecurityNames = async (codes) => {
+  const pendingCodes = [...new Set(
+    (codes || [])
+      .map(normalizeSecurityCode)
+      .filter(code => code && !securityNameLookup.value[code])
+  )]
+  if (pendingCodes.length === 0) return
+
+  try {
+    const result = await dataApi.getNames(pendingCodes)
+    securityNameLookup.value = {
+      ...securityNameLookup.value,
+      ...(result.names || {})
+    }
+  } catch (error) {
+    console.warn('Failed to resolve security names:', error)
+  }
+}
+
+const getSecurityDisplayName = (code, explicitName = '') => {
+  const normalizedCode = normalizeSecurityCode(code)
+  if (isUsefulSecurityName(explicitName, normalizedCode)) return String(explicitName).trim()
+
+  const localName = findLocalStockName(normalizedCode)
+  if (isUsefulSecurityName(localName, normalizedCode)) return localName
+
+  const cachedName = securityNameLookup.value[normalizedCode]
+  if (isUsefulSecurityName(cachedName, normalizedCode)) return cachedName
+
+  return normalizedCode || 'Stock'
+}
 
 // Dialog title for episode detail
 const episodeDialogTitle = computed(() => {
@@ -2148,11 +2220,10 @@ const episodeDialogTitle = computed(() => {
   const episode = episodeDetailData.value.episode
   const code = episodeDetailData.value.stock_code
   const name = episodeDetailData.value.stock_name
+  const displayName = getSecurityDisplayName(code, name)
 
-  if (code && name) {
-    return `Episode ${episode} - ${name} (${code}) 详情`
-  } else if (code) {
-    return `Episode ${episode} - ${code} 详情`
+  if (displayName) {
+    return `Episode ${episode} - ${displayName} 详情`
   }
   return `Episode ${episode} 详细分析`
 })
@@ -2224,26 +2295,32 @@ const episodeDetailOption = computed(() => {
       })
     }
   })
-  
+
+  const returnPredHorizonRaw = Array.isArray(episodeDetailData.value.return_pred_horizons)
+    ? episodeDetailData.value.return_pred_horizons.map(h => Number(h))
+    : []
+  const profitPredThreshold = RETURN_PRED_DIRECTION_THRESHOLD
+  const profitPredOverlay = buildReturnPredictionDirectionOverlay({
+    steps,
+    dates,
+    priceReturns,
+    horizons: returnPredHorizonRaw,
+    threshold: profitPredThreshold
+  })
+  const profitPredByIndex = profitPredOverlay.scoreByDecisionIndex
+
+
   return {
     backgroundColor: '#1e293b',
-    title: { 
+    title: {
       text: (() => {
         const code = episodeDetailData.value.stock_code
-        if (!code) return `Episode ${episodeDetailData.value.episode} [Stock] 详情`
-        
-        // Robust matching: exact string match or suffix match (e.g. '3848' matches '003848')
-        const stock = localStocks.value.find(s => {
-             const sCode = String(s.code)
-             const tCode = String(code)
-             return sCode === tCode || sCode.endsWith(tCode) || tCode.endsWith(sCode)
-        })
-        const stockName = stock ? `${stock.name} (${String(code)})` : String(code)
-        
+        const stockName = getSecurityDisplayName(code, episodeDetailData.value.stock_name)
+
         return `Episode ${episodeDetailData.value.episode} [${stockName}] 详情 (Reward: ${episodeDetailData.value.total_reward})`
       })(),
       left: 'center',
-      textStyle: { color: '#f8fafc' } 
+      textStyle: { color: '#f8fafc' }
     },
     tooltip: {
       trigger: 'axis',
@@ -2286,6 +2363,14 @@ const episodeDetailOption = computed(() => {
         
         const actionVal = step.action_value !== undefined ? (step.action_value * 100).toFixed(1) + '%' : 'N/A'
         html += `<tr><td style="color:#94a3b8">Action:</td><td style="color:${actionColor}">${step.action_type.toUpperCase()} (${actionVal})</td></tr>`
+
+        if (profitPredByIndex.has(index)) {
+          const point = profitPredByIndex.get(index)
+          const score = Number(point.score)
+          const predColor = score >= profitPredThreshold ? '#ef4444' : (score <= -profitPredThreshold ? '#22c55e' : '#94a3b8')
+          const directionText = score >= profitPredThreshold ? '偏上涨' : (score <= -profitPredThreshold ? '偏下跌' : '不明确')
+          html += `<tr><td style="color:#94a3b8">方向值:</td><td style="color:${predColor}">${directionText} value=${score.toFixed(3)}</td></tr>`
+        }
         
         if (step.trade_amount > 0) {
             html += `<tr><td style="color:#94a3b8">Trade:</td><td style="color:#e2e8f0">${step.trade_amount} shares</td></tr>`
@@ -2293,13 +2378,13 @@ const episodeDetailOption = computed(() => {
              // Show why trade didn't happen if action was significant
              html += `<tr><td style="color:#94a3b8">Trade:</td><td style="color:#64748b">0 (Invalid)</td></tr>`
         }
-        
+
         html += `</table>`
         return html
       }
     },
     legend: {
-      data: ['基准收益 (Price)', '策略收益 (Asset)'],
+      data: ['基准收益 (Price)', '策略收益 (Asset)', '分类头看涨段', '分类头看跌段'],
       top: 30,
       textStyle: { color: '#94a3b8' }
     },
@@ -2344,23 +2429,55 @@ const episodeDetailOption = computed(() => {
         itemStyle: { color: '#f59e0b' },
         lineStyle: { width: 2 },
         areaStyle: { opacity: 0.1 }
+      },
+      {
+        name: '分类头看涨段',
+        type: 'line',
+        data: profitPredOverlay.bullishPriceLine,
+        connectNulls: false,
+        showSymbol: false,
+        smooth: true,
+        lineStyle: { color: '#ef4444', width: 4 },
+        z: 18
+      },
+      {
+        name: '分类头看跌段',
+        type: 'line',
+        data: profitPredOverlay.bearishPriceLine,
+        connectNulls: false,
+        showSymbol: false,
+        smooth: true,
+        lineStyle: { color: '#22c55e', width: 4 },
+        z: 18
       }
     ]
   }
 })
 
-const returnPredLineColors = ['#f97316', '#eab308', '#22c55e', '#06b6d4', '#a855f7']
-const returnPredPointColors = ['#fb7185', '#f59e0b', '#16a34a', '#0ea5e9', '#8b5cf6']
-
 const normalizeHorizons = (horizons) => {
   const deduped = []
   ;(horizons || []).forEach(h => {
     const num = Number(h)
-    if (Number.isFinite(num) && num > 0 && !deduped.includes(num)) {
+    if (Number.isFinite(num) && num !== 0 && !deduped.includes(num)) {
       deduped.push(num)
     }
   })
   return deduped
+}
+
+const getReturnPredHorizonDays = h => Math.abs(Number(h) || 0)
+
+const getReturnPredLabel = h => {
+  const days = getReturnPredHorizonDays(h)
+  const threshold = Number(
+    episodeReturnPredSnapshot.value?.return_pred_threshold ??
+    episodeDetailData.value?.return_pred_threshold ??
+    config.value?.return_prediction?.threshold_return ??
+    0.2
+  )
+  const pct = (Number.isFinite(threshold) ? threshold * 100 : 20).toFixed(0)
+  if (Number(h) < 0) return `${days}日跌破-${pct}%`
+  return `${days}日上涨+${pct}%`
 }
 
 const getReturnPredHorizons = (steps, detailSnapshot) => {
@@ -2369,7 +2486,19 @@ const getReturnPredHorizons = (steps, detailSnapshot) => {
     : []
   const samplePred = steps.find(s => Array.isArray(s.return_pred))
   const predLen = samplePred?.return_pred?.length || 0
-  const fallbackHorizons = Array.from({ length: predLen }, (_, i) => i + 1)
+  const configuredHorizons = normalizeHorizons(config.value?.return_prediction?.horizons || [])
+  const targetMode = String(detailSnapshot?.return_pred_target_mode || '').toLowerCase()
+
+  if (targetMode === 'direction_value' || predLen === 1) {
+    const positiveHorizon = normalizeHorizons(horizonsFromDetail).find(h => h > 0) ??
+      configuredHorizons.find(h => h > 0) ??
+      20
+    return [Math.abs(Number(positiveHorizon) || 20)]
+  }
+
+  const fallbackHorizons = configuredHorizons.length === predLen
+    ? configuredHorizons
+    : Array.from({ length: predLen }, (_, i) => i + 1)
 
   if (horizonsFromDetail.length > 0) return normalizeHorizons(horizonsFromDetail)
   return normalizeHorizons(fallbackHorizons)
@@ -2393,10 +2522,6 @@ const smoothNullableSeries = (data, windowSize) => {
     return count > 0 ? sum / count : null
   })
 }
-
-const applyVisibilityMask = (data, visibilityMask) => (
-  data.map((v, idx) => (visibilityMask[idx] ? v : null))
-)
 
 const episodeReturnPredBase = computed(() => {
   const detail = episodeReturnPredSnapshot.value
@@ -2425,290 +2550,114 @@ const episodeReturnPredHorizonOptions = computed(() => (
   episodeReturnPredBase.value?.horizons || []
 ))
 
-watch(episodeReturnPredHorizonOptions, (horizons) => {
-  if (!Array.isArray(horizons) || horizons.length === 0) {
-    returnPredSelectedHorizons.value = []
-    returnPredUserTouchedSelection.value = false
-    returnPredLastManualHorizons.value = []
-    return
-  }
-
-  const currentSelected = normalizeHorizons(returnPredSelectedHorizons.value)
-  const selected = currentSelected.filter(h => horizons.includes(h))
-
-  // Initial/default phase: auto-select all available horizons once.
-  if (!returnPredUserTouchedSelection.value) {
-    const autoSelected = selected.length > 0 ? selected : horizons.slice()
-    returnPredSelectedHorizons.value = autoSelected
-    returnPredLastManualHorizons.value = autoSelected.slice()
-    return
-  }
-
-  // User has manually selected: preserve user's subset whenever still valid.
-  if (selected.length > 0) {
-    const changed =
-      selected.length !== currentSelected.length ||
-      selected.some((h, i) => h !== currentSelected[i])
-    if (changed) {
-      returnPredSelectedHorizons.value = selected
-    }
-    returnPredLastManualHorizons.value = selected.slice()
-    return
-  }
-
-  // User selected subset is fully invalid in current data, keep one stable fallback.
-  const manualFallback = normalizeHorizons(returnPredLastManualHorizons.value)
-    .filter(h => horizons.includes(h))
-  if (manualFallback.length > 0) {
-    returnPredSelectedHorizons.value = manualFallback
-    returnPredLastManualHorizons.value = manualFallback.slice()
-    return
-  }
-  returnPredSelectedHorizons.value = [horizons[0]]
-  returnPredLastManualHorizons.value = [horizons[0]]
-}, { immediate: true })
-
-const activeReturnPredHorizons = computed(() => {
-  const all = episodeReturnPredHorizonOptions.value
-  const selected = normalizeHorizons(returnPredSelectedHorizons.value)
-    .filter(h => all.includes(h))
-  if (selected.length > 0) return selected
-  if (!returnPredUserTouchedSelection.value) return all
-
-  const manualFallback = normalizeHorizons(returnPredLastManualHorizons.value)
-    .filter(h => all.includes(h))
-  if (manualFallback.length > 0) return manualFallback
-  return all.length > 0 ? [all[0]] : []
-})
-
 const hasEpisodeReturnPredSeries = computed(() => {
   const option = episodeReturnPredOption.value
   return Array.isArray(option?.series) && option.series.length > 0
 })
 
-const returnPredThresholdCandidates = Array.from({ length: 19 }, (_, i) => (i + 1) * 0.05)
-
-const computeAutoThresholdStats = (predSeries, trueSeries) => {
-  const paired = []
-  for (let i = 0; i < predSeries.length; i++) {
-    const p = predSeries[i]
-    const t = trueSeries[i]
-    if (p === null || p === undefined || t === null || t === undefined) continue
-    paired.push({ p: Number(p), t: Number(t) > 0.5 })
-  }
-
-  if (!paired.length) {
-    return {
-      threshold: 0.5,
-      tp: 0,
-      fp: 0,
-      fn: 0,
-      precision: 0,
-      recall: 0,
-      f1: 0,
-      posRate: 0,
-      valid: 0
-    }
-  }
-
-  let best = null
-  for (const thr of returnPredThresholdCandidates) {
-    let tp = 0
-    let fp = 0
-    let fn = 0
-    for (const x of paired) {
-      const predPos = x.p >= thr
-      if (predPos && x.t) tp += 1
-      else if (predPos && !x.t) fp += 1
-      else if (!predPos && x.t) fn += 1
-    }
-    const precision = tp / (tp + fp + 1e-8)
-    const recall = tp / (tp + fn + 1e-8)
-    const f1 = (2 * precision * recall) / (precision + recall + 1e-8)
-    const score = [f1, precision, recall, -Math.abs(thr - 0.5)]
-    if (!best || score[0] > best.score[0] ||
-      (score[0] === best.score[0] && score[1] > best.score[1]) ||
-      (score[0] === best.score[0] && score[1] === best.score[1] && score[2] > best.score[2])) {
-      best = { threshold: thr, tp, fp, fn, precision, recall, f1, score }
-    }
-  }
-
-  const positives = paired.reduce((acc, x) => acc + (x.t ? 1 : 0), 0)
-  return {
-    threshold: best?.threshold ?? 0.5,
-    tp: best?.tp ?? 0,
-    fp: best?.fp ?? 0,
-    fn: best?.fn ?? 0,
-    precision: best?.precision ?? 0,
-    recall: best?.recall ?? 0,
-    f1: best?.f1 ?? 0,
-    posRate: positives / paired.length,
-    valid: paired.length
-  }
-}
-
 const episodeReturnPredMetricsRows = computed(() => {
   const base = episodeReturnPredBase.value
   if (!base) return []
 
-  const { steps, n, horizonIndexMap } = base
-  const horizons = activeReturnPredHorizons.value
-  if (!horizons.length) return []
+  const overlay = buildReturnPredictionDirectionOverlay({
+    steps: base.steps,
+    dates: base.dates,
+    priceReturns: Array(base.n).fill(0),
+    horizons: base.horizons,
+    threshold: RETURN_PRED_DIRECTION_THRESHOLD
+  })
+  const points = overlay.points || []
+  if (!points.length) return []
 
-  const predRaw = Array.from({ length: horizons.length }, () => Array(n).fill(null))
-  const trueRaw = Array.from({ length: horizons.length }, () => Array(n).fill(null))
+  const threshold = Number(overlay.threshold ?? RETURN_PRED_DIRECTION_THRESHOLD)
+  const bullish = points.filter(p => p.score >= threshold).length
+  const bearish = points.filter(p => p.score <= -threshold).length
+  const neutral = points.length - bullish - bearish
+  const meanScore = points.reduce((acc, p) => acc + p.score, 0) / points.length
+  const strongSignals = points.filter(p => Math.abs(p.score) >= threshold)
+  const meanAbsSignal = strongSignals.length > 0
+    ? strongSignals.reduce((acc, p) => acc + Math.abs(p.score), 0) / strongSignals.length
+    : 0
 
-  for (let t = 0; t < n; t++) {
-    const step = steps[t]
-    if (!Array.isArray(step.return_pred) || !Array.isArray(step.return_targets)) continue
-    const masks = Array.isArray(step.return_masks) ? step.return_masks : []
-
-    horizons.forEach((h, i) => {
-      const srcIdx = horizonIndexMap.get(h)
-      if (srcIdx === undefined) return
-      const mask = masks[srcIdx] !== undefined ? Number(masks[srcIdx]) : 1
-      if (!Number.isFinite(mask) || mask <= 0) return
-
-      const alignedIdx = returnPredAlignMode.value === 'future' ? t + h : t
-      if (alignedIdx < 0 || alignedIdx >= n) return
-
-      const pred = Number(step.return_pred[srcIdx])
-      const target = Number(step.return_targets[srcIdx])
-      if (Number.isFinite(pred)) predRaw[i][alignedIdx] = pred
-      if (Number.isFinite(target)) trueRaw[i][alignedIdx] = target
-    })
-  }
-
-  return horizons.map((h, i) => ({
-    h,
-    ...computeAutoThresholdStats(predRaw[i], trueRaw[i])
-  }))
+  return [{
+    name: 'direction',
+    threshold,
+    bullish,
+    bearish,
+    neutral,
+    meanScore,
+    meanAbsSignal,
+    valid: points.length
+  }]
 })
 
 const episodeReturnPredOption = computed(() => {
   const base = episodeReturnPredBase.value
   if (!base) return {}
 
-  const { steps, dates, n, horizonIndexMap } = base
-  const horizons = activeReturnPredHorizons.value
-  if (!horizons.length) return {}
-
-  const predRaw = Array.from({ length: horizons.length }, () => Array(n).fill(null))
-  const trueRaw = Array.from({ length: horizons.length }, () => Array(n).fill(null))
-  const sourceStepData = Array.from({ length: horizons.length }, () => Array(n).fill(null))
-
-  for (let t = 0; t < n; t++) {
-    const step = steps[t]
-    if (!Array.isArray(step.return_pred) || !Array.isArray(step.return_targets)) continue
-    const masks = Array.isArray(step.return_masks) ? step.return_masks : []
-
-    horizons.forEach((h, i) => {
-      const srcIdx = horizonIndexMap.get(h)
-      if (srcIdx === undefined) return
-
-      const mask = masks[srcIdx] !== undefined ? Number(masks[srcIdx]) : 1
-      if (!Number.isFinite(mask) || mask <= 0) return
-
-      const alignedIdx = returnPredAlignMode.value === 'future' ? t + h : t
-      if (alignedIdx < 0 || alignedIdx >= n) return
-
-      const predVal = step.return_pred[srcIdx]
-      const targetVal = step.return_targets[srcIdx]
-      const predNum = Number(predVal)
-      const targetNum = Number(targetVal)
-
-      if (Number.isFinite(predNum)) predRaw[i][alignedIdx] = predNum
-      if (Number.isFinite(targetNum)) trueRaw[i][alignedIdx] = targetNum
-      sourceStepData[i][alignedIdx] = t
-    })
-  }
-
-  const positiveRates = horizons.map((_, i) => {
-    let valid = 0
-    let positive = 0
-    trueRaw[i].forEach(v => {
-      if (v === null || v === undefined) return
-      valid += 1
-      if (v > 0.5) positive += 1
-    })
-    return valid > 0 ? positive / valid : null
+  const { dates, n } = base
+  const overlay = buildReturnPredictionDirectionOverlay({
+    steps: base.steps,
+    dates,
+    priceReturns: Array(n).fill(0),
+    horizons: base.horizons,
+    threshold: RETURN_PRED_DIRECTION_THRESHOLD
   })
+  if (!overlay.points?.length) return {}
 
-  const visibilityMask = Array(n).fill(!returnPredEventOnly.value)
-  if (returnPredEventOnly.value) {
-    let hasEvent = false
-    const radius = Math.max(1, Number(returnPredEventWindowRadius.value) || 3)
+  const smoothWindow = Number(returnPredSmoothWindow.value) || 5
+  const rawScoreLine = overlay.directionScoreLine
+  const scoreLine = returnPredSmoothEnabled.value
+    ? smoothNullableSeries(rawScoreLine, smoothWindow)
+    : rawScoreLine.slice()
+  const threshold = Number(overlay.threshold ?? RETURN_PRED_DIRECTION_THRESHOLD)
+  const bullishLine = scoreLine.map(v => (v !== null && v >= threshold ? v : null))
+  const bearishLine = scoreLine.map(v => (v !== null && v <= -threshold ? v : null))
+  const neutralLine = scoreLine.map(v => (v !== null && Math.abs(v) < threshold ? v : null))
 
-    trueRaw.forEach(series => {
-      series.forEach((v, idx) => {
-        if (v !== null && v > 0.5) {
-          hasEvent = true
-          const start = Math.max(0, idx - radius)
-          const end = Math.min(n - 1, idx + radius)
-          for (let j = start; j <= end; j++) visibilityMask[j] = true
-        }
-      })
-    })
-
-    if (!hasEvent) visibilityMask.fill(true)
-  }
-
-  const predDisplay = predRaw.map(series => {
-    const smoothed = returnPredSmoothEnabled.value
-      ? smoothNullableSeries(series, Number(returnPredSmoothWindow.value) || 5)
-      : series.slice()
-    return applyVisibilityMask(smoothed, visibilityMask)
-  })
-
-  const trueDisplay = trueRaw.map(series => applyVisibilityMask(series, visibilityMask))
-  const trueEventDisplay = trueDisplay.map(series => series.map(v => (
-    v !== null && v > 0.5 ? 1 : null
-  )))
-  const diffDisplay = predDisplay.map((series, i) => series.map((v, idx) => {
-    const t = trueDisplay[i][idx]
-    if (v === null || t === null) return null
-    return v - t
-  }))
-
-  const titleAlign = returnPredAlignMode.value === 'future' ? '未来日对齐(t+h)' : '决策日对齐(t)'
-  const titleFilter = returnPredEventOnly.value ? ` | 事件窗口 ±${returnPredEventWindowRadius.value}` : ' | 全样本'
-
-  const series = []
-  horizons.forEach((h, i) => {
-    const lineColor = returnPredLineColors[i % returnPredLineColors.length]
-    const pointColor = returnPredPointColors[i % returnPredPointColors.length]
-
-    series.push({
-      name: `H${h} Pred`,
+  const series = [
+    {
+      name: '看涨方向线',
       type: 'line',
-      data: predDisplay[i],
+      data: bullishLine,
+      connectNulls: false,
       showSymbol: false,
-      smooth: false,
-      sampling: 'lttb',
-      lineStyle: { width: 1.8, color: lineColor, opacity: 0.95 },
-      itemStyle: { color: lineColor },
-      emphasis: { focus: 'series' }
-    })
-
-    series.push({
-      name: `H${h} True(1)`,
-      type: 'scatter',
-      data: trueEventDisplay[i],
-      symbol: 'circle',
-      symbolSize: 8,
-      itemStyle: { color: pointColor, borderColor: '#f8fafc', borderWidth: 1 },
+      smooth: true,
+      lineStyle: { color: '#ef4444', width: 3 },
+      z: 12
+    },
+    {
+      name: '看跌方向线',
+      type: 'line',
+      data: bearishLine,
+      connectNulls: false,
+      showSymbol: false,
+      smooth: true,
+      lineStyle: { color: '#22c55e', width: 3 },
+      z: 12
+    },
+    {
+      name: '方向不明确',
+      type: 'line',
+      data: neutralLine,
+      connectNulls: false,
+      showSymbol: false,
+      smooth: true,
+      lineStyle: { color: '#64748b', width: 2, type: 'dashed' },
       z: 10
-    })
-  })
-
-  if (series.length > 0) {
-    series[0].markLine = {
-      silent: true,
-      symbol: 'none',
-      label: { formatter: '0.5 阈值', color: '#94a3b8', position: 'end' },
-      lineStyle: { color: '#64748b', type: 'dashed', width: 1.2 },
-      data: [{ yAxis: 0.5 }]
     }
+  ]
+
+  series[0].markLine = {
+    silent: true,
+    symbol: 'none',
+    label: { color: '#94a3b8', position: 'end' },
+    lineStyle: { color: '#64748b', type: 'dashed', width: 1.1 },
+    data: [
+      { yAxis: 0, label: { formatter: '0 中性' } },
+      { yAxis: threshold, label: { formatter: `+${threshold.toFixed(2)} 看涨` } },
+      { yAxis: -threshold, label: { formatter: `-${threshold.toFixed(2)} 看跌` } }
+    ]
   }
 
   const legendData = series.map(s => s.name)
@@ -2721,7 +2670,7 @@ const episodeReturnPredOption = computed(() => {
   return {
     backgroundColor: '#0f172a',
     title: {
-      text: `收益率超过阈值预测概率 (${titleAlign}${titleFilter})`,
+      text: '未来1个月 tanh 方向值线（决策日预测）',
       left: 'center',
       textStyle: { color: '#f8fafc', fontSize: 13 }
     },
@@ -2744,29 +2693,13 @@ const episodeReturnPredOption = computed(() => {
         if (idx === undefined || idx === null) return ''
 
         let html = `<div style="font-weight:bold;border-bottom:1px solid #475569;padding-bottom:4px;margin-bottom:4px;">${dates[idx]}</div>`
-        horizons.forEach((h, i) => {
-          const p = predDisplay[i][idx]
-          const t = trueDisplay[i][idx]
-          if (p === null && t === null) return
-
-          const diff = diffDisplay[i][idx]
-          const rate = positiveRates[i]
-          const sourceIdx = sourceStepData[i][idx]
-          const sourceDate = sourceIdx !== null && sourceIdx !== undefined ? dates[sourceIdx] : null
-
-          html += `<div style="margin-top:6px;"><span style="color:#e2e8f0">H${h}d</span> `
-          if (p !== null) html += `<span style="color:${returnPredLineColors[i % returnPredLineColors.length]}">Pred: ${p.toFixed(3)}</span> `
-          if (t !== null) html += `<span style="color:${returnPredPointColors[i % returnPredPointColors.length]}">True: ${t > 0.5 ? 1 : 0}</span> `
-          if (diff !== null) {
-            const diffColor = diff >= 0 ? '#22c55e' : '#ef4444'
-            html += `<span style="color:${diffColor}">Diff: ${diff >= 0 ? '+' : ''}${diff.toFixed(3)}</span> `
-          }
-          if (rate !== null) html += `<span style="color:#cbd5e1">PosRate: ${(rate * 100).toFixed(1)}%</span> `
-          if (returnPredAlignMode.value === 'future' && sourceDate) {
-            html += `<div style="margin-top:2px;color:#94a3b8">Source(t): ${sourceDate}</div>`
-          }
-          html += `</div>`
-        })
+        const point = overlay.scoreByDecisionIndex.get(idx)
+        if (!point) return html
+        const score = Number(point.score)
+        const color = score >= threshold ? '#ef4444' : (score <= -threshold ? '#22c55e' : '#94a3b8')
+        const directionText = score >= threshold ? '偏未来上涨' : (score <= -threshold ? '偏未来下跌' : '方向不明确')
+        html += `<div style="margin-top:6px;color:${color}">${directionText}: value=${score.toFixed(3)}</div>`
+        html += `<div style="margin-top:4px;color:#94a3b8">value 为模型当日预测方向值：-1=偏跌，0=中性，+1=偏涨</div>`
         return html
       }
     },
@@ -2779,8 +2712,8 @@ const episodeReturnPredOption = computed(() => {
     },
     yAxis: {
       type: 'value',
-      name: '概率',
-      min: 0,
+      name: '方向分',
+      min: -1,
       max: 1,
       axisLabel: { color: '#94a3b8' },
       splitLine: { lineStyle: { color: '#334155' } }
@@ -2879,34 +2812,39 @@ const rewardBreakdownChartOption = computed(() => {
     ))
   }
 
-  // Extract reward components with defaults
-  const getComponent = (e, key) => e.reward_breakdown?.[key] ?? 0
-
-  // Default mode components (6 components)
-  const defaultRawData = {
-    '年化收益': episodes.map(e => getComponent(e, 'annualized_return') ?? getComponent(e, 'return')),
-    '差分收益': episodes.map(e => getComponent(e, 'differential_return')),
-    'Treynor比率': episodes.map(e => getComponent(e, 'treynor_ratio')),
-    '下行风险': episodes.map(e => getComponent(e, 'downside_penalty')),
-    '交易成本': episodes.map(e => getComponent(e, 'transaction_penalty')),
-    '无效操作惩罚': episodes.map(e => getComponent(e, 'invalid_penalty'))
+  const getComponent = (e, key) => Number(e.reward_breakdown?.[key] ?? 0)
+  const asPenalty = value => {
+    const numeric = Number(value || 0)
+    return numeric <= 0 ? numeric : -numeric
   }
 
-  // Swing mode components (6 components)
-  const swingRawData = {
-    '策略盈亏': episodes.map(e => getComponent(e, 'swing_pnl')),
-    '超额收益': episodes.map(e => getComponent(e, 'swing_alpha')),
-    '持有奖励': episodes.map(e => getComponent(e, 'holding_bonus')),
-    '交易成本': episodes.map(e => getComponent(e, 'transaction_penalty')),
-    '回撤惩罚': episodes.map(e => getComponent(e, 'drawdown_penalty')),
-    '终端奖励': episodes.map(e => {
-      const tr = getComponent(e, 'terminal_reward')
-      const tdr = getComponent(e, 'terminal_diff_reward')
-      return tr + tdr
-    })
-  }
+  // Values below are signed to match the baseline PPO reward formula.
+  const defaultComponentDefs = [
+    { name: '绝对收益', color: '#22c55e', values: episodes.map(e => getComponent(e, 'absolute_return')) },
+    { name: 'Alpha收益', color: '#3b82f6', values: episodes.map(e => getComponent(e, 'differential_return')) },
+    { name: '交易成本', color: '#f59e0b', values: episodes.map(e => asPenalty(getComponent(e, 'transaction_penalty'))) },
+    { name: '最大回撤', color: '#be123c', values: episodes.map(e => asPenalty(getComponent(e, 'drawdown_penalty'))) }
+  ]
 
-  const rawData = isSwingMode ? swingRawData : defaultRawData
+  const swingComponentDefs = [
+    { name: '策略盈亏', color: '#4CAF50', values: episodes.map(e => getComponent(e, 'swing_pnl')) },
+    { name: '超额收益', color: '#2196F3', values: episodes.map(e => getComponent(e, 'swing_alpha')) },
+    { name: '持有奖励', color: '#FF9800', values: episodes.map(e => getComponent(e, 'holding_bonus')) },
+    { name: '交易成本', color: '#F44336', values: episodes.map(e => asPenalty(getComponent(e, 'transaction_penalty'))) },
+    { name: '回撤惩罚', color: '#9C27B0', values: episodes.map(e => asPenalty(getComponent(e, 'drawdown_penalty'))) },
+    {
+      name: '终端奖励',
+      color: '#00BCD4',
+      values: episodes.map(e => getComponent(e, 'terminal_reward') + getComponent(e, 'terminal_diff_reward'))
+    }
+  ]
+
+  const componentDefs = isSwingMode ? swingComponentDefs : defaultComponentDefs
+  const rawData = Object.fromEntries(componentDefs.map(def => [def.name, def.values]))
+  const rawTotalRewards = episodes.map(e => Number(e.total_reward ?? 0))
+  const displayedTotalRewards = rewardBreakdownMA.value.enabled
+    ? calculateMA(rawTotalRewards, rewardBreakdownMA.value.window)
+    : rawTotalRewards
 
   // Apply MA if enabled
   const displayData = {}
@@ -2925,125 +2863,58 @@ const rewardBreakdownChartOption = computed(() => {
   const startValue = Math.max(0, len - 20)
   const endValue = len > 0 ? len - 1 : 0
 
-  // Default mode series definition
-  const defaultSeries = [
-    {
-      name: '年化收益',
-      type: 'bar',
-      stack: 'positive',
-      data: displayData['年化收益'],
-      itemStyle: { color: '#22c55e' }
-    },
-    {
-      name: '差分收益',
-      type: 'bar',
-      stack: null,
-      data: displayData['差分收益'],
-      itemStyle: { color: '#3b82f6' }
-    },
-    {
-      name: 'Treynor比率',
-      type: 'bar',
-      stack: 'positive',
-      data: displayData['Treynor比率'],
-      itemStyle: { color: '#8b5cf6' }
-    },
-    {
-      name: '下行风险',
-      type: 'bar',
-      stack: 'negative',
-      data: displayData['下行风险'],
-      itemStyle: { color: '#ef4444' }
-    },
-    {
-      name: '交易成本',
-      type: 'bar',
-      stack: 'negative',
-      data: displayData['交易成本'],
-      itemStyle: { color: '#f59e0b' }
-    },
-    {
-      name: '无效操作惩罚',
-      type: 'bar',
-      stack: 'negative',
-      data: displayData['无效操作惩罚'],
-      itemStyle: { color: '#64748b' }
-    }
-  ]
-
-  // Swing mode series definition (6 components)
-  const swingSeries = [
-    {
-      name: '策略盈亏',
-      type: 'bar',
-      stack: 'reward',
-      data: displayData['策略盈亏'],
-      itemStyle: { color: '#4CAF50' }
-    },
-    {
-      name: '超额收益',
-      type: 'bar',
-      stack: 'reward',
-      data: displayData['超额收益'],
-      itemStyle: { color: '#2196F3' }
-    },
-    {
-      name: '持有奖励',
-      type: 'bar',
-      stack: 'reward',
-      data: displayData['持有奖励'],
-      itemStyle: { color: '#FF9800' }
-    },
-    {
-      name: '交易成本',
-      type: 'bar',
-      stack: 'reward',
-      data: displayData['交易成本'],
-      itemStyle: { color: '#F44336' }
-    },
-    {
-      name: '回撤惩罚',
-      type: 'bar',
-      stack: 'reward',
-      data: displayData['回撤惩罚'],
-      itemStyle: { color: '#9C27B0' }
-    },
-    {
-      name: '终端奖励',
-      type: 'bar',
-      stack: 'reward',
-      data: displayData['终端奖励'],
-      itemStyle: { color: '#00BCD4' }
-    }
-  ]
-
-  const legendData = isSwingMode
-    ? ['策略盈亏', '超额收益', '持有奖励', '交易成本', '回撤惩罚', '终端奖励']
-    : ['年化收益', '差分收益', 'Treynor比率', '下行风险', '交易成本', '无效操作惩罚']
+  const series = componentDefs.map(def => ({
+    name: def.name,
+    type: 'bar',
+    stack: 'reward',
+    data: displayData[def.name],
+    itemStyle: { color: def.color }
+  }))
+  const legendData = componentDefs.map(def => def.name)
 
   return {
     backgroundColor: 'transparent',
     title: {
       text: isSwingMode ? 'Reward 组件分解 (Swing模式)' : 'Reward 组件分解',
+      subtext: rewardBreakdownMA.value.enabled
+        ? `当前显示 MA${rewardBreakdownMA.value.window}；tooltip 同时给出原始 Episode Reward`
+        : '组件已按真实 reward 公式带符号展示',
+      subtextStyle: { color: '#64748b', fontSize: 11 },
       textStyle: { color: '#94a3b8', fontSize: 14 }
     },
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
       formatter: params => {
-        let result = `${params[0].axisValue}<br/>`
-        let total = 0
+        const dataIndex = params[0]?.dataIndex ?? 0
+        const episode = episodes[dataIndex]
+        const rawReward = episode?.total_reward
+        const maLabel = rewardBreakdownMA.value.enabled ? `MA${rewardBreakdownMA.value.window} ` : ''
+        let result = `${params[0].axisValue}`
+        if (episode?.stock_code) result += ` ${episode.stock_code}`
+        result += '<br/>'
+        if (Number.isFinite(rawReward)) {
+          result += `<b>Episode Reward: ${rawReward.toFixed(2)}</b><br/>`
+        }
+        if (rewardBreakdownMA.value.enabled) {
+          const displayedReward = displayedTotalRewards[dataIndex]
+          if (Number.isFinite(displayedReward)) {
+            result += `<b>${maLabel}Reward: ${displayedReward.toFixed(2)}</b><br/>`
+          }
+        }
+        let componentTotal = 0
         params.forEach(p => {
           result += `${p.marker} ${p.seriesName}: ${p.value?.toFixed(2) ?? 0}<br/>`
-          total += p.value || 0
+          componentTotal += p.value || 0
         })
-        result += `<b>总计: ${total.toFixed(2)}</b>`
+        result += `<b>${maLabel}组件合计: ${componentTotal.toFixed(2)}</b>`
         return result
       }
     },
     legend: {
       data: legendData,
       textStyle: { color: '#94a3b8' },
+      type: 'scroll',
       bottom: 0
     },
     dataZoom: [
@@ -3072,7 +2943,7 @@ const rewardBreakdownChartOption = computed(() => {
       axisLabel: { color: '#94a3b8' },
       splitLine: { lineStyle: { color: '#334155' } }
     },
-    series: isSwingMode ? swingSeries : defaultSeries
+    series
   }
 })
 
@@ -3266,11 +3137,16 @@ const runModelProfile = async () => {
   }
 }
 
-const loadSessions = async () => {
+const loadSessions = async ({ refresh = false, limit = 50 } = {}) => {
+  loadingSessions.value = true
   try {
-    sessions.value = await trainingApi.listSessions()
+    sessions.value = await trainingApi.listSessions({
+      params: { refresh, limit }
+    })
   } catch (e) {
     console.error('Failed to load sessions:', e)
+  } finally {
+    loadingSessions.value = false
   }
 }
 
@@ -3324,6 +3200,11 @@ const connectTrainingStream = (sessionId) => {
 }
 
 const startTraining = async () => {
+  if (selectedStockCodes.value.length === 0) {
+    ElMessage.warning('请先选择至少一只训练股票')
+    return
+  }
+
   starting.value = true
 
   // Only clear history if NOT resuming
@@ -3580,12 +3461,8 @@ const appendMetrics = (targetRef, newData, key) => {
 const loadLocalStocks = async () => {
   loadingStocks.value = true
   try {
-    const result = await dataApi.listFiles()
+    const result = await dataApi.listFiles({ params: { include_row_counts: false } })
     localStocks.value = result.files || []
-    // 默认全选所有已下载的股票
-    if (localStocks.value.length > 0 && selectedStockCodes.value.length === 0) {
-      selectedStockCodes.value = localStocks.value.map(s => s.code)
-    }
   } catch (e) {
     console.error('Failed to load local stocks:', e)
   } finally {
@@ -3593,16 +3470,26 @@ const loadLocalStocks = async () => {
   }
 }
 
-const loadAvailableModels = async () => {
+const loadAvailableModels = async ({ force = false } = {}) => {
+  if (modelsLoaded.value && !force) return
   loadingModels.value = true
   try {
-    const result = await modelsApi.list()
+    const result = await modelsApi.list({
+      params: { include_checkpoints: true, limit: 100 }
+    })
     // API returns array directly
     availableModels.value = Array.isArray(result) ? result : []
+    modelsLoaded.value = true
   } catch (e) {
     console.error('Failed to load available models:', e)
   } finally {
     loadingModels.value = false
+  }
+}
+
+const handleModelsDropdownVisible = (visible) => {
+  if (visible) {
+    loadAvailableModels()
   }
 }
 
@@ -3641,7 +3528,7 @@ const viewSession = async (session) => {
         stock_code: c.stock_code || '',
         stock_configs: c.stock_configs || [],
         seq_length: c.seq_length ?? 60,
-        initial_balance: c.initial_balance ?? 10000,
+        initial_balance: c.initial_balance ?? 100000,
         initial_stock_owned: c.initial_stock_owned ?? 0,
         K_epochs: c.K_epochs ?? 20,
         eps_clip: c.eps_clip ?? 0.15,
@@ -3683,12 +3570,18 @@ const viewSession = async (session) => {
         // Return Prediction parameters
         return_prediction: c.return_prediction ?? {
           enabled: true,
-          horizons: [1, 5, 10],
-          horizon_weights: [0.5, 0.3, 0.2],
-          loss_weight_initial: 0.5,
-          loss_weight_final: 0.01,
+          horizons: [20, -20],
+          horizon_weights: [1.0, 1.0],
+          loss_weight_initial: 0.005,
+          loss_weight_final: 0.001,
+          aux_weight_min: 0.001,
+          stage2_aux_decay_steps: 100000,
+          stage2_aux_backbone_grad: false,
           apply_to: 'actor',
-          threshold_return: 0.05
+          threshold_return: 0.20,
+          target_mode: 'direction_value',
+          direction_value_scale: Math.log(1.2),
+          aux_loss_type: 'smooth_l1'
         }
       }
       config.value.stock_configs = normalizeStockConfigs(config.value.stock_configs)
@@ -3739,6 +3632,63 @@ const viewSession = async (session) => {
   }
 }
 
+const clearCurrentSessionState = () => {
+  currentSessionId.value = null
+  currentSession.value = null
+  metricsHistory.value = []
+  metricsHistoryStage1.value = []
+  metricsHistoryStage2.value = []
+  metricsHistoryStage1Val.value = []
+  stage1Sampling.value = null
+  rewardsHistory.value = []
+
+  lastMetricsLength.metrics = 0
+  lastMetricsLength.stage1 = 0
+  lastMetricsLength.stage2 = 0
+  lastMetricsLength.stage1_val = 0
+}
+
+const cleanupAbnormalSessions = async () => {
+  const count = abnormalSessionsCount.value
+
+  try {
+    await ElMessageBox.confirm(
+      `确定要清理异常状态的训练会话吗？\n\n当前列表识别到 ${count} 个失败/取消/停止/僵尸状态会话，后端还会额外扫描 PID 已死亡的 running 会话。\n保留：已完成、等待中、暂停中、PID 存活的运行中会话。\n\n此操作不可恢复。`,
+      '清理异常任务',
+      {
+        confirmButtonText: '确定清理',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    )
+
+    cleaningAbnormalSessions.value = true
+    const result = await trainingApi.deleteFailedSessions()
+    const deletedCount = Number(result?.deleted_count || 0)
+
+    if (deletedCount > 0) {
+      ElMessage.success(`已清理 ${deletedCount} 个异常训练会话`)
+    } else {
+      ElMessage.info('没有异常训练会话被清理')
+    }
+
+    const deletedIds = new Set((result?.deleted_sessions || []).map(item => item.session_id || item.id || item))
+    await loadSessions({ refresh: true })
+
+    if (currentSessionId.value && deletedIds.has(currentSessionId.value)) {
+      closeTrainingStream()
+      clearCurrentSessionState()
+    }
+  } catch (e) {
+    if (e !== 'cancel') {
+      console.error('Failed to cleanup abnormal sessions:', e)
+      ElMessage.error('清理异常会话失败: ' + (e.response?.data?.detail || e.message))
+    }
+  } finally {
+    cleaningAbnormalSessions.value = false
+  }
+}
+
 const deleteSession = async (sessionId) => {
   try {
     await ElMessageBox.confirm(
@@ -3755,20 +3705,8 @@ const deleteSession = async (sessionId) => {
     
     // Clear current session if it was the deleted one
     if (currentSessionId.value === sessionId) {
-      currentSessionId.value = null
-      currentSession.value = null
-      metricsHistory.value = []
-      metricsHistoryStage1.value = []
-      metricsHistoryStage2.value = []
-      metricsHistoryStage1Val.value = []
-      stage1Sampling.value = null
-      rewardsHistory.value = []
-
-      // Reset metrics length tracking
-      lastMetricsLength.metrics = 0
-      lastMetricsLength.stage1 = 0
-      lastMetricsLength.stage2 = 0
-      lastMetricsLength.stage1_val = 0
+      closeTrainingStream()
+      clearCurrentSessionState()
     }
     
     ElMessage.success('训练记录已删除')
@@ -3809,7 +3747,7 @@ const openResumeEditor = async (session) => {
         stock_code: c.stock_code || '',
         stock_configs: c.stock_configs || [],
         seq_length: c.seq_length ?? 60,
-        initial_balance: c.initial_balance ?? 10000,
+        initial_balance: c.initial_balance ?? 100000,
         initial_stock_owned: c.initial_stock_owned ?? 0,
         K_epochs: c.K_epochs ?? 20,
         eps_clip: c.eps_clip ?? 0.15,
@@ -3854,12 +3792,18 @@ const openResumeEditor = async (session) => {
         // Return Prediction parameters
         return_prediction: c.return_prediction ?? {
           enabled: true,
-          horizons: [1, 5, 10],
-          horizon_weights: [0.5, 0.3, 0.2],
-          loss_weight_initial: 0.5,
-          loss_weight_final: 0.01,
+          horizons: [20, -20],
+          horizon_weights: [1.0, 1.0],
+          loss_weight_initial: 0.005,
+          loss_weight_final: 0.001,
+          aux_weight_min: 0.001,
+          stage2_aux_decay_steps: 100000,
+          stage2_aux_backbone_grad: false,
           apply_to: 'actor',
-          threshold_return: 0.05
+          threshold_return: 0.20,
+          target_mode: 'direction_value',
+          direction_value_scale: Math.log(1.2),
+          aux_loss_type: 'smooth_l1'
         }
       }
       config.value.stock_configs = normalizeStockConfigs(config.value.stock_configs)
@@ -3931,7 +3875,6 @@ const goToBacktest = (session) => {
 onMounted(() => {
   loadSessions()
   loadLocalStocks()
-  loadAvailableModels()
 })
 
 onUnmounted(() => {
@@ -4056,6 +3999,16 @@ onUnmounted(() => {
   font-size: 12px;
 }
 
+.episode-detail-body {
+  width: 100%;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
 // Chart wrapper for individual charts with controls
 .chart-wrapper {
   display: flex;
@@ -4064,6 +4017,12 @@ onUnmounted(() => {
 
 .return-pred-panel {
   width: 100%;
+}
+
+.return-pred-chart {
+  height: 300px;
+  width: 100%;
+  min-height: 300px;
 }
 
 .chart-header {

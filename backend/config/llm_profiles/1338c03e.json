@@ -6,5 +6,5 @@
   "model": "Qwen3-235B-A22B-Thinking",
   "temperature": 0.2,
   "include_history_days": 60,
-  "api_key": "Token-123!!"
+  "api_key": ""
 }

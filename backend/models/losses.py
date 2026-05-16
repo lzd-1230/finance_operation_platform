@@ -24,8 +24,8 @@ class ReturnPredictionLoss(nn.Module):
 
     def __init__(
         self,
-        horizons: Tuple[int, ...] = (1, 5, 10),
-        horizon_weights: Tuple[float, ...] = (0.5, 0.3, 0.2)
+        horizons: Tuple[int, ...] = (20, -20),
+        horizon_weights: Tuple[float, ...] = (1.0, 1.0)
     ):
         """
         初始化收益率预测损失
@@ -138,8 +138,8 @@ class ReturnPredictionFocalLoss(nn.Module):
 
     def __init__(
         self,
-        horizons: Tuple[int, ...] = (1, 5, 10),
-        horizon_weights: Tuple[float, ...] = (0.5, 0.3, 0.2),
+        horizons: Tuple[int, ...] = (20, -20),
+        horizon_weights: Tuple[float, ...] = (1.0, 1.0),
         gamma: float = 2.0,
         alpha_mode: str = "auto",
         alpha: float = 0.25,
@@ -220,6 +220,44 @@ class ReturnPredictionFocalLoss(nn.Module):
         total_loss = weighted_errors.sum()
         num_valid = masks.sum() + 1e-8
         return total_loss / num_valid
+
+
+class ReturnPredictionValueLoss(nn.Module):
+    """
+    SmoothL1 loss for scalar return direction value in [-1, 1].
+
+    The prediction target follows AlphaGo-Zero-style value semantics:
+    -1 means future return is bearish, 0 neutral, +1 bullish.
+    """
+
+    def __init__(self, beta: float = 1.0):
+        super().__init__()
+        self.beta = float(beta)
+
+    def forward(
+        self,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+        masks: torch.Tensor
+    ) -> torch.Tensor:
+        if predictions.dim() == 1:
+            predictions = predictions.unsqueeze(-1)
+        if targets.dim() == 1:
+            targets = targets.unsqueeze(-1)
+        if masks.dim() == 1:
+            masks = masks.unsqueeze(-1)
+
+        errors = nn.functional.smooth_l1_loss(
+            predictions,
+            targets,
+            reduction="none",
+            beta=self.beta,
+        )
+        masked_errors = errors * masks
+        valid = masks.sum()
+        if valid <= 0:
+            return masked_errors.sum() * 0.0
+        return masked_errors.sum() / valid
 
 
 if __name__ == "__main__":

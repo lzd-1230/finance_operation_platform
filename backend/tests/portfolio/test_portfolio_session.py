@@ -32,6 +32,7 @@ import tempfile
 import shutil
 import json
 import time
+import signal
 from unittest.mock import Mock, patch, MagicMock
 from datetime import datetime
 
@@ -174,6 +175,10 @@ class TestTrainingLifecycle:
             call_args = mock_popen.call_args
             assert '--session-id' in call_args[0][0]
             assert session_id in call_args[0][0]
+            if sys.platform == 'win32':
+                assert 'creationflags' in call_args.kwargs
+            else:
+                assert call_args.kwargs.get('start_new_session') is True
 
     def test_start_training_already_running(self, clean_manager, sample_config):
         """测试重复启动运行中的训练"""
@@ -252,6 +257,10 @@ class TestTrainingLifecycle:
             # 验证 Popen 调用包含 --resume 标志
             call_args = mock_popen.call_args
             assert '--resume' in call_args[0][0]
+            if sys.platform == 'win32':
+                assert 'creationflags' in call_args.kwargs
+            else:
+                assert call_args.kwargs.get('start_new_session') is True
 
 
 class TestSessionStatus:
@@ -606,6 +615,42 @@ class TestProcessManagement:
 
             # 进程不存在，视为成功
             assert result is True
+
+    def test_terminate_process_uses_process_group_only_for_detached_child(self):
+        """Detached children have pgid == pid, so killing the group is safe."""
+        if sys.platform == 'win32':
+            pytest.skip("POSIX process group behavior")
+
+        with patch('portfolio.trainer.is_process_running') as mock_running, \
+             patch('portfolio.trainer.os.getpgid') as mock_getpgid, \
+             patch('portfolio.trainer.os.killpg') as mock_killpg, \
+             patch('portfolio.trainer.os.kill') as mock_kill:
+            mock_running.side_effect = [True, False]
+            mock_getpgid.return_value = 12345
+
+            result = terminate_process_by_pid(12345)
+
+            assert result is True
+            mock_killpg.assert_called_once()
+            mock_kill.assert_not_called()
+
+    def test_terminate_process_does_not_kill_parent_group_for_legacy_child(self):
+        """Legacy children can share the API server pgid; kill only the PID."""
+        if sys.platform == 'win32':
+            pytest.skip("POSIX process group behavior")
+
+        with patch('portfolio.trainer.is_process_running') as mock_running, \
+             patch('portfolio.trainer.os.getpgid') as mock_getpgid, \
+             patch('portfolio.trainer.os.killpg') as mock_killpg, \
+             patch('portfolio.trainer.os.kill') as mock_kill:
+            mock_running.side_effect = [True, False]
+            mock_getpgid.return_value = 999
+
+            result = terminate_process_by_pid(12345)
+
+            assert result is True
+            mock_kill.assert_called_once_with(12345, signal.SIGTERM)
+            mock_killpg.assert_not_called()
 
 
 class TestSessionDataClass:

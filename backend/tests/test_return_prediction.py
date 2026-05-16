@@ -27,7 +27,8 @@ class TestReturnPredictionHead(unittest.TestCase):
         self.head = ReturnPredictionHead(
             hidden_dim=self.hidden_dim,
             horizons=self.horizons,
-            dropout=0.1
+            dropout=0.1,
+            target_mode="threshold_binary",
         )
 
     def test_single_stock_output_shape(self):
@@ -48,6 +49,42 @@ class TestReturnPredictionHead(unittest.TestCase):
     def test_horizon_scaling(self):
         """分类头不再使用horizon缩放"""
         self.assertFalse(hasattr(self.head, 'horizon_scales'))
+
+    def test_direction_value_mode_outputs_single_bounded_scalar(self):
+        """方向值模式只输出一个 tanh 标量，语义为 -1=偏跌，+1=偏涨"""
+        from models.aux_heads import ReturnPredictionHead
+        head = ReturnPredictionHead(
+            hidden_dim=self.hidden_dim,
+            horizons=(20, -20),
+            dropout=0.0,
+            target_mode="direction_value",
+        )
+        features = torch.randn(8, self.hidden_dim)
+        output = head(features)
+        self.assertEqual(output.shape, (8, 1))
+        self.assertTrue(torch.all(output <= 1.0))
+        self.assertTrue(torch.all(output >= -1.0))
+
+    def test_large_trend_binary_outputs_single_raw_logit(self):
+        """大趋势方向头输出一个未 tanh 裁剪的原始 logit"""
+        from models.aux_heads import ReturnPredictionHead
+        head = ReturnPredictionHead(
+            hidden_dim=self.hidden_dim,
+            horizons=(20, -20),
+            dropout=0.0,
+            target_mode="large_trend_binary",
+        )
+        features = torch.randn(8, self.hidden_dim)
+        with torch.no_grad():
+            for module in head.predictor.modules():
+                if isinstance(module, torch.nn.Linear):
+                    module.weight.zero_()
+                    module.bias.fill_(2.5)
+
+        output = head(features)
+
+        self.assertEqual(output.shape, (8, 1))
+        self.assertTrue(torch.all(output > 1.0))
 
 
 class TestReturnPredictionLoss(unittest.TestCase):
@@ -93,6 +130,19 @@ class TestReturnPredictionLoss(unittest.TestCase):
         self.assertGreater(weight_0, weight_500)
         self.assertGreater(weight_500, weight_1000)
 
+    def test_direction_value_smooth_l1_loss_respects_mask(self):
+        """方向值损失只在有效样本上做 SmoothL1 回归"""
+        from models.losses import ReturnPredictionValueLoss
+        loss_fn = ReturnPredictionValueLoss()
+        predictions = torch.tensor([[0.8], [-0.5], [0.1]], dtype=torch.float32)
+        targets = torch.tensor([[1.0], [-1.0], [-0.9]], dtype=torch.float32)
+        masks = torch.tensor([[1.0], [1.0], [0.0]], dtype=torch.float32)
+        loss = loss_fn(predictions, targets, masks)
+        expected = torch.nn.functional.smooth_l1_loss(
+            predictions[:2], targets[:2], reduction="mean"
+        )
+        self.assertTrue(torch.allclose(loss, expected))
+
 
 class TestReturnPredictionConfig(unittest.TestCase):
     """测试 ReturnPredictionConfig 配置"""
@@ -102,15 +152,77 @@ class TestReturnPredictionConfig(unittest.TestCase):
         from core.config import ReturnPredictionConfig
         config = ReturnPredictionConfig()
         self.assertFalse(config.enabled)
-        self.assertEqual(config.horizons, (1, 5, 10))
-        self.assertEqual(config.horizon_weights, (0.5, 0.3, 0.2))
-        self.assertEqual(config.threshold_return, 0.05)
+        self.assertEqual(config.horizons, (20, -20))
+        self.assertEqual(config.horizon_weights, (1.0, 1.0))
+        self.assertEqual(config.threshold_return, 0.20)
+        self.assertEqual(config.target_mode, "direction_value")
+        self.assertAlmostEqual(config.direction_value_scale, np.log(1.2))
+        self.assertTrue(config.stage2_imitation_enabled)
+        self.assertEqual(config.stage2_imitation_weight_initial, 0.08)
+        self.assertEqual(config.stage2_imitation_weight_final, 0.01)
+        self.assertEqual(config.stage2_imitation_decay_steps, 80000)
 
     def test_config_in_system_config(self):
         """测试配置集成到 SystemConfig"""
         from core.config import SystemConfig
         config = SystemConfig()
         self.assertTrue(hasattr(config, 'return_prediction'))
+
+
+class TestLargeTrendMetrics(unittest.TestCase):
+    """测试大趋势二分类方向头指标"""
+
+    def test_large_trend_binary_metrics_include_baseline_and_balanced_accuracy(self):
+        from agents.ppo import PPOAgent
+
+        agent = object.__new__(PPOAgent)
+        agent.return_pred_target_mode = "large_trend_binary"
+        agent.return_pred_horizons = (20,)
+
+        logits = torch.tensor([[2.0], [-2.0], [2.0], [-2.0]], dtype=torch.float32)
+        targets = torch.tensor([[1.0], [0.0], [0.0], [1.0]], dtype=torch.float32)
+        masks = torch.ones_like(targets)
+
+        metrics = agent._compute_return_prediction_stats(logits, targets, masks)
+
+        self.assertEqual(metrics["return_pred_large_trend_valid_count"], 4.0)
+        self.assertAlmostEqual(metrics["return_pred_large_trend_pos_rate"], 0.5)
+        self.assertAlmostEqual(metrics["return_pred_large_trend_majority_baseline_acc"], 0.5)
+        self.assertAlmostEqual(metrics["return_pred_large_trend_acc"], 0.5)
+        self.assertAlmostEqual(metrics["return_pred_large_trend_balanced_acc"], 0.5)
+        self.assertAlmostEqual(metrics["return_pred_large_trend_precision"], 0.5)
+        self.assertAlmostEqual(metrics["return_pred_large_trend_recall"], 0.5)
+        self.assertAlmostEqual(metrics["return_pred_large_trend_f1"], 0.5)
+        self.assertIn("return_pred_large_trend_prob_mean", metrics)
+        self.assertIn("return_pred_large_trend_prob_std", metrics)
+
+
+class TestBacktestReturnPredictionFormatting(unittest.TestCase):
+    """测试回测输出的收益方向头语义"""
+
+    def test_direction_value_backtest_output_remains_signed_scalar(self):
+        """direction_value 模式应保留 -1 到 1 的方向强度，不应再 sigmoid"""
+        from api.routes.backtest import _format_return_prediction_outputs
+        from core.config import ReturnPredictionConfig
+
+        config = ReturnPredictionConfig(enabled=True, target_mode="direction_value")
+        logits = torch.tensor([[-0.40]], dtype=torch.float32)
+
+        output = _format_return_prediction_outputs(logits, config)
+
+        self.assertEqual(output, [-0.40])
+
+    def test_binary_backtest_output_uses_sigmoid_probability(self):
+        """二分类模式仍输出上涨概率"""
+        from api.routes.backtest import _format_return_prediction_outputs
+        from core.config import ReturnPredictionConfig
+
+        config = ReturnPredictionConfig(enabled=True, target_mode="threshold_binary")
+        logits = torch.tensor([[0.0]], dtype=torch.float32)
+
+        output = _format_return_prediction_outputs(logits, config)
+
+        self.assertEqual(output, [0.5])
 
 
 class TestTrainingSessionMode(unittest.TestCase):

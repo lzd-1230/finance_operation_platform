@@ -53,7 +53,12 @@ class BuyAndHoldBenchmark:
         """
         self.initial_capital = initial_capital
 
-        n_stocks = len(prices)
+        valid_prices = {
+            code: float(price)
+            for code, price in prices.items()
+            if price is not None and float(price) > 0
+        }
+        n_stocks = len(valid_prices)
         if n_stocks == 0:
             return {}
 
@@ -62,6 +67,7 @@ class BuyAndHoldBenchmark:
         total_invested = 0.0
 
         for code, price in prices.items():
+            price = float(price or 0.0)
             if price > 0:
                 shares = capital_per_stock / price
                 positions[code] = shares
@@ -69,7 +75,7 @@ class BuyAndHoldBenchmark:
             else:
                 positions[code] = 0.0
 
-        self.benchmark_shares = total_invested / np.mean(list(prices.values())) if prices else 0
+        self.benchmark_shares = total_invested / np.mean(list(valid_prices.values())) if valid_prices else 0
         self.benchmark_asset = initial_capital
         self.prev_benchmark_asset = initial_capital
 

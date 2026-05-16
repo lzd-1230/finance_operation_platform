@@ -91,8 +91,19 @@ def terminate_process_by_pid(pid: int, grace_seconds: float = 1.0) -> bool:
             time.sleep(0.2)
             return not is_process_running(pid)
 
-        # POSIX path: TERM then KILL fallback
-        os.kill(pid, signal.SIGTERM)
+        # POSIX path: TERM then KILL fallback. New portfolio processes are
+        # started with start_new_session=True, so their PGID equals PID and the
+        # whole process group can be terminated safely. For older/non-detached
+        # children, only kill the direct PID to avoid touching the API server's
+        # process group.
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:
+            pgid = None
+        if pgid == pid:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
         deadline = time.time() + max(0.1, grace_seconds)
         while time.time() < deadline:
             if not is_process_running(pid):
@@ -100,7 +111,10 @@ def terminate_process_by_pid(pid: int, grace_seconds: float = 1.0) -> bool:
             time.sleep(0.05)
 
         if is_process_running(pid):
-            os.kill(pid, signal.SIGKILL)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
             time.sleep(0.1)
         return not is_process_running(pid)
     except Exception as e:
@@ -125,6 +139,12 @@ class PortfolioTrainingSession:
     portfolio_value: float = 0
     portfolio_return: float = 0
     cash_ratio: float = 0
+    current_holdings: Dict[str, int] = field(default_factory=dict)
+    current_weights: Dict[str, float] = field(default_factory=dict)
+    current_target_weights: Dict[str, float] = field(default_factory=dict)
+    current_weight_delta: Dict[str, float] = field(default_factory=dict)
+    current_l1_weight_change: float = 0.0
+    current_turnover: float = 0.0
     error_message: Optional[str] = None
     pid: Optional[int] = None
     model_path: Optional[str] = None
@@ -145,6 +165,12 @@ class PortfolioTrainingSession:
             'portfolio_value': self.portfolio_value,
             'portfolio_return': self.portfolio_return,
             'cash_ratio': self.cash_ratio,
+            'current_holdings': self.current_holdings,
+            'current_weights': self.current_weights,
+            'current_target_weights': self.current_target_weights,
+            'current_weight_delta': self.current_weight_delta,
+            'current_l1_weight_change': self.current_l1_weight_change,
+            'current_turnover': self.current_turnover,
             'error_message': self.error_message,
             'pid': self.pid,
             'model_path': self.model_path
@@ -163,6 +189,12 @@ class PortfolioTrainingSession:
             self.portfolio_value = state.get('portfolio_value', 0)
             self.portfolio_return = state.get('portfolio_return', 0)
             self.cash_ratio = state.get('cash_ratio', 0)
+            self.current_holdings = state.get('current_holdings', {})
+            self.current_weights = state.get('current_weights', {})
+            self.current_target_weights = state.get('current_target_weights', {})
+            self.current_weight_delta = state.get('current_weight_delta', {})
+            self.current_l1_weight_change = float(state.get('current_l1_weight_change', 0.0))
+            self.current_turnover = float(state.get('current_turnover', 0.0))
             self.error_message = state.get('error_message')
             self.pid = state.get('pid')
             self.model_path = state.get('model_path')
@@ -435,15 +467,21 @@ class PortfolioTrainingManager:
             'max_stocks': len(stock_configs),
             'max_stocks_upper_bound': request_data.get('max_stocks_upper_bound', config.portfolio.max_stocks_upper_bound),
             'initial_cash': request_data.get('initial_cash', config.portfolio.initial_cash),
+            'execution_price_type': request_data.get('execution_price_type', config.portfolio.execution_price_type),
+            'rebalance_threshold': request_data.get('rebalance_threshold', config.portfolio.rebalance_threshold),
+            'max_rebalance_l1_change': request_data.get('max_rebalance_l1_change', config.portfolio.max_rebalance_l1_change),
+            'cash_buffer': request_data.get('cash_buffer', config.portfolio.cash_buffer),
             'use_curriculum': request_data.get('use_curriculum', config.portfolio.use_curriculum),
             'variable_context': request_data.get('variable_context', config.portfolio.variable_context),
+            'weight_differential': request_data.get('weight_differential', config.portfolio.weight_differential),
+            'weight_concentration': request_data.get('weight_concentration', config.portfolio.weight_concentration),
             'weight_uncertainty': request_data.get('weight_uncertainty', config.portfolio.weight_uncertainty),
             'uncertainty_threshold': request_data.get('uncertainty_threshold', config.portfolio.uncertainty_threshold),
 
             # Training request params
             'num_episodes': request_data.get('num_episodes', 1000),
             'num_steps_per_episode': request_data.get('num_steps_per_episode', 1000),
-            'pretrained_model_path': request_data.get('pretrained_model_path'),
+            'seed': request_data.get('seed'),
 
             # Model config
             'hidden_dim': config.model.hidden_dim,
@@ -485,11 +523,13 @@ class PortfolioTrainingManager:
             # Build command arguments
             cmd = [python_exe, script_path, '--session-id', session_id, '--config', config_json]
 
-            # Start subprocess
-            # Use CREATE_NEW_PROCESS_GROUP on Windows to allow the process to continue
+            # Start subprocess in its own process group/session so API server
+            # restarts or terminal SIGHUP do not interrupt long training.
             kwargs = {}
             if sys.platform == 'win32':
                 kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            else:
+                kwargs['start_new_session'] = True
 
             # Create log directory and file for subprocess output
             log_dir = get_state_dir() / "logs"
@@ -515,6 +555,7 @@ class PortfolioTrainingManager:
                 env=_clean_env,
                 **kwargs
             )
+            log_fh.close()
 
             print(f"[PortfolioTrainingManager] Training log file: {log_file}")
 
@@ -574,10 +615,13 @@ class PortfolioTrainingManager:
                 '--resume'
             ]
 
-            # Start subprocess
+            # Start subprocess in its own process group/session so API server
+            # restarts or terminal SIGHUP do not interrupt long training.
             kwargs = {}
             if sys.platform == 'win32':
                 kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            else:
+                kwargs['start_new_session'] = True
 
             # Create log directory and file for subprocess output (append mode for resume)
             log_dir = get_state_dir() / "logs"
@@ -603,6 +647,7 @@ class PortfolioTrainingManager:
                 env=_clean_env,
                 **kwargs
             )
+            log_fh.close()
 
             print(f"[PortfolioTrainingManager] Resume training log file: {log_file}")
 
@@ -695,7 +740,7 @@ class PortfolioTrainingManager:
 
         return session.to_dict()
 
-    def list_sessions(self) -> List[Dict[str, Any]]:
+    def list_sessions(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """List all portfolio training sessions."""
         # First, scan for any new/orphaned files on disk
         self._scan_for_new_sessions()
@@ -704,7 +749,11 @@ class PortfolioTrainingManager:
         for session in self.sessions.values():
             session.update_from_state_file()
 
-        return [session.to_dict() for session in self.sessions.values()]
+        sessions = [session.to_dict() for session in self.sessions.values()]
+        sessions.sort(key=lambda item: item.get("start_time") or "", reverse=True)
+        if limit is not None:
+            sessions = sessions[:limit]
+        return sessions
 
 
 # Global portfolio training manager instance

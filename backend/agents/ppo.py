@@ -4,18 +4,22 @@ PPO (Proximal Policy Optimization) Agent implementation.
 
 import os
 import sys
+import copy
+from dataclasses import asdict, fields, is_dataclass
 from typing import Optional, Callable, Dict, Any, List
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.config import TrainingConfig, ModelConfig
+from core.config import TrainingConfig, ModelConfig, ReturnPredictionConfig
 from models.networks import ActorCritic, ContinuousActorCritic
 from agents.buffer import RolloutBuffer
-from models.losses import ReturnPredictionLoss, ReturnPredictionFocalLoss
+from models.losses import ReturnPredictionLoss, ReturnPredictionFocalLoss, ReturnPredictionValueLoss
+from training.normalization import RunningMeanStd, normalize_returns_for_value_loss
 
 
 # Device configuration
@@ -88,21 +92,38 @@ class PPOAgent:
         self.return_prediction_config = return_prediction_config
         self.use_return_prediction = return_prediction_config is not None and return_prediction_config.enabled
         if self.use_return_prediction:
-            self.return_pred_horizons = return_prediction_config.horizons
+            self.return_pred_target_mode = str(
+                getattr(return_prediction_config, 'target_mode', 'direction_value')
+            ).lower()
+            raw_horizons = tuple(getattr(return_prediction_config, 'horizons', (20, -20)))
+            raw_weights = tuple(getattr(return_prediction_config, 'horizon_weights', (1.0,) * len(raw_horizons)))
+            if self.return_pred_target_mode == 'large_trend_binary':
+                positive_horizons = tuple(int(h) for h in raw_horizons if int(h) > 0)
+                horizon = positive_horizons[0] if positive_horizons else abs(int(raw_horizons[0]))
+                self.return_pred_horizons = (horizon,)
+                return_pred_loss_weights = (1.0,)
+            else:
+                self.return_pred_horizons = raw_horizons
+                return_pred_loss_weights = raw_weights
             aux_loss_type = getattr(return_prediction_config, 'aux_loss_type', 'bce')
             self.return_pred_aux_loss_type = str(aux_loss_type).lower()
-            if self.return_pred_aux_loss_type == 'focal':
+            if self.return_pred_target_mode == 'direction_value':
+                self.return_pred_loss_fn = ReturnPredictionValueLoss()
+                self.return_pred_aux_loss_type = 'smooth_l1'
+            elif self.return_pred_aux_loss_type == 'focal':
                 self.return_pred_loss_fn = ReturnPredictionFocalLoss(
-                    horizons=return_prediction_config.horizons,
-                    horizon_weights=return_prediction_config.horizon_weights,
+                    horizons=self.return_pred_horizons,
+                    horizon_weights=return_pred_loss_weights,
                     gamma=getattr(return_prediction_config, 'focal_gamma', 2.0),
                     alpha_mode=getattr(return_prediction_config, 'focal_alpha_mode', 'auto'),
                     alpha=getattr(return_prediction_config, 'focal_alpha', 0.25)
                 )
             else:
+                if self.return_pred_target_mode == 'large_trend_binary':
+                    self.return_pred_aux_loss_type = 'bce'
                 self.return_pred_loss_fn = ReturnPredictionLoss(
-                    horizons=return_prediction_config.horizons,
-                    horizon_weights=return_prediction_config.horizon_weights
+                    horizons=self.return_pred_horizons,
+                    horizon_weights=return_pred_loss_weights
                 )
             self.return_pred_initial_weight = return_prediction_config.loss_weight_initial
             self.return_pred_final_weight = return_prediction_config.loss_weight_final
@@ -111,8 +132,15 @@ class PPOAgent:
             self.return_pred_stage1_steps = int(getattr(return_prediction_config, 'stage1_steps', 20000))
             self.return_pred_stage1_policy_coef = float(getattr(return_prediction_config, 'stage1_policy_coef', 0.0))
             self.return_pred_stage1_freeze_critic = bool(getattr(return_prediction_config, 'stage1_freeze_critic', True))
+            self.return_pred_stage2_aux_decay_steps = int(getattr(return_prediction_config, 'stage2_aux_decay_steps', 100000))
+            self.return_pred_stage2_aux_backbone_grad = bool(getattr(return_prediction_config, 'stage2_aux_backbone_grad', False))
+            self.stage2_imitation_enabled = bool(getattr(return_prediction_config, 'stage2_imitation_enabled', True))
+            self.stage2_imitation_weight_initial = float(getattr(return_prediction_config, 'stage2_imitation_weight_initial', 0.08))
+            self.stage2_imitation_weight_final = float(getattr(return_prediction_config, 'stage2_imitation_weight_final', 0.01))
+            self.stage2_imitation_decay_steps = int(getattr(return_prediction_config, 'stage2_imitation_decay_steps', 80000))
         else:
             self.return_pred_horizons = ()
+            self.return_pred_target_mode = 'threshold_binary'
             self.return_pred_loss_fn = None
             self.return_pred_aux_loss_type = 'bce'
             self.return_pred_aux_weight_min = 0.0
@@ -120,6 +148,12 @@ class PPOAgent:
             self.return_pred_stage1_steps = 0
             self.return_pred_stage1_policy_coef = 1.0
             self.return_pred_stage1_freeze_critic = False
+            self.return_pred_stage2_aux_decay_steps = 0
+            self.return_pred_stage2_aux_backbone_grad = False
+            self.stage2_imitation_enabled = False
+            self.stage2_imitation_weight_initial = 0.0
+            self.stage2_imitation_weight_final = 0.0
+            self.stage2_imitation_decay_steps = 0
 
         # Extract hyperparameters
         self.gamma = self.training_config.gamma
@@ -129,7 +163,7 @@ class PPOAgent:
         # MHV (Multi-Head Value) settings
         self.use_mhv = getattr(self.training_config, 'use_mhv', False)
         self.num_value_heads = getattr(self.training_config, 'num_value_heads', 5) if self.use_mhv else 1
-        self.value_head_weights = getattr(self.training_config, 'value_head_weights', (1.0, 0.5, 5.0, 0.3, 1.0))
+        self.value_head_weights = getattr(self.training_config, 'value_head_weights', (1.0, 1.0, 1.0, 1.0, 1.0))
         self.mhv_head_names = getattr(self.training_config, 'mhv_head_names', ("Return", "Risk", "Alpha", "Efficiency", "Cost"))
 
         # Initialize buffer with MHV support and return prediction support
@@ -156,9 +190,19 @@ class PPOAgent:
         self.use_gae = getattr(self.training_config, 'use_gae', True)
         self.gae_lambda = getattr(self.training_config, 'gae_lambda', 0.95)
         self.normalize_advantage = getattr(self.training_config, 'normalize_advantage', True)
+        self.normalize_returns = bool(getattr(self.training_config, 'normalize_returns', False))
+        self.return_normalization_mode = str(
+            getattr(self.training_config, 'return_normalization_mode', 'std') or 'std'
+        ).lower()
+        self.return_normalization_clip = float(
+            getattr(self.training_config, 'return_normalization_clip', 10.0)
+        )
+        self.return_rms = RunningMeanStd()
         
         # Store continuous mode flag
         self.continuous = continuous
+        self._explicit_training_stage = ""
+        self.stage2_imitation_anchor = None
         
         # Initialize networks based on action space type
         if continuous:
@@ -178,7 +222,8 @@ class PPOAgent:
                 num_value_heads=self.num_value_heads,
                 value_head_weights=self.value_head_weights,
                 use_return_prediction=self.use_return_prediction,
-                return_pred_horizons=self.return_pred_horizons if self.use_return_prediction else (1, 5, 10)
+                return_pred_horizons=self.return_pred_horizons if self.use_return_prediction else (20, -20),
+                return_pred_target_mode=self.return_pred_target_mode,
             ).to(self.device)
 
             # 分离的优化器：actor 和 critic 使用独立的学习率
@@ -207,7 +252,8 @@ class PPOAgent:
                 num_value_heads=self.num_value_heads,
                 value_head_weights=self.value_head_weights,
                 use_return_prediction=self.use_return_prediction,
-                return_pred_horizons=self.return_pred_horizons if self.use_return_prediction else (1, 5, 10)
+                return_pred_horizons=self.return_pred_horizons if self.use_return_prediction else (20, -20),
+                return_pred_target_mode=self.return_pred_target_mode,
             ).to(self.device)
             self.policy_old.load_state_dict(self.policy.state_dict())
         else:
@@ -264,6 +310,87 @@ class PPOAgent:
             return self.entropy_coef
         progress = min(1.0, self.total_updates / self.entropy_decay_steps)
         return self.entropy_coef_end + (self.entropy_coef - self.entropy_coef_end) * (1.0 - progress)
+
+    def set_stage2_imitation_anchor_from_current(self) -> bool:
+        """Freeze the current policy as the Stage2 behavior teacher."""
+        if not self.continuous or not self.stage2_imitation_enabled:
+            self.stage2_imitation_anchor = None
+            return False
+
+        self.stage2_imitation_anchor = copy.deepcopy(self.policy).to(self.device)
+        self.stage2_imitation_anchor.eval()
+        for param in self.stage2_imitation_anchor.parameters():
+            param.requires_grad_(False)
+        return True
+
+    def set_stage2_imitation_anchor_from_checkpoint(self, checkpoint_path: str) -> bool:
+        """Load the Stage1 actor into a frozen Stage2 behavior teacher."""
+        if not self.continuous or not self.stage2_imitation_enabled:
+            self.stage2_imitation_anchor = None
+            return False
+
+        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+        anchor = copy.deepcopy(self.policy).to(self.device)
+        if isinstance(checkpoint, dict) and "actor_state_dict" in checkpoint:
+            anchor.load_actor_state_dict(checkpoint["actor_state_dict"])
+        elif isinstance(checkpoint, dict) and "policy_state_dict" in checkpoint:
+            anchor.load_state_dict(checkpoint["policy_state_dict"], strict=False)
+        else:
+            anchor.load_state_dict(checkpoint, strict=False)
+
+        anchor.eval()
+        for param in anchor.parameters():
+            param.requires_grad_(False)
+        self.stage2_imitation_anchor = anchor
+        return True
+
+    def _get_stage2_imitation_weight(self, stage1_active: bool) -> float:
+        if (
+            stage1_active
+            or not self.continuous
+            or not self.stage2_imitation_enabled
+            or self.stage2_imitation_anchor is None
+        ):
+            return 0.0
+
+        decay_steps = max(0, int(self.stage2_imitation_decay_steps))
+        if decay_steps <= 0:
+            return max(0.0, float(self.stage2_imitation_weight_final))
+
+        stage2_steps = max(0, int(self.total_steps) - max(0, int(self.return_pred_stage1_steps)))
+        progress = min(1.0, stage2_steps / float(decay_steps))
+        weight = float(self.stage2_imitation_weight_initial) + (
+            float(self.stage2_imitation_weight_final) - float(self.stage2_imitation_weight_initial)
+        ) * progress
+        return max(0.0, weight)
+
+    def _compute_stage2_imitation_anchor_loss(
+        self,
+        states: torch.Tensor,
+        weight: float,
+        policy_loss_value: float,
+    ) -> tuple:
+        if weight <= 0.0 or self.stage2_imitation_anchor is None:
+            return torch.tensor(0.0, device=self.device), {}
+
+        with torch.no_grad():
+            _, target_mean, _ = self.stage2_imitation_anchor.actor_forward(states)
+        _, action_mean, _ = self.policy.actor_forward(states)
+        raw_loss = F.smooth_l1_loss(action_mean, target_mean.detach())
+        weighted_loss = float(weight) * raw_loss
+        mae = (action_mean - target_mean.detach()).abs().mean()
+        metrics = {
+            "stage2_imitation_loss": float(weighted_loss.detach().item()),
+            "stage2_imitation_raw_loss": float(raw_loss.detach().item()),
+            "stage2_imitation_weight": float(weight),
+            "stage2_imitation_mae": float(mae.detach().item()),
+            "stage2_imitation_policy_ratio": float(
+                weighted_loss.detach().item() / (abs(float(policy_loss_value)) + 1e-8)
+            ),
+            "stage2_imitation_action_mean": float(action_mean.detach().mean().item()),
+            "stage2_imitation_target_mean": float(target_mean.detach().mean().item()),
+        }
+        return weighted_loss, metrics
     
     def add_callback(self, callback: TrainingCallback) -> None:
         """Add a training callback."""
@@ -402,6 +529,12 @@ class PPOAgent:
         if not self.use_return_prediction:
             return False
 
+        explicit_stage = str(getattr(self, "_explicit_training_stage", "") or "").lower()
+        if explicit_stage == "stage1":
+            return True
+        if explicit_stage == "stage2":
+            return False
+
         mode = str(self.return_pred_training_stage).lower()
         if mode in ('stage1_aux',):
             return True
@@ -409,6 +542,32 @@ class PPOAgent:
             return False
         # Default two-stage behavior
         return self.total_steps < max(0, self.return_pred_stage1_steps)
+
+    def _get_return_pred_aux_weight(self, stage1_active: bool) -> float:
+        """Return the current classification auxiliary loss weight."""
+        if stage1_active:
+            return 1.0
+
+        decay_steps = max(0, int(getattr(self, "return_pred_stage2_aux_decay_steps", 0)))
+        if decay_steps <= 0:
+            weight = float(self.return_pred_final_weight)
+        else:
+            stage2_steps = max(0, int(self.total_steps) - max(0, int(self.return_pred_stage1_steps)))
+            progress = min(1.0, stage2_steps / float(decay_steps))
+            weight = float(self.return_pred_initial_weight) + (
+                float(self.return_pred_final_weight) - float(self.return_pred_initial_weight)
+            ) * progress
+
+        return max(weight, float(self.return_pred_aux_weight_min))
+
+    def _return_pred_detach_backbone(self, stage1_active: bool) -> bool:
+        """Detach classification features from actor backbone during Stage2 by default."""
+        return (
+            self.use_return_prediction
+            and self.continuous
+            and not stage1_active
+            and not bool(getattr(self, "return_pred_stage2_aux_backbone_grad", False))
+        )
 
     @staticmethod
     def _compute_confusion_stats(pred_probs: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor, horizons: tuple):
@@ -477,6 +636,171 @@ class PPOAgent:
             metrics[f'return_pred_f1_h{h}'] = best['f1']
         return metrics
 
+    @staticmethod
+    def _compute_direction_value_stats(pred_values: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor):
+        """Compute regression-style metrics for scalar tanh direction values."""
+        metrics = {}
+        if pred_values is None or targets is None or masks is None or pred_values.numel() == 0:
+            return metrics
+
+        pred_np = pred_values.detach().float().cpu().numpy().reshape(-1)
+        tgt_np = targets.detach().float().cpu().numpy().reshape(-1)
+        msk_np = masks.detach().float().cpu().numpy().reshape(-1) > 0
+        if not np.any(msk_np):
+            return {
+                "return_pred_direction_valid_count": 0.0,
+                "return_pred_direction_mae": 0.0,
+                "return_pred_direction_sign_acc": 0.0,
+                "return_pred_direction_corr": 0.0,
+                "return_pred_direction_pred_mean": 0.0,
+                "return_pred_direction_target_mean": 0.0,
+            }
+
+        pv = pred_np[msk_np]
+        tv = tgt_np[msk_np]
+        pred_sign = np.sign(pv)
+        target_sign = np.sign(tv)
+        sign_mask = np.abs(tv) >= 1e-6
+        sign_acc = float(np.mean(pred_sign[sign_mask] == target_sign[sign_mask])) if np.any(sign_mask) else 0.0
+        corr = 0.0
+        if len(pv) > 1 and np.std(pv) > 1e-8 and np.std(tv) > 1e-8:
+            corr = float(np.corrcoef(pv, tv)[0, 1])
+
+        metrics["return_pred_direction_valid_count"] = float(len(pv))
+        metrics["return_pred_direction_mae"] = float(np.mean(np.abs(pv - tv)))
+        metrics["return_pred_direction_sign_acc"] = sign_acc
+        metrics["return_pred_direction_corr"] = corr
+        metrics["return_pred_direction_pred_mean"] = float(np.mean(pv))
+        metrics["return_pred_direction_target_mean"] = float(np.mean(tv))
+        return metrics
+
+    @staticmethod
+    def _compute_large_trend_binary_stats(pred_logits: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor):
+        """Compute single-logit large-trend classification metrics."""
+        empty = {
+            "return_pred_large_trend_valid_count": 0.0,
+            "return_pred_large_trend_pos_rate": 0.0,
+            "return_pred_large_trend_majority_baseline_acc": 0.0,
+            "return_pred_large_trend_acc": 0.0,
+            "return_pred_large_trend_balanced_acc": 0.0,
+            "return_pred_large_trend_precision": 0.0,
+            "return_pred_large_trend_recall": 0.0,
+            "return_pred_large_trend_f1": 0.0,
+            "return_pred_large_trend_prob_mean": 0.0,
+            "return_pred_large_trend_prob_std": 0.0,
+        }
+        if pred_logits is None or targets is None or masks is None or pred_logits.numel() == 0:
+            return empty
+
+        probs = torch.sigmoid(pred_logits).detach().float().cpu().numpy().reshape(-1)
+        tgt_np = targets.detach().float().cpu().numpy().reshape(-1)
+        msk_np = masks.detach().float().cpu().numpy().reshape(-1) > 0
+        if not np.any(msk_np):
+            return empty
+
+        pv = probs[msk_np]
+        tv = tgt_np[msk_np] >= 0.5
+        pred_pos = pv >= 0.5
+        pred_neg = ~pred_pos
+        true_pos = tv
+        true_neg = ~tv
+
+        tp = float(np.sum(pred_pos & true_pos))
+        tn = float(np.sum(pred_neg & true_neg))
+        fp = float(np.sum(pred_pos & true_neg))
+        fn = float(np.sum(pred_neg & true_pos))
+        valid = float(len(tv))
+        pos_rate = float(np.mean(tv))
+        neg_rate = 1.0 - pos_rate
+        acc = float((tp + tn) / max(valid, 1.0))
+        recall_pos = tp / (tp + fn + 1e-8)
+        recall_neg = tn / (tn + fp + 1e-8)
+        precision = tp / (tp + fp + 1e-8)
+        recall = recall_pos
+        f1 = 2.0 * precision * recall / (precision + recall + 1e-8)
+
+        return {
+            "return_pred_large_trend_valid_count": valid,
+            "return_pred_large_trend_pos_rate": pos_rate,
+            "return_pred_large_trend_majority_baseline_acc": float(max(pos_rate, neg_rate)),
+            "return_pred_large_trend_acc": acc,
+            "return_pred_large_trend_balanced_acc": float(0.5 * (recall_pos + recall_neg)),
+            "return_pred_large_trend_precision": float(precision),
+            "return_pred_large_trend_recall": float(recall),
+            "return_pred_large_trend_f1": float(f1),
+            "return_pred_large_trend_prob_mean": float(np.mean(pv)),
+            "return_pred_large_trend_prob_std": float(np.std(pv)),
+        }
+
+    def _compute_return_prediction_stats(self, predictions: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor):
+        if self.return_pred_target_mode == "direction_value":
+            return self._compute_direction_value_stats(predictions, targets, masks)
+        if self.return_pred_target_mode == "large_trend_binary":
+            return self._compute_large_trend_binary_stats(predictions, targets, masks)
+        return self._compute_confusion_stats(
+            torch.sigmoid(predictions),
+            targets,
+            masks,
+            self.return_pred_horizons
+        )
+
+    @staticmethod
+    def _compute_explained_variance(targets: torch.Tensor, predictions: torch.Tensor) -> float:
+        """Return critic explained variance on the same scale as PPO returns."""
+        targets = torch.squeeze(targets.detach()).float()
+        predictions = torch.squeeze(predictions.detach()).float()
+        target_var = torch.var(targets)
+        if target_var <= 1e-8:
+            return 0.0
+        return float(1.0 - torch.var(targets - predictions) / target_var)
+
+    def _variance_normalized_mse(
+        self,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """MSE scaled by target variance so MHV heads with larger reward ranges do not dominate."""
+        predictions = torch.squeeze(predictions).float()
+        targets = torch.squeeze(targets).float()
+        raw_loss = self.MseLoss(predictions, targets).mean()
+        target_var = torch.var(targets.detach(), unbiased=False)
+        scale = torch.clamp(target_var, min=1.0)
+        return raw_loss / scale, raw_loss, scale
+
+    def _normalize_returns_for_value_loss(
+        self,
+        returns: torch.Tensor,
+        *,
+        update: bool = True,
+    ) -> tuple[torch.Tensor, Dict[str, float]]:
+        """Return critic targets on the configured value-loss scale."""
+        return normalize_returns_for_value_loss(
+            returns,
+            enabled=self.normalize_returns,
+            rms=self.return_rms,
+            mode=self.return_normalization_mode,
+            clip=self.return_normalization_clip,
+            update=update,
+        )
+
+    def _compute_mhv_head_explained_variance(
+        self,
+        component_returns: Optional[torch.Tensor],
+        head_values: Optional[torch.Tensor],
+    ) -> Dict[str, float]:
+        """Compute explained variance per MHV value head on raw component-return scale."""
+        if component_returns is None or head_values is None:
+            return {}
+        metrics: Dict[str, float] = {}
+        num_heads = min(component_returns.shape[-1], head_values.shape[-1], len(self.mhv_head_names))
+        for i in range(num_heads):
+            head_name = self.mhv_head_names[i]
+            metrics[f'explained_variance_{head_name}'] = self._compute_explained_variance(
+                component_returns[:, i],
+                head_values[:, i],
+            )
+        return metrics
+
     def update(self) -> Dict[str, float]:
         """
         Perform PPO policy update.
@@ -496,19 +820,12 @@ class PPOAgent:
         component_returns = None
         if self.use_mhv and self.buffer.reward_components:
             component_returns = self.buffer.compute_component_returns(self.gamma, self.device)
-            # Normalize each component's returns independently
-            if component_returns is not None:
-                component_returns_normalized = []
-                for i in range(component_returns.shape[1]):
-                    comp_ret = component_returns[:, i]
-                    comp_ret_norm = (comp_ret - comp_ret.mean()) / (comp_ret.std() + 1e-8)
-                    component_returns_normalized.append(comp_ret_norm)
-                component_returns_normalized = torch.stack(component_returns_normalized, dim=-1)
         # ================================================================
 
         # Get stored tensors
         old_states, old_actions, old_logprobs, old_state_values = \
             self.buffer.get_tensors(self.device)
+        value_returns, return_norm_metrics = self._normalize_returns_for_value_loss(returns)
 
         # Compute advantages（使用原始尺度的 returns）
         advantages = returns.detach() - old_state_values.detach()
@@ -521,8 +838,17 @@ class PPOAgent:
         total_loss = 0
         policy_losses = []
         value_losses = []
+        mhv_component_value_losses = []
+        mhv_scalar_value_losses = []
+        mhv_component_value_losses_normalized = []
+        mhv_scalar_value_losses_normalized = []
+        mhv_target_scales_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
         entropy_losses = []
         return_pred_losses = []  # Return prediction auxiliary task losses
+        return_pred_raw_losses = []
+        return_pred_weights = []
+        return_pred_policy_ratios = []
+        stage2_imitation_metrics_accum = []
         # MHV: Track individual head losses
         head_losses_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
         # Rollout metrics accumulators
@@ -568,25 +894,39 @@ class PPOAgent:
 
             # ========== Value Loss: MHV vs Single Head ==========
             if self.use_mhv and component_returns is not None and self.continuous:
-                # MHV mode: compute loss for each head separately
-                _, head_values = self.policy.get_multi_head_value(old_states)  # [batch, num_heads]
+                # MHV mode: compute loss for each head separately, while also
+                # anchoring the summed value to the scalar PPO return target.
+                total_value, head_values = self.policy.get_multi_head_value(old_states)  # [batch, 1], [batch, num_heads]
 
                 head_losses = []
+                raw_head_losses = []
                 for i in range(self.num_value_heads):
                     head_value = head_values[:, i]
-                    head_target = component_returns_normalized[:, i]
-                    head_loss = self.MseLoss(head_value, head_target).mean()
+                    head_target = component_returns[:, i]
+                    head_loss, raw_head_loss, target_scale = self._variance_normalized_mse(head_value, head_target)
                     head_losses.append(head_loss)
+                    raw_head_losses.append(raw_head_loss)
 
                     # Track for logging
                     if i < len(self.mhv_head_names):
-                        head_losses_all[self.mhv_head_names[i]].append(head_loss.item())
+                        head_name = self.mhv_head_names[i]
+                        head_losses_all[head_name].append(raw_head_loss.item())
+                        mhv_target_scales_all[head_name].append(target_scale.item())
 
-                # Total value loss = average of all head losses
-                value_loss = 0.5 * sum(head_losses) / len(head_losses)
+                component_value_loss = sum(head_losses) / len(head_losses)
+                raw_component_value_loss = sum(raw_head_losses) / len(raw_head_losses)
+                scalar_value_loss, raw_scalar_value_loss, _ = self._variance_normalized_mse(
+                    torch.squeeze(total_value),
+                    value_returns,
+                )
+                value_loss = 0.5 * (component_value_loss + scalar_value_loss)
+                mhv_component_value_losses.append(raw_component_value_loss.item())
+                mhv_scalar_value_losses.append(raw_scalar_value_loss.item())
+                mhv_component_value_losses_normalized.append(component_value_loss.item())
+                mhv_scalar_value_losses_normalized.append(scalar_value_loss.item())
             else:
                 # Single head mode (original behavior)
-                value_loss = 0.5 * self.MseLoss(state_values, returns).mean()
+                value_loss = 0.5 * self.MseLoss(state_values, value_returns).mean()
             # =====================================================
 
             entropy_loss = -self._get_current_entropy_coef() * dist_entropy
@@ -594,37 +934,46 @@ class PPOAgent:
             # ========== Return Prediction Auxiliary Loss ==========
             return_pred_loss = torch.tensor(0.0, device=self.device)
             if self.use_return_prediction and return_pred_targets is not None and self.continuous:
-                # Predict return classification logits using actor backbone
-                pred_logits = self.policy.predict_returns(old_states)
+                pred_logits = self.policy.predict_returns(
+                    old_states,
+                    detach_backbone=self._return_pred_detach_backbone(stage1_active),
+                )
                 if pred_logits is not None:
                     aux_loss = self.return_pred_loss_fn(
                         pred_logits, return_pred_targets, return_pred_masks
                     )
-                    if stage1_active:
-                        lambda_pred = 1.0
-                    else:
-                        lambda_pred = ReturnPredictionLoss.get_weight_schedule(
-                            self.total_steps,
-                            self.training_config.step_num * self.training_config.episode_num,
-                            initial_weight=self.return_pred_initial_weight,
-                            final_weight=self.return_pred_final_weight
-                        )
-                        lambda_pred = max(lambda_pred, self.return_pred_aux_weight_min)
+                    lambda_pred = self._get_return_pred_aux_weight(stage1_active)
                     return_pred_loss = lambda_pred * aux_loss
                     return_pred_losses.append(return_pred_loss.item())
-                    return_pred_stats_last = self._compute_confusion_stats(
-                        torch.sigmoid(pred_logits),
+                    return_pred_raw_losses.append(aux_loss.item())
+                    return_pred_weights.append(lambda_pred)
+                    return_pred_policy_ratios.append(
+                        return_pred_loss.item() / (abs(policy_loss.mean().item()) + 1e-8)
+                    )
+                    return_pred_stats_last = self._compute_return_prediction_stats(
+                        pred_logits,
                         return_pred_targets,
-                        return_pred_masks,
-                        self.return_pred_horizons
+                        return_pred_masks
                     )
             # ======================================================
+
+            stage2_imitation_loss = torch.tensor(0.0, device=self.device)
+            stage2_imitation_weight = self._get_stage2_imitation_weight(stage1_active)
+            if stage2_imitation_weight > 0.0:
+                stage2_imitation_loss, stage2_imitation_metrics = (
+                    self._compute_stage2_imitation_anchor_loss(
+                        old_states,
+                        stage2_imitation_weight,
+                        policy_loss.mean().item(),
+                    )
+                )
+                stage2_imitation_metrics_accum.append(stage2_imitation_metrics)
 
             # 分离 actor 和 critic 的损失
             if stage1_active:
                 actor_loss = self.return_pred_stage1_policy_coef * policy_loss.mean() + return_pred_loss
             else:
-                actor_loss = policy_loss.mean() + return_pred_loss
+                actor_loss = policy_loss.mean() + return_pred_loss + stage2_imitation_loss
             critic_loss = value_loss + entropy_loss.mean()
 
             # 分别更新 actor 和 critic
@@ -667,12 +1016,14 @@ class PPOAgent:
         # Update counter
         self.total_updates += 1
 
-        # Compute explained_variance
-        returns_var = returns.var()
-        if returns_var > 1e-8:
-            explained_var = max(0.0, 1.0 - (returns - old_state_values.detach()).var() / returns_var)
-        else:
-            explained_var = 0.0
+        with torch.no_grad():
+            _, updated_state_values, _ = self.policy.evaluate(old_states, old_actions)
+            updated_state_values = torch.squeeze(updated_state_values)
+            updated_head_values = None
+            if self.use_mhv and component_returns is not None and self.continuous:
+                _, updated_head_values = self.policy.get_multi_head_value(old_states)
+        explained_var = self._compute_explained_variance(value_returns, updated_state_values)
+        explained_var_old = self._compute_explained_variance(value_returns, old_state_values)
 
         # Compute metrics
         avg_approx_kl = float(np.mean(approx_kl_list)) if approx_kl_list else 0.0
@@ -687,19 +1038,45 @@ class PPOAgent:
             'approx_kl': avg_approx_kl,
             'clip_fraction': avg_clip_frac,
             'explained_variance': float(explained_var),
+            'explained_variance_old': float(explained_var_old),
         }
+        metrics.update(return_norm_metrics)
+        if mhv_component_value_losses:
+            metrics['mhv_component_value_loss'] = float(np.mean(mhv_component_value_losses))
+        if mhv_scalar_value_losses:
+            metrics['mhv_scalar_value_loss'] = float(np.mean(mhv_scalar_value_losses))
+        if mhv_component_value_losses_normalized:
+            metrics['mhv_component_value_loss_normalized'] = float(np.mean(mhv_component_value_losses_normalized))
+        if mhv_scalar_value_losses_normalized:
+            metrics['mhv_scalar_value_loss_normalized'] = float(np.mean(mhv_scalar_value_losses_normalized))
+        metrics.update(self._compute_mhv_head_explained_variance(component_returns, updated_head_values))
 
         # Return Prediction: Add auxiliary loss to metrics
         if return_pred_losses:
             metrics['return_pred_loss'] = np.mean(return_pred_losses)
+            metrics['return_pred_raw_loss'] = np.mean(return_pred_raw_losses) if return_pred_raw_losses else 0.0
+            metrics['return_pred_weight'] = np.mean(return_pred_weights) if return_pred_weights else 0.0
+            metrics['return_pred_aux_policy_ratio'] = (
+                np.mean(return_pred_policy_ratios) if return_pred_policy_ratios else 0.0
+            )
+            metrics['return_pred_backbone_detached'] = (
+                1.0 if self._return_pred_detach_backbone(stage1_active) else 0.0
+            )
             metrics['return_pred_stage'] = 1.0 if stage1_active else 2.0
             metrics.update(return_pred_stats_last)
+
+        if stage2_imitation_metrics_accum:
+            for key in stage2_imitation_metrics_accum[0].keys():
+                metrics[key] = float(np.mean([m.get(key, 0.0) for m in stage2_imitation_metrics_accum]))
 
         # MHV: Add individual head losses to metrics
         if self.use_mhv and head_losses_all:
             for head_name, losses in head_losses_all.items():
                 if losses:
                     metrics[f'head_loss_{head_name}'] = np.mean(losses)
+                scales = mhv_target_scales_all.get(head_name) if mhv_target_scales_all else None
+                if scales:
+                    metrics[f'head_target_var_{head_name}'] = np.mean(scales)
 
         # Notify callbacks
         for callback in self.callbacks:
@@ -722,19 +1099,23 @@ class PPOAgent:
             stage: Optional explicit stage selector: "stage1" (aux-only) | "stage2" (RL).
         """
         normalized_stage = (stage or "").strip().lower()
-        if normalized_stage == 'stage1':
-            return self.update_aux_only()
+        self._explicit_training_stage = normalized_stage
+        try:
+            if normalized_stage == 'stage1':
+                return self.update_aux_only()
 
-        if self.large_buffer_mode:
-            return self.update_large_buffer()
-        elif self.use_per:
-            # Use Prioritized Experience Replay
-            metrics = self.update_with_per()
-            # Clear standard buffer to track steps for next update and prevent memory leak
-            self.buffer.clear()
-            return metrics
-        else:
-            return self.update()
+            if self.large_buffer_mode:
+                return self.update_large_buffer()
+            elif self.use_per:
+                # Use Prioritized Experience Replay
+                metrics = self.update_with_per()
+                # Clear standard buffer to track steps for next update and prevent memory leak
+                self.buffer.clear()
+                return metrics
+            else:
+                return self.update()
+        finally:
+            self._explicit_training_stage = ""
 
     def update_aux_only(self) -> Dict[str, float]:
         """
@@ -825,11 +1206,10 @@ class PPOAgent:
 
                 loss_values.append(aux_loss.item())
                 stats_accum.append(
-                    self._compute_confusion_stats(
-                        torch.sigmoid(pred_logits),
+                    self._compute_return_prediction_stats(
+                        pred_logits,
                         batch_targets,
-                        batch_masks,
-                        self.return_pred_horizons
+                        batch_masks
                     )
                 )
 
@@ -857,20 +1237,62 @@ class PPOAgent:
 
         return metrics
 
+    def _compute_imitation_metrics(
+        self,
+        states: torch.Tensor,
+        action_targets: Optional[torch.Tensor],
+        action_masks: Optional[torch.Tensor],
+    ) -> Dict[str, Any]:
+        if action_targets is None or not self.continuous:
+            return {}
+
+        if action_targets.dim() == 1:
+            action_targets = action_targets.unsqueeze(-1)
+        if action_masks is None:
+            action_masks = torch.ones_like(action_targets)
+        elif action_masks.dim() == 1:
+            action_masks = action_masks.unsqueeze(-1)
+
+        _, action_mean, _ = self.policy.actor_forward(states)
+        loss_per_item = F.smooth_l1_loss(action_mean, action_targets, reduction="none")
+        valid_count = torch.clamp(action_masks.sum(), min=1.0)
+        imitation_loss = (loss_per_item * action_masks).sum() / valid_count
+        imitation_mae = ((action_mean - action_targets).abs() * action_masks).sum() / valid_count
+        return {
+            "loss": imitation_loss,
+            "metrics": {
+                "imitation_loss": float(imitation_loss.detach().item()),
+                "imitation_mae": float(imitation_mae.detach().item()),
+                "imitation_valid_ratio": float(action_masks.detach().mean().item()),
+                "imitation_action_mean": float(action_mean.detach().mean().item()),
+                "imitation_target_mean": float(
+                    ((action_targets * action_masks).sum() / valid_count).detach().item()
+                ),
+            },
+        }
+
     def aux_train_batch_step(
         self,
         states_batch: np.ndarray,
         targets_batch: np.ndarray,
-        masks_batch: np.ndarray
+        masks_batch: np.ndarray,
+        action_targets_batch: Optional[np.ndarray] = None,
+        action_masks_batch: Optional[np.ndarray] = None,
+        imitation_weight: float = 0.0,
     ) -> Dict[str, float]:
         """
-        Run exactly one auxiliary classification optimization step on one batch.
+        Run one supervised Stage1 optimization step on one batch.
+
+        Optimizes return classification and, when labels are provided, a
+        rule-policy imitation loss on the continuous actor mean.
         Used by pure stage1 training where 1 step = 1 batch forward+backward.
         """
-        if not self.use_return_prediction or not self.continuous:
+        has_imitation = action_targets_batch is not None and self.continuous
+        if (not self.use_return_prediction and not has_imitation) or not self.continuous:
             return {
                 'total_loss': 0.0,
                 'return_pred_loss': 0.0,
+                'imitation_loss': 0.0,
                 'policy_loss': None,
                 'value_loss': None,
                 'entropy_loss': None,
@@ -881,6 +1303,12 @@ class PPOAgent:
         states = torch.tensor(states_batch, dtype=torch.float32, device=self.device)
         targets = torch.tensor(targets_batch, dtype=torch.float32, device=self.device)
         masks = torch.tensor(masks_batch, dtype=torch.float32, device=self.device)
+        action_targets = None
+        action_masks = None
+        if action_targets_batch is not None:
+            action_targets = torch.tensor(action_targets_batch, dtype=torch.float32, device=self.device)
+            if action_masks_batch is not None:
+                action_masks = torch.tensor(action_masks_batch, dtype=torch.float32, device=self.device)
 
         if states.dim() == 2:
             states = states.unsqueeze(0)
@@ -888,11 +1316,28 @@ class PPOAgent:
             targets = targets.unsqueeze(0)
             masks = masks.unsqueeze(0)
 
-        pred_logits = self.policy.predict_returns(states)
-        if pred_logits is None:
+        pred_logits = self.policy.predict_returns(states) if self.use_return_prediction else None
+        return_pred_loss = torch.tensor(0.0, device=self.device)
+        total_supervised_loss = torch.tensor(0.0, device=self.device)
+        has_loss = False
+        if pred_logits is not None and self.return_pred_loss_fn is not None:
+            return_pred_loss = self.return_pred_loss_fn(pred_logits, targets, masks)
+            total_supervised_loss = total_supervised_loss + return_pred_loss
+            has_loss = True
+
+        imitation_info = {}
+        if action_targets is not None:
+            imitation_info = self._compute_imitation_metrics(states, action_targets, action_masks)
+            imitation_loss = imitation_info.get("loss")
+            if imitation_loss is not None:
+                total_supervised_loss = total_supervised_loss + float(imitation_weight) * imitation_loss
+                has_loss = True
+
+        if not has_loss:
             return {
                 'total_loss': 0.0,
                 'return_pred_loss': 0.0,
+                'imitation_loss': 0.0,
                 'policy_loss': None,
                 'value_loss': None,
                 'entropy_loss': None,
@@ -900,43 +1345,49 @@ class PPOAgent:
                 'update_count': self.total_updates
             }
 
-        aux_loss = self.return_pred_loss_fn(pred_logits, targets, masks)
         self.optimizer_actor.zero_grad()
-        aux_loss.backward()
+        total_supervised_loss.backward()
         self.optimizer_actor.step()
         self.policy_old.load_state_dict(self.policy.state_dict())
         self.total_updates += 1
 
         metrics = {
-            'total_loss': float(aux_loss.item()),
-            'return_pred_loss': float(aux_loss.item()),
+            'total_loss': float(total_supervised_loss.item()),
+            'return_pred_loss': float(return_pred_loss.item()),
             'policy_loss': None,
             'value_loss': None,
             'entropy_loss': None,
             'return_pred_stage': 1.0,
             'update_count': self.total_updates
         }
-        metrics.update(
-            self._compute_confusion_stats(
-                torch.sigmoid(pred_logits),
-                targets,
-                masks,
-                self.return_pred_horizons
+        if imitation_info:
+            metrics.update(imitation_info.get("metrics", {}))
+        if pred_logits is not None:
+            metrics.update(
+                self._compute_return_prediction_stats(
+                    pred_logits,
+                    targets,
+                    masks
+                )
             )
-        )
 
         for callback in self.callbacks:
             callback.on_update(metrics)
         return metrics
 
-    def aux_eval_on_batches(self, batches: List[Dict[str, np.ndarray]]) -> Dict[str, float]:
+    def aux_eval_on_batches(
+        self,
+        batches: List[Dict[str, np.ndarray]],
+        imitation_weight: float = 0.0,
+    ) -> Dict[str, float]:
         """
-        Evaluate auxiliary classification metrics on fixed batches without optimizer updates.
+        Evaluate supervised Stage1 metrics on fixed batches without optimizer updates.
         """
         if not self.use_return_prediction or not self.continuous or not batches:
             return {
                 'total_loss': 0.0,
                 'return_pred_loss': 0.0,
+                'imitation_loss': 0.0,
                 'policy_loss': None,
                 'value_loss': None,
                 'entropy_loss': None,
@@ -956,6 +1407,11 @@ class PPOAgent:
         pred_probs_all = []
         targets_all = []
         masks_all = []
+        imitation_losses = []
+        imitation_maes = []
+        imitation_valid_ratios = []
+        imitation_action_means = []
+        imitation_target_means = []
 
         try:
             with torch.no_grad():
@@ -969,6 +1425,12 @@ class PPOAgent:
                     states = torch.tensor(states_batch, dtype=torch.float32, device=self.device)
                     targets = torch.tensor(targets_batch, dtype=torch.float32, device=self.device)
                     masks = torch.tensor(masks_batch, dtype=torch.float32, device=self.device)
+                    action_targets = None
+                    action_masks = None
+                    if batch.get('action_targets') is not None:
+                        action_targets = torch.tensor(batch.get('action_targets'), dtype=torch.float32, device=self.device)
+                        if batch.get('action_masks') is not None:
+                            action_masks = torch.tensor(batch.get('action_masks'), dtype=torch.float32, device=self.device)
 
                     if states.dim() == 2:
                         states = states.unsqueeze(0)
@@ -982,8 +1444,17 @@ class PPOAgent:
 
                     aux_loss = self.return_pred_loss_fn(pred_logits, targets, masks)
                     losses.append(float(aux_loss.item()))
+                    if action_targets is not None:
+                        imitation_info = self._compute_imitation_metrics(states, action_targets, action_masks)
+                        if imitation_info:
+                            imitation_metrics = imitation_info.get("metrics", {})
+                            imitation_losses.append(float(imitation_metrics.get("imitation_loss", 0.0)))
+                            imitation_maes.append(float(imitation_metrics.get("imitation_mae", 0.0)))
+                            imitation_valid_ratios.append(float(imitation_metrics.get("imitation_valid_ratio", 0.0)))
+                            imitation_action_means.append(float(imitation_metrics.get("imitation_action_mean", 0.0)))
+                            imitation_target_means.append(float(imitation_metrics.get("imitation_target_mean", 0.0)))
 
-                    pred_probs_all.append(torch.sigmoid(pred_logits).detach().cpu())
+                    pred_probs_all.append(pred_logits.detach().cpu())
                     targets_all.append(targets.detach().cpu())
                     masks_all.append(masks.detach().cpu())
         finally:
@@ -995,9 +1466,11 @@ class PPOAgent:
                 self.policy.train()
 
         mean_loss = float(np.mean(losses)) if losses else 0.0
+        mean_imitation_loss = float(np.mean(imitation_losses)) if imitation_losses else 0.0
         metrics = {
-            'total_loss': mean_loss,
+            'total_loss': mean_loss + float(imitation_weight) * mean_imitation_loss,
             'return_pred_loss': mean_loss,
+            'imitation_loss': mean_imitation_loss,
             'policy_loss': None,
             'value_loss': None,
             'entropy_loss': None,
@@ -1005,16 +1478,20 @@ class PPOAgent:
             'update_count': self.total_updates,
             'eval_batch_count': len(losses)
         }
+        if imitation_losses:
+            metrics['imitation_mae'] = float(np.mean(imitation_maes))
+            metrics['imitation_valid_ratio'] = float(np.mean(imitation_valid_ratios))
+            metrics['imitation_action_mean'] = float(np.mean(imitation_action_means))
+            metrics['imitation_target_mean'] = float(np.mean(imitation_target_means))
         if pred_probs_all:
             pred_probs_cat = torch.cat(pred_probs_all, dim=0)
             targets_cat = torch.cat(targets_all, dim=0)
             masks_cat = torch.cat(masks_all, dim=0)
             metrics.update(
-                self._compute_confusion_stats(
+                self._compute_return_prediction_stats(
                     pred_probs_cat,
                     targets_cat,
-                    masks_cat,
-                    self.return_pred_horizons
+                    masks_cat
                 )
             )
 
@@ -1050,22 +1527,16 @@ class PPOAgent:
             _, _, _, old_state_values = self.buffer.get_tensors(self.device)
             advantages = returns - old_state_values.detach()
 
-        # Get old state values for explained_variance computation
-        _, _, _, old_state_values = self.buffer.get_tensors(self.device)
+        # Keep the full rollout tensors for post-update diagnostics. Large
+        # buffer mini-batches only expose slices, and the buffer is cleared
+        # before metrics are returned.
+        old_states, old_actions, _, old_state_values = self.buffer.get_tensors(self.device)
+        value_returns, return_norm_metrics = self._normalize_returns_for_value_loss(returns)
 
         # ========== MHV: Compute component returns if enabled ==========
         component_returns = None
-        component_returns_normalized = None
         if self.use_mhv and self.buffer.reward_components:
             component_returns = self.buffer.compute_component_returns(self.gamma, self.device)
-            # Normalize each component's returns independently
-            if component_returns is not None:
-                comp_returns_list = []
-                for i in range(component_returns.shape[1]):
-                    comp_ret = component_returns[:, i]
-                    comp_ret_norm = (comp_ret - comp_ret.mean()) / (comp_ret.std() + 1e-8)
-                    comp_returns_list.append(comp_ret_norm)
-                component_returns_normalized = torch.stack(comp_returns_list, dim=-1)
         # ================================================================
 
         # ========== Advantage 归一化（只归一化 advantage，不归一化 returns）==========
@@ -1077,8 +1548,17 @@ class PPOAgent:
         total_loss = 0
         policy_losses = []
         value_losses = []
+        mhv_component_value_losses = []
+        mhv_scalar_value_losses = []
+        mhv_component_value_losses_normalized = []
+        mhv_scalar_value_losses_normalized = []
+        mhv_target_scales_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
         entropy_losses = []
         return_pred_losses = []  # Return Prediction 损失跟踪
+        return_pred_raw_losses = []
+        return_pred_weights = []
+        return_pred_policy_ratios = []
+        stage2_imitation_metrics_accum = []
         # MHV: Track individual head losses
         head_losses_all = {name: [] for name in self.mhv_head_names} if self.use_mhv else {}
         # Rollout metrics accumulators
@@ -1108,7 +1588,7 @@ class PPOAgent:
                 states, actions, old_logprobs, _, indices = batch
 
                 # Get returns and advantages for this batch
-                batch_returns = returns[indices]
+                batch_returns = value_returns[indices]
                 batch_advantages = advantages[indices]
 
                 # Evaluate policy
@@ -1132,26 +1612,40 @@ class PPOAgent:
                 policy_loss = -torch.min(surr1, surr2).mean()
 
                 # ========== Value Loss: MHV vs Single Head ==========
-                if self.use_mhv and component_returns_normalized is not None and self.continuous:
-                    # MHV mode: compute loss for each head separately
-                    _, head_values = self.policy.get_multi_head_value(states)  # [batch, num_heads]
+                if self.use_mhv and component_returns is not None and self.continuous:
+                    # MHV mode: compute loss for each head separately, while also
+                    # anchoring the summed value to the scalar PPO return target.
+                    total_value, head_values = self.policy.get_multi_head_value(states)  # [batch, 1], [batch, num_heads]
 
                     # Get batch component returns
-                    batch_comp_returns = component_returns_normalized[indices]  # [batch, num_heads]
+                    batch_comp_returns = component_returns[indices]  # [batch, num_heads]
 
                     head_losses = []
+                    raw_head_losses = []
                     for i in range(self.num_value_heads):
                         head_value = head_values[:, i]
                         head_target = batch_comp_returns[:, i]
-                        head_loss = self.MseLoss(head_value, head_target).mean()
+                        head_loss, raw_head_loss, target_scale = self._variance_normalized_mse(head_value, head_target)
                         head_losses.append(head_loss)
+                        raw_head_losses.append(raw_head_loss)
 
                         # Track for logging
                         if i < len(self.mhv_head_names):
-                            head_losses_all[self.mhv_head_names[i]].append(head_loss.item())
+                            head_name = self.mhv_head_names[i]
+                            head_losses_all[head_name].append(raw_head_loss.item())
+                            mhv_target_scales_all[head_name].append(target_scale.item())
 
-                    # Total value loss = average of all head losses
-                    value_loss = 0.5 * sum(head_losses) / len(head_losses)
+                    component_value_loss = sum(head_losses) / len(head_losses)
+                    raw_component_value_loss = sum(raw_head_losses) / len(raw_head_losses)
+                    scalar_value_loss, raw_scalar_value_loss, _ = self._variance_normalized_mse(
+                        torch.squeeze(total_value),
+                        batch_returns,
+                    )
+                    value_loss = 0.5 * (component_value_loss + scalar_value_loss)
+                    mhv_component_value_losses.append(raw_component_value_loss.item())
+                    mhv_scalar_value_losses.append(raw_scalar_value_loss.item())
+                    mhv_component_value_losses_normalized.append(component_value_loss.item())
+                    mhv_scalar_value_losses_normalized.append(scalar_value_loss.item())
                 else:
                     # Single head mode (original behavior)
                     value_loss = 0.5 * self.MseLoss(state_values, batch_returns).mean()
@@ -1167,16 +1661,18 @@ class PPOAgent:
                     batch_return_targets = return_pred_targets[indices]
                     batch_return_masks = return_pred_masks[indices]
 
-                    # 使用 actor backbone 预测未来收益率超过阈值的分类 logits
-                    pred_logits = self.policy.predict_returns(states)
+                    pred_logits = self.policy.predict_returns(
+                        states,
+                        detach_backbone=self._return_pred_detach_backbone(stage1_active),
+                    )
                     # ===== 诊断代码 =====
                     if not hasattr(self, '_return_pred_debug_printed'):
                         self._return_pred_debug_printed = True
-                        pred_probs = torch.sigmoid(pred_logits)
+                        pred_probs = pred_logits if self.return_pred_target_mode == "direction_value" else torch.sigmoid(pred_logits)
                         print(f"[DEBUG] pred_logits mean: {pred_logits.mean().item():.6f}, std: {pred_logits.std().item():.6f}")
                         print(f"[DEBUG] pred_logits min: {pred_logits.min().item():.6f}, max: {pred_logits.max().item():.6f}")
-                        print(f"[DEBUG] pred_probs mean: {pred_probs.mean().item():.6f}, std: {pred_probs.std().item():.6f}")
-                        print(f"[DEBUG] pred_probs sample values: {pred_probs[:5, 0].tolist()}")
+                        print(f"[DEBUG] pred_values mean: {pred_probs.mean().item():.6f}, std: {pred_probs.std().item():.6f}")
+                        print(f"[DEBUG] pred_values sample values: {pred_probs[:5, 0].tolist()}")
                         print(f"[DEBUG] batch_return_targets mean: {batch_return_targets.mean().item():.6f}, std: {batch_return_targets.std().item():.6f}")
                         print(f"[DEBUG] batch_return_targets sample values: {batch_return_targets[:5, 0].tolist()}")
                         print(f"[DEBUG] batch_return_masks sum: {batch_return_masks.sum().item():.0f} / {batch_return_masks.numel()}")
@@ -1186,33 +1682,40 @@ class PPOAgent:
                         aux_loss = self.return_pred_loss_fn(
                             pred_logits, batch_return_targets, batch_return_masks
                         )
-                        if stage1_active:
-                            lambda_pred = 1.0
-                        else:
-                            lambda_pred = ReturnPredictionLoss.get_weight_schedule(
-                                self.total_steps,
-                                self.training_config.step_num * self.training_config.episode_num,
-                                initial_weight=self.return_pred_initial_weight,
-                                final_weight=self.return_pred_final_weight
-                            )
-                            lambda_pred = max(lambda_pred, self.return_pred_aux_weight_min)
+                        lambda_pred = self._get_return_pred_aux_weight(stage1_active)
                         return_pred_loss = lambda_pred * aux_loss
                         return_pred_losses.append(return_pred_loss.item())
+                        return_pred_raw_losses.append(aux_loss.item())
+                        return_pred_weights.append(lambda_pred)
+                        return_pred_policy_ratios.append(
+                            return_pred_loss.item() / (abs(policy_loss.item()) + 1e-8)
+                        )
                         return_pred_stats_accum.append(
-                            self._compute_confusion_stats(
-                                torch.sigmoid(pred_logits),
+                            self._compute_return_prediction_stats(
+                                pred_logits,
                                 batch_return_targets,
-                                batch_return_masks,
-                                self.return_pred_horizons
+                                batch_return_masks
                             )
                         )
                 # ======================================================
+
+                stage2_imitation_loss = torch.tensor(0.0, device=self.device)
+                stage2_imitation_weight = self._get_stage2_imitation_weight(stage1_active)
+                if stage2_imitation_weight > 0.0:
+                    stage2_imitation_loss, stage2_imitation_metrics = (
+                        self._compute_stage2_imitation_anchor_loss(
+                            states,
+                            stage2_imitation_weight,
+                            policy_loss.item(),
+                        )
+                    )
+                    stage2_imitation_metrics_accum.append(stage2_imitation_metrics)
 
                 # 分离 actor 和 critic 的损失
                 if stage1_active:
                     actor_loss = self.return_pred_stage1_policy_coef * policy_loss + return_pred_loss
                 else:
-                    actor_loss = policy_loss + return_pred_loss  # 将 return_pred_loss 添加到 actor
+                    actor_loss = policy_loss + return_pred_loss + stage2_imitation_loss
                 critic_loss = value_loss + entropy_loss
 
                 # 分别更新 actor 和 critic
@@ -1258,12 +1761,14 @@ class PPOAgent:
         # Calculate average metrics
         num_batches = len(policy_losses)
 
-        # Compute explained_variance
-        returns_var = returns.var()
-        if returns_var > 1e-8:
-            explained_var = max(0.0, 1.0 - (returns - old_state_values.detach()).var() / returns_var)
-        else:
-            explained_var = 0.0
+        with torch.no_grad():
+            _, updated_state_values, _ = self.policy.evaluate(old_states, old_actions)
+            updated_state_values = torch.squeeze(updated_state_values)
+            updated_head_values = None
+            if self.use_mhv and component_returns is not None and self.continuous:
+                _, updated_head_values = self.policy.get_multi_head_value(old_states)
+        explained_var = self._compute_explained_variance(value_returns, updated_state_values)
+        explained_var_old = self._compute_explained_variance(value_returns, old_state_values)
 
         avg_approx_kl = float(np.mean(approx_kl_list)) if approx_kl_list else 0.0
         avg_clip_frac = float(np.mean(clip_frac_list)) if clip_frac_list else 0.0
@@ -1277,22 +1782,48 @@ class PPOAgent:
             'approx_kl': avg_approx_kl,
             'clip_fraction': avg_clip_frac,
             'explained_variance': float(explained_var),
+            'explained_variance_old': float(explained_var_old),
         }
+        metrics.update(return_norm_metrics)
+        if mhv_component_value_losses:
+            metrics['mhv_component_value_loss'] = float(np.mean(mhv_component_value_losses))
+        if mhv_scalar_value_losses:
+            metrics['mhv_scalar_value_loss'] = float(np.mean(mhv_scalar_value_losses))
+        if mhv_component_value_losses_normalized:
+            metrics['mhv_component_value_loss_normalized'] = float(np.mean(mhv_component_value_losses_normalized))
+        if mhv_scalar_value_losses_normalized:
+            metrics['mhv_scalar_value_loss_normalized'] = float(np.mean(mhv_scalar_value_losses_normalized))
+        metrics.update(self._compute_mhv_head_explained_variance(component_returns, updated_head_values))
 
         # Return Prediction: 添加损失到 metrics
         if return_pred_losses:
             metrics['return_pred_loss'] = np.mean(return_pred_losses)
+            metrics['return_pred_raw_loss'] = np.mean(return_pred_raw_losses) if return_pred_raw_losses else 0.0
+            metrics['return_pred_weight'] = np.mean(return_pred_weights) if return_pred_weights else 0.0
+            metrics['return_pred_aux_policy_ratio'] = (
+                np.mean(return_pred_policy_ratios) if return_pred_policy_ratios else 0.0
+            )
+            metrics['return_pred_backbone_detached'] = (
+                1.0 if self._return_pred_detach_backbone(stage1_active) else 0.0
+            )
             metrics['return_pred_stage'] = 1.0 if stage1_active else 2.0
             if return_pred_stats_accum:
                 stat_keys = return_pred_stats_accum[0].keys()
                 for k in stat_keys:
                     metrics[k] = float(np.mean([d.get(k, 0.0) for d in return_pred_stats_accum]))
 
+        if stage2_imitation_metrics_accum:
+            for key in stage2_imitation_metrics_accum[0].keys():
+                metrics[key] = float(np.mean([m.get(key, 0.0) for m in stage2_imitation_metrics_accum]))
+
         # MHV: Add individual head losses to metrics
         if self.use_mhv and head_losses_all:
             for head_name, losses in head_losses_all.items():
                 if losses:
                     metrics[f'head_loss_{head_name}'] = np.mean(losses)
+                scales = mhv_target_scales_all.get(head_name) if mhv_target_scales_all else None
+                if scales:
+                    metrics[f'head_target_var_{head_name}'] = np.mean(scales)
 
         # Notify callbacks
         for callback in self.callbacks:
@@ -1465,6 +1996,12 @@ class PPOAgent:
             checkpoint_path: Path to save checkpoint
         """
         os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+        return_prediction_config = None
+        if self.return_prediction_config is not None:
+            if is_dataclass(self.return_prediction_config):
+                return_prediction_config = asdict(self.return_prediction_config)
+            elif isinstance(self.return_prediction_config, dict):
+                return_prediction_config = dict(self.return_prediction_config)
 
         if self.continuous:
             # 分离的 actor-critic 保存格式
@@ -1473,6 +2010,7 @@ class PPOAgent:
                 'critic_state_dict': self.policy_old.critic_state_dict(),
                 'optimizer_actor_state_dict': self.optimizer_actor.state_dict(),
                 'optimizer_critic_state_dict': self.optimizer_critic.state_dict(),
+                'return_rms_state': self.return_rms.state_dict(),
                 'total_steps': self.total_steps,
                 'total_updates': self.total_updates,
                 'model_config': {
@@ -1488,6 +2026,11 @@ class PPOAgent:
                     'continuous': self.continuous,
                     'input_dim': getattr(self, 'state_dim', None),
                     'feature_names': getattr(self, 'feature_names', None),
+                    'use_return_prediction': self.use_return_prediction,
+                    'return_prediction_config': return_prediction_config,
+                    'normalize_returns': self.normalize_returns,
+                    'return_normalization_mode': self.return_normalization_mode,
+                    'return_normalization_clip': self.return_normalization_clip,
                     'separate_actor_critic': True  # 标记为分离架构
                 }
             }, checkpoint_path)
@@ -1496,6 +2039,7 @@ class PPOAgent:
             torch.save({
                 'policy_state_dict': self.policy_old.state_dict(),
                 'optimizer_state_dict': self.optimizer.state_dict(),
+                'return_rms_state': self.return_rms.state_dict(),
                 'total_steps': self.total_steps,
                 'total_updates': self.total_updates,
                 'model_config': {
@@ -1510,7 +2054,12 @@ class PPOAgent:
                     'seq_len': getattr(self.model_config, 'seq_len', 10),
                     'continuous': self.continuous,
                     'input_dim': getattr(self, 'state_dim', None),
-                    'feature_names': getattr(self, 'feature_names', None)
+                    'feature_names': getattr(self, 'feature_names', None),
+                    'use_return_prediction': self.use_return_prediction,
+                    'return_prediction_config': return_prediction_config,
+                    'normalize_returns': self.normalize_returns,
+                    'return_normalization_mode': self.return_normalization_mode,
+                    'return_normalization_clip': self.return_normalization_clip
                 }
             }, checkpoint_path)
         print(f"Model saved to {checkpoint_path}")
@@ -1530,8 +2079,33 @@ class PPOAgent:
         if isinstance(checkpoint, dict) and 'model_config' in checkpoint:
             return checkpoint['model_config']
         return None
+
+    @staticmethod
+    def return_prediction_config_from_checkpoint(model_config_dict: Optional[dict]):
+        """Rebuild ReturnPredictionConfig metadata saved in a checkpoint."""
+        if not model_config_dict:
+            return None
+        raw_config = model_config_dict.get("return_prediction_config")
+        if raw_config is None and model_config_dict.get("use_return_prediction"):
+            raw_config = {"enabled": True}
+        if not isinstance(raw_config, dict) or not raw_config.get("enabled", False):
+            return None
+
+        allowed_fields = {field.name for field in fields(ReturnPredictionConfig)}
+        normalized = {
+            key: value for key, value in raw_config.items() if key in allowed_fields
+        }
+        for tuple_key in ("horizons", "horizon_weights"):
+            if tuple_key in normalized and isinstance(normalized[tuple_key], list):
+                normalized[tuple_key] = tuple(normalized[tuple_key])
+        return ReturnPredictionConfig(**normalized)
     
-    def load(self, checkpoint_path: str, load_actor_only: bool = False) -> None:
+    def load(
+        self,
+        checkpoint_path: str,
+        load_actor_only: bool = False,
+        reset_return_pred_head: bool = False,
+    ) -> None:
         """
         Load model checkpoint.
 
@@ -1551,15 +2125,36 @@ class PPOAgent:
                 if load_actor_only:
                     # 只加载 actor 用于回测，使用 strict=False 支持特征维度变化
                     print(f"[PPOAgent] Loading actor only from {checkpoint_path}")
-                    self.policy_old.load_actor_state_dict(checkpoint['actor_state_dict'])
-                    self.policy.load_actor_state_dict(checkpoint['actor_state_dict'])
+                    self.policy_old.load_actor_state_dict(
+                        checkpoint['actor_state_dict'],
+                        reset_return_pred_head=reset_return_pred_head,
+                    )
+                    self.policy.load_actor_state_dict(
+                        checkpoint['actor_state_dict'],
+                        reset_return_pred_head=reset_return_pred_head,
+                    )
                 else:
                     # 完整加载 actor + critic，使用 strict=False 支持特征维度变化
                     print(f"[PPOAgent] Loading full actor-critic from {checkpoint_path}")
-                    self.policy_old.load_actor_state_dict(checkpoint['actor_state_dict'])
+                    self.policy_old.load_actor_state_dict(
+                        checkpoint['actor_state_dict'],
+                        reset_return_pred_head=reset_return_pred_head,
+                    )
                     self.policy_old.load_critic_state_dict(checkpoint['critic_state_dict'])
-                    self.policy.load_actor_state_dict(checkpoint['actor_state_dict'])
+                    self.policy.load_actor_state_dict(
+                        checkpoint['actor_state_dict'],
+                        reset_return_pred_head=reset_return_pred_head,
+                    )
                     self.policy.load_critic_state_dict(checkpoint['critic_state_dict'])
+                    if reset_return_pred_head:
+                        print("[PPOAgent] Return prediction head reset; loaded backbone/actor/critic weights only.")
+                        if (
+                            getattr(self.policy, "return_pred_head", None) is not None
+                            and getattr(self.policy_old, "return_pred_head", None) is not None
+                        ):
+                            self.policy_old.return_pred_head.load_state_dict(
+                                self.policy.return_pred_head.state_dict()
+                            )
 
                     # 检查是否有未匹配的 key
                     # ContinuousActorCritic 使用 actor_backbone/actor_mean_head 和 critic_backbone/critic_value_head
@@ -1583,8 +2178,10 @@ class PPOAgent:
 
                     # 检查是否有部分权重加载（新增层如 return_pred_head）
                     # 如果有部分加载，优化器参数组大小可能不匹配，需要跳过优化器加载
-                    skip_optimizer_load = False
+                    skip_optimizer_load = bool(reset_return_pred_head)
                     skip_reason = []
+                    if reset_return_pred_head:
+                        skip_reason.append("return prediction head reset")
 
                     if saved_num_heads != current_num_heads:
                         skip_optimizer_load = True
@@ -1625,6 +2222,7 @@ class PPOAgent:
 
                 self.total_steps = checkpoint.get('total_steps', 0)
                 self.total_updates = checkpoint.get('total_updates', 0)
+                self.return_rms.load_state_dict(checkpoint.get('return_rms_state'))
 
             elif 'policy_state_dict' in checkpoint:
                 # 旧格式或离散动作空间格式
@@ -1665,6 +2263,7 @@ class PPOAgent:
                     self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
                 self.total_steps = checkpoint.get('total_steps', 0)
                 self.total_updates = checkpoint.get('total_updates', 0)
+                self.return_rms.load_state_dict(checkpoint.get('return_rms_state'))
             else:
                 # 完全旧格式 - 直接加载 state dict，使用 strict=False
                 self.policy_old.load_state_dict(checkpoint, strict=False)
@@ -1682,7 +2281,8 @@ class PPOAgent:
         return {
             'total_steps': self.total_steps,
             'total_updates': self.total_updates,
-            'buffer_size': len(self.buffer)
+            'buffer_size': len(self.buffer),
+            'return_rms_state': self.return_rms.state_dict()
         }
 
 

@@ -66,6 +66,9 @@ class PortfolioGatewaySession:
     current_target_weights: Dict[str, float] = field(default_factory=dict)
     current_weight_delta: Dict[str, float] = field(default_factory=dict)
     current_uncertainty_exposure: float = 0.0
+    current_l1_weight_change: float = 0.0
+    current_turnover: float = 0.0
+    current_actual_trade_step: bool = False
     action_summary: str = ""
 
     # Episode history (for chart updates)
@@ -114,6 +117,9 @@ class PortfolioGatewaySession:
         self.current_target_weights = state.get('current_target_weights', {})
         self.current_weight_delta = state.get('current_weight_delta', {})
         self.current_uncertainty_exposure = float(state.get('current_uncertainty_exposure', 0.0))
+        self.current_l1_weight_change = float(state.get('current_l1_weight_change', 0.0))
+        self.current_turnover = float(state.get('current_turnover', 0.0))
+        self.current_actual_trade_step = bool(state.get('current_actual_trade_step', False))
         self.action_summary = state.get('action_summary', '')
 
         # Update episode history (for chart updates)
@@ -196,6 +202,9 @@ class PortfolioGatewaySession:
             "current_target_weights": {k: round(v, 4) for k, v in self.current_target_weights.items()} if self.current_target_weights else {},
             "current_weight_delta": {k: round(v, 4) for k, v in self.current_weight_delta.items()} if self.current_weight_delta else {},
             "current_uncertainty_exposure": round(self.current_uncertainty_exposure, 4),
+            "current_l1_weight_change": round(self.current_l1_weight_change, 4),
+            "current_turnover": round(self.current_turnover, 6),
+            "current_actual_trade_step": self.current_actual_trade_step,
             "action_summary": self.action_summary,
         }
 
@@ -210,6 +219,10 @@ class PortfolioGatewaySession:
                 "reward_breakdown_mode": latest_episode.get("reward_breakdown_mode"),
                 "has_details": latest_episode.get("has_details"),
                 "trade_frequency": latest_episode.get("trade_frequency"),
+                "rebalance_frequency": latest_episode.get("rebalance_frequency"),
+                "actual_trade_frequency": latest_episode.get("actual_trade_frequency"),
+                "avg_turnover": latest_episode.get("avg_turnover"),
+                "avg_l1_weight_change": latest_episode.get("avg_l1_weight_change"),
                 "portfolio_value": latest_episode.get("portfolio_value"),
                 "portfolio_return": latest_episode.get("portfolio_return"),
                 "total_reward": latest_episode.get("total_reward"),

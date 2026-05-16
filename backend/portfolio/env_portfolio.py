@@ -9,7 +9,6 @@ import sys
 from typing import Dict, List, Tuple, Optional, Any
 import numpy as np
 import pandas as pd
-import torch
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -28,7 +27,7 @@ class PortfolioEnv:
     """
     组合交易环境
 
-    状态空间: (N, seq_len, features + 3)
+    状态空间: (N, seq_len, features + 2)
     动作空间: (N + 1,) — N只股票 + 1个现金
     """
 
@@ -120,12 +119,7 @@ class PortfolioEnv:
         # Episode tracking
         self.initial_value = self.portfolio_config.initial_cash
         self.benchmark_positions: Dict[str, float] = {}
-
-        # Prediction features (Phase 2)
-        self.stock_scorer = None  # Lazy loading
-        self._cached_predictions: Dict[str, Dict] = {}
-        self._prediction_step: int = -1
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.benchmark_initialized: bool = False
 
     def _setup_empty_environment(self) -> None:
         """设置空环境（用于验证模式）"""
@@ -139,24 +133,27 @@ class PortfolioEnv:
         self._obs_shape = None
         self.initial_value = self.portfolio_config.initial_cash
         self.benchmark_positions = {}
-        self.stock_scorer = None
-        self._cached_predictions = {}
-        self._prediction_step = -1
+        self.benchmark_initialized = False
 
     def _sample_active_stocks(self) -> List[str]:
         """返回当前股票池中的全部股票（全股票池逐步决策）。"""
         return self.stock_codes.copy()
 
-    def _get_current_prices(self) -> Dict[str, float]:
-        """获取当前价格"""
+    def _get_prices_at(self, date_idx: int, price_type: str = "close") -> Dict[str, float]:
+        """获取指定日期的开盘/收盘价格。"""
         prices = {}
+        normalized_type = (price_type or "close").lower()
+        col_candidates = {
+            "open": ["open", "开盘"],
+            "close": ["close", "收盘"],
+        }.get(normalized_type, ["close", "收盘"])
+
         for code in self.active_stocks:
             try:
                 cache = self.data_manager.get_stock_data(code, "raw")
-                idx = min(self.current_date_idx, len(cache.df) - 1)
+                idx = min(max(int(date_idx), 0), len(cache.df) - 1)
 
-                # Try to get close price
-                for col in ['close', '收盘']:
+                for col in col_candidates:
                     if col in cache.df.columns:
                         price = float(cache.df.iloc[idx][col])
                         if cache.price_offset > 0:
@@ -168,6 +165,10 @@ class PortfolioEnv:
                 prices[code] = 0.0
 
         return prices
+
+    def _get_current_prices(self) -> Dict[str, float]:
+        """获取当前决策日收盘价。"""
+        return self._get_prices_at(self.current_date_idx, "close")
 
     def reset(self) -> Tuple[np.ndarray, Dict]:
         """
@@ -193,9 +194,14 @@ class PortfolioEnv:
         else:
             self.current_seq_length = self.portfolio_config.base_seq_length
 
-        # 随机选择起始日期
-        min_start = self.current_seq_length
-        max_start = max(min_start + 1, len(self.aligned_dates) - 100)
+        # 随机选择起始决策日 T。状态窗口包含 T 收盘，动作在 T 收盘后生成，
+        # 因此至少需要保留 T+1 作为实际执行/估值日期。
+        min_start = max(self.current_seq_length - 1, 0)
+        if len(self.aligned_dates) > min_start + 101:
+            max_start = len(self.aligned_dates) - 101
+        else:
+            max_start = len(self.aligned_dates) - 2
+        max_start = max(min_start, max_start)
         self.current_date_idx = np.random.randint(min_start, max_start + 1)
 
         # 重置组合状态
@@ -205,11 +211,11 @@ class PortfolioEnv:
         # 重置奖励函数
         self.reward_fn.reset()
 
-        # 获取初始价格
-        prices = self._get_current_prices()
-
-        # 初始化 B&H 基准（使用 benchmark 返回的 positions 作为唯一来源）
-        self.benchmark_positions = self.benchmark.init_equal_weight(self.initial_value, prices)
+        # 基准策略与模型使用同一执行口径：模型在 T 收盘后决策，T+1 开盘执行；
+        # 因此等权 B&H 也延迟到首个可执行日 T+1 开盘建仓，避免把隔夜跳空收益算给基准。
+        self.benchmark.reset()
+        self.benchmark_positions = {}
+        self.benchmark_initialized = False
 
         # 构建初始状态
         state = self._build_state()
@@ -232,81 +238,44 @@ class PortfolioEnv:
 
     def _build_state(self) -> np.ndarray:
         """
-        构建扩展状态（Phase 2: 集成预测特征）
+        构建状态。
 
-        原始: (N, seq_len, features+2)  # single_stock_state返回features+2
-        扩展: (N, seq_len, features+5)  # +2账户 +3预测
+        时间口径：current_date_idx 是决策日 T，状态窗口包含 T 收盘及以前数据；
+        动作代表 T 收盘后的调仓建议，实际在 T+1 执行。
 
-        注意：当 N=0（空仓）时，返回 (0, seq_len, features+5) 的空数组
+        形状: (N, seq_len, features+2)  # 市场特征 + 2个账户特征
         """
         num_features = self._get_num_features()
-        # Handle empty position (all cash)
         if len(self.active_stocks) == 0:
-            num_features = self._get_num_features()
-            return np.zeros((0, self.current_seq_length, num_features + 5), dtype=np.float32)
+            return np.zeros((0, self.current_seq_length, num_features + 2), dtype=np.float32)
 
-        # 1. 批量预测（带缓存机制）
-        if not hasattr(self, '_cached_predictions') or self._prediction_step != self.episode_step:
-            self._cached_predictions = self._batch_predict_all_stocks()
-            self._prediction_step = self.episode_step
-
-        # 2. 构建每只股票的扩展state
+        # 构建每只股票的 state
         positions = {code: self.portfolio_state.positions.get(code, 0)
                     for code in self.active_stocks}
 
-        # 计算每只股票的持仓权重（position_value / total_value）用于差异化账户特征
         total_value = self.portfolio_state.total_value
-        prices_for_weight = self._get_current_prices()
+        decision_close_prices = self._get_current_prices()
+        state_window_end_idx = min(self.current_date_idx + 1, len(self.aligned_dates))
 
-        # 获取基础state（含2个账户特征：stock_owned, balance）
-        # 使用持仓权重代替原始 stock_owned 数量，使不同股票具有不同的账户特征
-        base_states = []
+        stock_states = []
         for code in self.active_stocks:
-            if total_value > 0 and prices_for_weight.get(code, 0) > 0:
-                position_value = positions[code] * prices_for_weight[code]
+            if total_value > 0 and decision_close_prices.get(code, 0) > 0:
+                position_value = positions[code] * decision_close_prices[code]
                 position_weight = position_value / total_value
             else:
                 position_weight = 0.0
 
-            base_state = self.state_builder.build_single_stock_state(
+            stock_state = self.state_builder.build_single_stock_state(
                 stock_code=code,
-                date_idx=self.current_date_idx,
+                date_idx=state_window_end_idx,
                 seq_length=self.current_seq_length,
                 stock_owned=position_weight,
                 balance=self.portfolio_state.cash,
                 dataset_type="raw"  # 始终使用 raw 数据
             )  # (seq_len, features+2)
-            base_states.append(base_state)
+            stock_states.append(stock_state)
 
-        # 3. 添加预测特征
-        extended_states = []
-        for i, code in enumerate(self.active_stocks):
-            base_state = base_states[i]
-
-            # 获取预测特征
-            pred_info = self._cached_predictions.get(code, {
-                'rank_score': 0.5,
-                'uncertainty': 0.5,
-                'predicted_return': 0.5
-            })
-
-            # 广播到整个时序维度
-            rank_score = pred_info['rank_score']
-            uncertainty = pred_info['uncertainty']
-            pred_return = pred_info['predicted_return']
-
-            extended_features = np.full(
-                (self.current_seq_length, 3),
-                [rank_score, uncertainty, pred_return],
-                dtype=np.float32
-            )
-
-            # 拼接：base_state (seq_len, features+2) + extended_features (seq_len, 3)
-            extended_state = np.concatenate([base_state, extended_features], axis=-1)
-            extended_states.append(extended_state)
-
-        # 4. 堆叠所有股票
-        return np.array(extended_states, dtype=np.float32)  # (N, seq_len, features+5)
+        return np.array(stock_states, dtype=np.float32)
 
     def step(self, action: np.ndarray) -> Tuple[np.ndarray, float, bool, bool, Dict]:
         """
@@ -340,46 +309,103 @@ class PortfolioEnv:
 
         stock_weights = weights[:-1]  # N stock weights
         cash_weight = float(weights[-1])     # Cash target weight
+        cash_buffer = min(max(float(getattr(self.portfolio_config, "cash_buffer", 0.0)), 0.0), 1.0)
+        if cash_weight < cash_buffer:
+            stock_total = float(np.sum(stock_weights))
+            stock_budget = max(0.0, 1.0 - cash_buffer)
+            if stock_total > 0:
+                stock_weights = stock_weights / stock_total * stock_budget
+            cash_weight = cash_buffer
 
-        # 2. 获取当前价格
-        prices = self._get_current_prices()
+        # 2. T收盘后生成建议，T+1执行。默认 T+1 开盘执行，更贴近日K调仓助手。
+        decision_date_idx = min(self.current_date_idx, len(self.aligned_dates) - 1)
+        execution_date_idx = min(self.current_date_idx + 1, len(self.aligned_dates) - 1)
+        decision_date = str(self.aligned_dates[decision_date_idx]) if len(self.aligned_dates) > 0 else None
+        execution_date = str(self.aligned_dates[execution_date_idx]) if len(self.aligned_dates) > 0 else None
+        decision_close_prices = self._get_prices_at(decision_date_idx, "close")
+        execution_price_type = str(getattr(self.portfolio_config, "execution_price_type", "next_open") or "next_open")
+        if execution_price_type not in {"next_open", "next_close"}:
+            execution_price_type = "next_open"
+        execution_price_field = "close" if execution_price_type == "next_close" else "open"
+        execution_prices = self._get_prices_at(execution_date_idx, execution_price_field)
+        close_prices = self._get_prices_at(execution_date_idx, "close")
+        period_start_value = float(self.portfolio_state.total_value)
 
         # 3. 目标权重与调仓前权重
-        target_weights = {
+        proposed_target_weights = {
             code: float(stock_weights[i])
             for i, code in enumerate(self.active_stocks)
         }
         prev_weights = {
-            code: self.portfolio_state.get_position_weight(code, prices.get(code, 0.0))
+            code: self.portfolio_state.get_position_weight(code, decision_close_prices.get(code, 0.0))
             for code in self.active_stocks
         }
         prev_cash_weight = self.portfolio_state.get_cash_ratio()
+        proposed_cash_weight = cash_weight
+        proposed_weight_delta = {
+            code: float(proposed_target_weights.get(code, 0.0) - prev_weights.get(code, 0.0))
+            for code in self.active_stocks
+        }
+        proposed_l1_weight_change = (
+            sum(abs(v) for v in proposed_weight_delta.values())
+            + abs(float(proposed_cash_weight - prev_cash_weight))
+        )
+        rebalance_threshold = max(0.0, float(getattr(self.portfolio_config, "rebalance_threshold", 0.0)))
+        rebalance_l1_cap = max(0.0, float(getattr(self.portfolio_config, "max_rebalance_l1_change", 0.0)))
+        rebalance_skipped = proposed_l1_weight_change <= rebalance_threshold
+        rebalance_capped = False
+        target_weights = proposed_target_weights
+
+        if not rebalance_skipped and rebalance_l1_cap > 0 and proposed_l1_weight_change > rebalance_l1_cap:
+            scale = rebalance_l1_cap / proposed_l1_weight_change
+            target_weights = {
+                code: float(prev_weights.get(code, 0.0) + proposed_weight_delta.get(code, 0.0) * scale)
+                for code in self.active_stocks
+            }
+            cash_weight = float(prev_cash_weight + (proposed_cash_weight - prev_cash_weight) * scale)
+            rebalance_capped = True
+
+        # 先按执行价重估旧持仓，再用重估后的资产执行目标权重。
+        self.portfolio_state.update_prices(execution_prices)
 
         # 4. 执行再平衡（交易成本在execute_rebalance中自动扣除）
         # Handle empty position (all cash - no stocks to rebalance)
-        if len(self.active_stocks) > 0:
+        if rebalance_skipped:
+            target_weights = prev_weights.copy()
+            cash_weight = prev_cash_weight
+            total_cost = 0.0
+            shares_traded = {code: 0 for code in self.active_stocks}
+            new_positions = self.portfolio_state.positions.copy()
+        elif len(self.active_stocks) > 0:
             total_cost, shares_traded, new_positions = self.portfolio_state.execute_rebalance(
                 target_weights,
-                prices,
+                execution_prices,
                 self.cost_calculator
             )
         else:
+            target_weights = {}
             total_cost = 0.0
             shares_traded = {}
             new_positions = {}
 
-        # 5. 推进日期
-        self.current_date_idx += 1
+        # 5. 推进到 T+1，并按 T+1 收盘估值
+        self.current_date_idx = execution_date_idx
+        new_total_value = self.portfolio_state.update_prices(close_prices)
 
-        # 6. 更新价格并计算新资产价值
-        new_prices = self._get_current_prices()
-        new_total_value = self.portfolio_state.update_prices(new_prices)
-
-        # 7. 更新基准
-        benchmark_value = self.benchmark.update_portfolio(new_prices, self.benchmark_positions)
+        # 7. 更新基准：全股票等权买入并持有，首日按同一 T+1 开盘执行价建仓。
+        if not self.benchmark_initialized:
+            self.benchmark_positions = self.benchmark.init_equal_weight(
+                self.initial_value,
+                execution_prices,
+            )
+            self.benchmark_initialized = True
+        benchmark_value = self.benchmark.update_portfolio(close_prices, self.benchmark_positions)
 
         # 8. 计算收益
-        portfolio_return = self.portfolio_state.get_period_return()
+        portfolio_return = (
+            (new_total_value - period_start_value) / period_start_value
+            if period_start_value > 0 else 0.0
+        )
         benchmark_return = self.benchmark.get_period_return()
 
         # 9. 检查终止条件
@@ -389,26 +415,27 @@ class PortfolioEnv:
         # 10. 计算奖励（简化版本，移除weights和turnover参数）
         # 计算不确定性暴露（按调仓后实际权重）
         actual_weights = {
-            code: self.portfolio_state.get_position_weight(code, new_prices.get(code, 0.0))
+            code: self.portfolio_state.get_position_weight(code, close_prices.get(code, 0.0))
             for code in self.active_stocks
         }
-        uncertainty_by_stock = {
-            code: float(self._cached_predictions.get(code, {}).get('uncertainty', 0.5))
-            for code in self.active_stocks
-        }
-        uncertainty_exposure = float(sum(
-            actual_weights.get(code, 0.0) * uncertainty_by_stock.get(code, 0.5)
-            for code in self.active_stocks
-        ))
+        turnover = (
+            sum(abs(shares_traded.get(code, 0)) * execution_prices.get(code, 0)
+                for code in self.active_stocks) / new_total_value
+            if new_total_value > 0 else 0
+        )
+        uncertainty_by_stock = {code: 0.0 for code in self.active_stocks}
+        uncertainty_exposure = 0.0
 
         reward, reward_components, reward_vector = self.reward_fn.calculate(
             portfolio_return,
             benchmark_return,
             new_total_value,
             self.initial_value,
+            transaction_cost=total_cost,
             exposure_uncertainty=uncertainty_exposure,
             terminated=terminated,
             weights=np.array(list(actual_weights.values())) if actual_weights else None,
+            turnover=turnover,
         )
 
         # 11. 构建新状态
@@ -422,15 +449,12 @@ class PortfolioEnv:
         # 计算实际现金权重和股票权重
         actual_cash_weight = self.portfolio_state.cash / new_total_value if new_total_value > 0 else 0.0
 
-        # 计算换手率
-        turnover = sum(abs(shares_traded.get(code, 0)) * new_prices.get(code, 0)
-                     for code in self.active_stocks) / new_total_value if new_total_value > 0 else 0
-
         weight_delta = {
             code: float(target_weights.get(code, 0.0) - prev_weights.get(code, 0.0))
             for code in self.active_stocks
         }
         cash_weight_delta = float(cash_weight - prev_cash_weight)
+        applied_l1_weight_change = sum(abs(v) for v in weight_delta.values()) + abs(cash_weight_delta)
 
         info = {
             'total_value': new_total_value,
@@ -438,17 +462,29 @@ class PortfolioEnv:
             'cash_ratio': self.portfolio_state.get_cash_ratio(),
             'portfolio_return': portfolio_return,
             'benchmark_return': benchmark_return,
+            'benchmark_value': benchmark_value,
             'excess_return': portfolio_return - benchmark_return,
             'transaction_cost': total_cost,  # 保留用于分析
             'turnover': turnover,  # 换手率
+            'shares_traded': shares_traded,
             'reward_components': reward_components,
             'reward_vector': reward_vector,
             'weights': actual_weights,  # Actual portfolio weights after trading
             'target_weights': target_weights,
+            'proposed_target_weights': proposed_target_weights,
             'prev_weights': prev_weights,
             'weight_delta': weight_delta,
+            'proposed_weight_delta': proposed_weight_delta,
+            'proposed_l1_weight_change': float(proposed_l1_weight_change),
+            'applied_l1_weight_change': float(applied_l1_weight_change),
+            'rebalance_skipped': bool(rebalance_skipped),
+            'rebalance_capped': bool(rebalance_capped),
+            'rebalance_threshold': float(rebalance_threshold),
+            'rebalance_l1_cap': float(rebalance_l1_cap),
             'cash_weight_delta': cash_weight_delta,
             'target_cash_weight': cash_weight,
+            'proposed_cash_weight': float(proposed_cash_weight),
+            'cash_buffer': float(cash_buffer),
             'cash_weight': float(actual_cash_weight),
             'prev_cash_weight': float(prev_cash_weight),
             'predicted_uncertainty': uncertainty_by_stock,
@@ -456,6 +492,11 @@ class PortfolioEnv:
             'valid_stock_count': len(self.active_stocks),
             'stock_mask': [1] * len(self.active_stocks),
             'step': self.episode_step,
+            'date': execution_date,
+            'decision_date': decision_date,
+            'trade_date': execution_date,
+            'value_date': execution_date,
+            'execution_price_type': execution_price_type,
             'positions': self.portfolio_state.positions.copy(),  # Current stock holdings
         }
 
@@ -471,12 +512,12 @@ class PortfolioEnv:
 
     @property
     def observation_space(self):
-        """观察空间: (N, seq_len, features + 5) - Phase 2扩展"""
+        """观察空间: (N, seq_len, features + 2) - 市场特征 + 账户特征"""
         num_features = self._get_num_features()
         return {
             'shape': (self.max_stocks_upper_bound,
                      self.portfolio_config.max_seq_length,
-                     num_features + 5)  # +2账户 +3预测
+                     num_features + 2)
         }
 
     @property
@@ -517,101 +558,6 @@ class PortfolioEnv:
     def close(self) -> None:
         """清理资源"""
         pass
-    def _batch_predict_all_stocks(self) -> Dict[str, Dict]:
-        """
-        批量预测所有活跃股票的收益+不确定性
-
-        Returns:
-            {
-                'stock_code': {
-                    'predicted_return': 0.68,
-                    'uncertainty': 0.15,
-                    'rank_score': 0.92,
-                    'rank_position': 2,
-                    'composite_score': 0.85
-                }
-            }
-        """
-        # 1. 懒加载PortfolioStockScorer
-        if self.stock_scorer is None:
-            try:
-                from portfolio.stock_scorer import PortfolioStockScorer
-                model_path = self.portfolio_config.pretrained_model_path
-
-                if model_path and os.path.exists(model_path):
-                    self.stock_scorer = PortfolioStockScorer(
-                        model_path=model_path,
-                        seq_length=self.current_seq_length,
-                        device=str(self.device)
-                    )
-                    print(f"[PortfolioEnv] Loaded stock scorer from {model_path}")
-                else:
-                    print(f"[PortfolioEnv] WARNING: No pretrained model found, using default scores")
-                    return self._get_default_predictions()
-            except Exception as e:
-                print(f"[PortfolioEnv] WARNING: Failed to load stock scorer: {e}")
-                return self._get_default_predictions()
-
-        # 2. 批量预测所有活跃股票
-        try:
-            scores = self.stock_scorer.score_stocks(
-                stock_codes=self.active_stocks,
-                dataset_type="raw"  # 使用原始数据
-            )
-        except Exception as e:
-            print(f"[PortfolioEnv] WARNING: Batch prediction failed: {e}")
-            return self._get_default_predictions()
-
-        # 3. 计算排序
-        sorted_scores = sorted(scores, key=lambda x: x['composite_score'], reverse=True)
-        rank_map = {s['stock_code']: i for i, s in enumerate(sorted_scores)}
-
-        # 4. 归一化rank_score到[0, 1]
-        results = {}
-        n_stocks = len(self.active_stocks)
-
-        for score in scores:
-            code = score['stock_code']
-            rank_pos = rank_map[code]
-            rank_score = 1 - (rank_pos / max(n_stocks - 1, 1))  # 避免除零
-
-            # 归一化预测特征到 [0, 1] 范围，避免训练不稳定
-            predicted_return = float(np.clip(score.get('return_prob', 0.5), 0.0, 1.0))
-            uncertainty = float(np.clip(score.get('uncertainty', 0.5), 0.0, 1.0))
-
-            results[code] = {
-                'predicted_return': predicted_return,
-                'uncertainty': uncertainty,
-                'rank_score': float(rank_score),
-                'rank_position': rank_pos + 1,
-                'composite_score': float(score.get('composite_score', 0.5))
-            }
-
-        return results
-
-    def _get_default_predictions(self) -> Dict[str, Dict]:
-        """
-        无预测模型时的默认预测值（Fallback）
-
-        Returns:
-            默认预测字典（所有值为0.5）
-        """
-        results = {}
-        n_stocks = len(self.active_stocks)
-
-        for i, code in enumerate(self.active_stocks):
-            # 均匀分布的默认值
-            rank_score = 1 - (i / max(n_stocks - 1, 1))
-
-            results[code] = {
-                'predicted_return': 0.5,
-                'uncertainty': 0.5,
-                'rank_score': float(rank_score),
-                'rank_position': i + 1,
-                'composite_score': 0.5
-            }
-
-        return results
 
     def _compute_composite_scores(
         self,

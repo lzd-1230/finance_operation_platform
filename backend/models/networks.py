@@ -273,8 +273,8 @@ class ContinuousActorCritic(nn.Module):
 
     Multi-Head Value (MHV) Support:
     When num_value_heads > 1, the critic outputs multiple value predictions,
-    one for each reward component. This reduces variance in value estimation
-    by allowing each head to specialize in predicting a specific reward type.
+    one for each weighted reward component. The scalar value is the sum of
+    those heads, matching the scalar reward used by PPO.
 
     Return Prediction Auxiliary Task:
     When use_return_prediction=True, adds a ReturnPredictionHead for
@@ -298,8 +298,9 @@ class ContinuousActorCritic(nn.Module):
         value_head_weights: tuple = None,
         # 收益率预测辅助任务参数
         use_return_prediction: bool = False,
-        return_pred_horizons: tuple = (1, 5, 10),
+        return_pred_horizons: tuple = (20, -20),
         return_pred_dropout: float = 0.1,
+        return_pred_target_mode: str = "direction_value",
     ):
         """
         Initialize Continuous Actor-Critic network.
@@ -317,7 +318,8 @@ class ContinuousActorCritic(nn.Module):
             d_ff: Feed-forward dimension (iTransformer)
             e_layers: Number of encoder layers (iTransformer)
             num_value_heads: Number of value heads for MHV (default 1 = single head)
-            value_head_weights: Weights for each value head (used in weighted sum)
+            value_head_weights: Deprecated compatibility field. Reward vectors
+                are already weighted, so MHV scalar value is the sum of heads.
         """
         super(ContinuousActorCritic, self).__init__()
 
@@ -408,6 +410,7 @@ class ContinuousActorCritic(nn.Module):
         # ==================== Return Prediction Head (Auxiliary Task) ====================
         self.use_return_prediction = use_return_prediction
         self.return_pred_horizons = return_pred_horizons
+        self.return_pred_target_mode = str(return_pred_target_mode or "threshold_binary").lower()
         if use_return_prediction:
             from models.aux_heads import ReturnPredictionHead
 
@@ -415,6 +418,7 @@ class ContinuousActorCritic(nn.Module):
                 hidden_dim=hidden_dim,
                 horizons=return_pred_horizons,
                 dropout=return_pred_dropout,
+                target_mode=self.return_pred_target_mode,
             )
         else:
             self.return_pred_head = None
@@ -465,19 +469,9 @@ class ContinuousActorCritic(nn.Module):
             head_values = [head(features) for head in self.critic_value_heads]
             head_values = torch.cat(head_values, dim=-1)  # [batch, num_heads]
 
-            # Lazy initialize weights tensor on correct device
-            if (
-                self._value_head_weights_tensor is None
-                or self._value_head_weights_tensor.device != features.device
-            ):
-                self._value_head_weights_tensor = torch.tensor(
-                    self.value_head_weights, dtype=torch.float32, device=features.device
-                )
-
-            # Weighted sum: normalize weights to sum to 1 for stable total value
-            weights = self._value_head_weights_tensor
-            weights_normalized = weights / weights.sum()
-            total_value = (head_values * weights_normalized).sum(dim=-1, keepdim=True)
+            # reward_vector components are already weighted and sum to scalar
+            # reward, so the critic's total value must be the sum of heads.
+            total_value = head_values.sum(dim=-1, keepdim=True)
 
             return total_value, head_values
         else:
@@ -485,12 +479,13 @@ class ContinuousActorCritic(nn.Module):
             value = self.critic_value_head(features)
             return value, value
 
-    def predict_returns(self, state: torch.Tensor) -> torch.Tensor:
+    def predict_returns(self, state: torch.Tensor, detach_backbone: bool = False) -> torch.Tensor:
         """
         预测未来收益率是否超过阈值的 logits (辅助任务)
 
         使用actor的backbone提取特征，然后通过return_pred_head预测。
-        这样辅助任务可以帮助actor学习更好的表征。
+        Stage2 RL 可选择 detach_backbone，使分类辅助任务只校准预测头，
+        避免监督分类梯度干扰 PPO actor 表征。
 
         Args:
             state: 状态张量 [batch, seq_len, state_dim]
@@ -501,6 +496,8 @@ class ContinuousActorCritic(nn.Module):
         if self.return_pred_head is None:
             return None
         features = self.actor_backbone(state)
+        if detach_backbone:
+            features = features.detach()
         return self.return_pred_head(features)
 
     def get_pretrained_components(self) -> dict:
@@ -598,11 +595,14 @@ class ContinuousActorCritic(nn.Module):
         返回 actor 的 state_dict（用于只保存 actor）。
         用于回测时只加载 actor 参数。
         """
-        return {
+        state_dict = {
             "actor_backbone": self.actor_backbone.state_dict(),
             "actor_mean_head": self.actor_mean_head.state_dict(),
             "log_std": self.log_std.data.clone(),
         }
+        if self.return_pred_head is not None:
+            state_dict["return_pred_head"] = self.return_pred_head.state_dict()
+        return state_dict
 
     def critic_state_dict(self) -> dict:
         """
@@ -624,7 +624,12 @@ class ContinuousActorCritic(nn.Module):
 
         return state_dict
 
-    def load_actor_state_dict(self, state_dict: dict, strict: bool = True) -> None:
+    def load_actor_state_dict(
+        self,
+        state_dict: dict,
+        strict: bool = True,
+        reset_return_pred_head: bool = False,
+    ) -> None:
         """
         只加载 actor 参数。
         用于回测时只加载 actor。
@@ -659,6 +664,24 @@ class ContinuousActorCritic(nn.Module):
         # 加载 log_std
         if "log_std" in state_dict and "log_std" in dir(self):
             self.log_std.data = state_dict["log_std"]
+
+        # 加载收益率分类头。可选择跳过，用于复用 backbone/策略权重但重新训练分类头。
+        if (
+            self.return_pred_head is not None
+            and "return_pred_head" in state_dict
+            and not reset_return_pred_head
+        ):
+            return_head_sd = state_dict.get("return_pred_head", {})
+            current_return_head_sd = self.return_pred_head.state_dict()
+            filtered_return_head_sd = {}
+            for key in return_head_sd:
+                if key in current_return_head_sd:
+                    if return_head_sd[key].shape == current_return_head_sd[key].shape:
+                        filtered_return_head_sd[key] = return_head_sd[key]
+            if filtered_return_head_sd:
+                self.return_pred_head.load_state_dict(
+                    filtered_return_head_sd, strict=False
+                )
 
     def load_critic_state_dict(self, state_dict: dict, strict: bool = True) -> None:
         """

@@ -6,5 +6,5 @@
   "model": "deepseek-reasoner",
   "temperature": 0.1,
   "include_history_days": 60,
-  "api_key": "sk-5e7015fd6b4d4e87b49ddf9e5a2f1c43"
+  "api_key": ""
 }

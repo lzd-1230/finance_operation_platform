@@ -15,9 +15,6 @@ def __getattr__(name):
     if name == 'PortfolioEnv':
         from .env_portfolio import PortfolioEnv
         return PortfolioEnv
-    elif name == 'PortfolioStockScorer':
-        from .stock_scorer import PortfolioStockScorer
-        return PortfolioStockScorer
     elif name == 'PortfolioTrainer':
         from .train_portfolio import PortfolioTrainer
         return PortfolioTrainer
@@ -32,7 +29,6 @@ __all__ = [
     'PortfolioActorCritic',
     # Available via lazy import:
     'PortfolioEnv',
-    'PortfolioStockScorer',
     'PortfolioTrainer',
     'PortfolioVisualizer',
 ]

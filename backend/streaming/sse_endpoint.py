@@ -11,6 +11,7 @@
 import asyncio
 import time
 import json
+import inspect
 from dataclasses import dataclass, field, asdict
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 from enum import Enum
@@ -372,6 +373,16 @@ def create_sse_response(
     """
     config = config or SSEConfig()
 
+    response_kwargs = {
+        "headers": {
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "X-Accel-Buffering": "no",  # 禁用 Nginx 缓冲
+            "Connection": "keep-alive"
+        }
+    }
+    if "send_timeout" in inspect.signature(EventSourceResponse.__init__).parameters:
+        response_kwargs["send_timeout"] = config.send_timeout
+
     return EventSourceResponse(
         sse_stream_with_replay(
             session_id=session_id,
@@ -382,12 +393,7 @@ def create_sse_response(
             last_event_id=last_event_id,
             event_queue=event_queue
         ),
-        send_timeout=config.send_timeout,
-        headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "X-Accel-Buffering": "no",  # 禁用 Nginx 缓冲
-            "Connection": "keep-alive"
-        }
+        **response_kwargs
     )
 
 

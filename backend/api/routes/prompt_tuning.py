@@ -445,6 +445,8 @@ async def _run_tuning_subprocess(
                 kwargs["creationflags"] = (
                     subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
                 )
+            else:
+                kwargs["start_new_session"] = True
 
             # Create log directory and file
             log_dir = TUNING_STATE_DIR / "logs"

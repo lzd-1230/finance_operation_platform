@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pandas as pd
 
 from core.config import ReturnPredictionConfig, SystemConfig
 from core.gap_utils import calculate_gap
@@ -46,8 +47,14 @@ def _resolve_stock_list(config: SystemConfig) -> List[Tuple[str, str]]:
 class _StockCache:
     code: str
     dataset: str
-    states: np.ndarray  # (T, feat_dim+3), already normalized (features + stock_owned + balance + gap)
+    states: np.ndarray  # (T, feat_dim), normalized market features only
     closes: np.ndarray  # (T,)
+    gaps: np.ndarray  # (T,), opening-gap feature by execution index
+    rule_actions: Optional[np.ndarray] = None  # (T,), action for T open, labeled from T-1 close signal
+    rule_action_masks: Optional[np.ndarray] = None  # (T,), 0 when rule label is invalid for simulated account
+    rule_positions: Optional[np.ndarray] = None  # (T,), simulated shares before action at T
+    rule_cash: Optional[np.ndarray] = None  # (T,), simulated cash before action at T
+    rule_avg_costs: Optional[np.ndarray] = None  # (T,), simulated average cost before action at T
 
 
 class Stage1SupervisedPool:
@@ -60,13 +67,114 @@ class Stage1SupervisedPool:
         candidate_indices: np.ndarray,
         seq_length: int,
         horizons: Tuple[int, ...],
-        threshold_return: float
+        threshold_return: float,
+        target_mode: str = "direction_value",
+        direction_value_scale: float = float(np.log(1.2)),
+        imitation_enabled: bool = False,
+        imitation_event_sample_ratio: float = 0.0,
+        initial_stock_owned: int = 0,
+        initial_balance: float = 0.0,
     ):
         self.stocks = stocks
         self.candidate_indices = candidate_indices  # shape=(N,2), [stock_idx, base_idx]
         self.seq_length = int(seq_length)
-        self.horizons = tuple(int(h) for h in horizons)
-        self.log_threshold = float(np.log(1.0 + float(threshold_return)))
+        self.horizons = tuple(int(h) for h in horizons if int(h) != 0)
+        self.target_mode = str(target_mode or "threshold_binary").lower()
+        self.direction_value_scale = max(float(direction_value_scale), 1e-6)
+        threshold = min(max(float(threshold_return), 0.0), 0.95)
+        self.log_up_threshold = float(np.log(1.0 + threshold))
+        self.log_down_threshold = float(np.log(1.0 - threshold))
+        self.imitation_enabled = bool(imitation_enabled)
+        self.imitation_event_sample_ratio = min(
+            max(float(imitation_event_sample_ratio), 0.0), 1.0
+        )
+        self.initial_stock_owned = int(initial_stock_owned)
+        self.initial_balance = float(initial_balance)
+        scaling = get_state_normalizer().scaling
+        self.stock_scale = float(scaling.STOCK_SCALE)
+        self.cash_scale = float(scaling.CASH_SCALE)
+        self.event_candidate_positions = self._find_event_candidate_positions()
+
+    def _find_event_candidate_positions(self) -> np.ndarray:
+        if not self.imitation_enabled:
+            return np.asarray([], dtype=np.int32)
+        positions: List[int] = []
+        for pos, (stock_idx, base_idx) in enumerate(self.candidate_indices):
+            stock = self.stocks[int(stock_idx)]
+            base_idx = int(base_idx)
+            action_target, action_mask = self._get_imitation_target_mask(stock, base_idx)
+            if action_mask > 0.0 and abs(action_target) > 1e-8:
+                positions.append(pos)
+        return np.asarray(positions, dtype=np.int32)
+
+    def _build_state_window(self, stock: _StockCache, base_idx: int) -> np.ndarray:
+        """Build Stage1 state with the same account/gap feature layout as the env."""
+        feature_window = stock.states[base_idx - self.seq_length:base_idx]
+        current_price = float(stock.closes[base_idx]) if 0 <= base_idx < len(stock.closes) else 0.0
+        if stock.rule_positions is not None and 0 <= base_idx < len(stock.rule_positions):
+            stock_owned = int(stock.rule_positions[base_idx])
+        else:
+            stock_owned = self.initial_stock_owned
+        if stock.rule_cash is not None and 0 <= base_idx < len(stock.rule_cash):
+            balance = float(stock.rule_cash[base_idx])
+        else:
+            balance = self.initial_balance
+        asset = balance + stock_owned * max(current_price, 0.0)
+
+        account_features = np.full(
+            (feature_window.shape[0], 2),
+            [stock_owned * self.stock_scale, balance * self.cash_scale],
+            dtype=np.float32,
+        )
+        gap_value = float(stock.gaps[base_idx]) if 0 <= base_idx < len(stock.gaps) else 0.0
+        gap_feature = np.full((feature_window.shape[0], 1), gap_value, dtype=np.float32)
+
+        position_value = stock_owned * current_price
+        position_ratio = (
+            min(max(position_value / max(asset, 1e-8), 0.0), 1.0) if asset > 0 else 0.0
+        )
+        avg_cost = 0.0
+        if stock.rule_avg_costs is not None and 0 <= base_idx < len(stock.rule_avg_costs):
+            avg_cost = float(stock.rule_avg_costs[base_idx])
+        unrealized_pnl_pct = 0.0
+        if stock_owned > 0 and avg_cost > 0 and current_price > 0:
+            unrealized_pnl_pct = (current_price - avg_cost) / avg_cost
+        cash_ratio = min(max(balance / max(asset, 1e-8), 0.0), 1.0) if asset > 0 else 1.0
+        position_features = np.full(
+            (feature_window.shape[0], 3),
+            [position_ratio, unrealized_pnl_pct, cash_ratio],
+            dtype=np.float32,
+        )
+        return np.hstack(
+            [feature_window, account_features, gap_feature, position_features]
+        ).astype(np.float32, copy=False)
+
+    def _get_imitation_target_mask(self, stock: _StockCache, base_idx: int) -> Tuple[float, float]:
+        if stock.rule_actions is None or not (0 <= base_idx < len(stock.rule_actions)):
+            return 0.0, 0.0
+
+        action = float(stock.rule_actions[base_idx])
+        mask = 1.0
+        if stock.rule_action_masks is not None and 0 <= base_idx < len(stock.rule_action_masks):
+            mask = float(stock.rule_action_masks[base_idx])
+        if mask <= 0.0:
+            return 0.0, 0.0
+
+        if stock.rule_positions is not None and 0 <= base_idx < len(stock.rule_positions):
+            stock_owned = int(stock.rule_positions[base_idx])
+        else:
+            stock_owned = self.initial_stock_owned
+        if stock.rule_cash is not None and 0 <= base_idx < len(stock.rule_cash):
+            cash = float(stock.rule_cash[base_idx])
+        else:
+            cash = self.initial_balance
+        price = float(stock.closes[base_idx]) if 0 <= base_idx < len(stock.closes) else 0.0
+
+        if action < -1e-8 and stock_owned <= 0:
+            return 0.0, 0.0
+        if action > 1e-8 and (price <= 0.0 or cash <= 0.0):
+            return 0.0, 0.0
+        return action, 1.0
 
     @property
     def candidate_count(self) -> int:
@@ -74,20 +182,57 @@ class Stage1SupervisedPool:
 
     def _compute_targets_masks(self, closes: np.ndarray, base_idx: int) -> Tuple[np.ndarray, np.ndarray]:
         current_close = float(closes[base_idx])
+        if self.target_mode in {"direction_value", "large_trend_binary"}:
+            targets = np.zeros((1,), dtype=np.float32)
+            masks = np.zeros((1,), dtype=np.float32)
+            if current_close <= 0.0 or not self.horizons:
+                return targets, masks
+
+            horizon = abs(int(self.horizons[0]))
+            future_idx = base_idx + horizon
+            if horizon <= 0 or future_idx >= len(closes):
+                return targets, masks
+            future_close = float(closes[future_idx])
+            if future_close <= 0.0:
+                return targets, masks
+            log_return = np.log(future_close / current_close)
+            if self.target_mode == "direction_value":
+                targets[0] = np.tanh(log_return / self.direction_value_scale)
+                masks[0] = 1.0
+                return targets, masks
+
+            if log_return >= self.log_up_threshold:
+                targets[0] = 1.0
+                masks[0] = 1.0
+                return targets, masks
+            if log_return <= self.log_down_threshold:
+                targets[0] = 0.0
+                masks[0] = 1.0
+                return targets, masks
+            targets[0] = 0.0
+            masks[0] = 0.0
+            return targets, masks
+
         targets = np.zeros((len(self.horizons),), dtype=np.float32)
         masks = np.zeros((len(self.horizons),), dtype=np.float32)
         if current_close <= 0.0:
             return targets, masks
 
         for i, h in enumerate(self.horizons):
-            future_idx = base_idx + h
+            horizon = abs(int(h))
+            if horizon <= 0:
+                continue
+            future_idx = base_idx + horizon
             if future_idx >= len(closes):
                 continue
             future_close = float(closes[future_idx])
             if future_close <= 0.0:
                 continue
             log_return = np.log(future_close / current_close)
-            targets[i] = 1.0 if log_return > self.log_threshold else 0.0
+            if int(h) < 0:
+                targets[i] = 1.0 if log_return <= self.log_down_threshold else 0.0
+            else:
+                targets[i] = 1.0 if log_return >= self.log_up_threshold else 0.0
             masks[i] = 1.0
         return targets, masks
 
@@ -107,15 +252,35 @@ class Stage1SupervisedPool:
 
         target_samples = num_batches * batch_size
         rng = np.random.default_rng()
-        if self.candidate_count >= target_samples:
-            chosen = rng.permutation(self.candidate_count)[:target_samples]
+        event_target_samples = 0
+        if (
+            self.imitation_enabled
+            and self.imitation_event_sample_ratio > 0.0
+            and len(self.event_candidate_positions) > 0
+        ):
+            event_target_samples = int(round(target_samples * self.imitation_event_sample_ratio))
+            event_chosen = rng.choice(
+                self.event_candidate_positions,
+                size=event_target_samples,
+                replace=len(self.event_candidate_positions) < event_target_samples,
+            )
         else:
-            chosen = rng.integers(0, self.candidate_count, size=target_samples)
+            event_chosen = np.asarray([], dtype=np.int32)
+
+        base_target_samples = max(target_samples - int(len(event_chosen)), 0)
+        if self.candidate_count >= base_target_samples:
+            base_chosen = rng.permutation(self.candidate_count)[:base_target_samples]
+        else:
+            base_chosen = rng.integers(0, self.candidate_count, size=base_target_samples)
+        chosen = np.concatenate([base_chosen, event_chosen]).astype(np.int32, copy=False)
+        rng.shuffle(chosen)
 
         batches: List[Dict[str, np.ndarray]] = []
         states: List[np.ndarray] = []
         targets: List[np.ndarray] = []
         masks: List[np.ndarray] = []
+        action_targets: List[np.ndarray] = []
+        action_masks: List[np.ndarray] = []
         collect_steps = 0
 
         if progress_cb:
@@ -131,7 +296,7 @@ class Stage1SupervisedPool:
             stock = self.stocks[int(stock_idx)]
             base_idx = int(base_idx)
 
-            state_window = stock.states[base_idx - self.seq_length:base_idx]
+            state_window = self._build_state_window(stock, base_idx)
             target_vec, mask_vec = self._compute_targets_masks(stock.closes, base_idx)
             if float(mask_vec.sum()) <= 0.0:
                 continue
@@ -139,17 +304,24 @@ class Stage1SupervisedPool:
             states.append(state_window.astype(np.float32, copy=True))
             targets.append(target_vec)
             masks.append(mask_vec)
+            if self.imitation_enabled:
+                action_target, action_mask = self._get_imitation_target_mask(stock, base_idx)
+                action_targets.append(np.asarray([action_target], dtype=np.float32))
+                action_masks.append(np.asarray([action_mask], dtype=np.float32))
             collect_steps += 1
 
             if len(states) == batch_size:
-                batches.append(
-                    {
-                        "states": np.stack(states, axis=0).astype(np.float32),
-                        "targets": np.stack(targets, axis=0).astype(np.float32),
-                        "masks": np.stack(masks, axis=0).astype(np.float32),
-                    }
-                )
+                batch = {
+                    "states": np.stack(states, axis=0).astype(np.float32),
+                    "targets": np.stack(targets, axis=0).astype(np.float32),
+                    "masks": np.stack(masks, axis=0).astype(np.float32),
+                }
+                if self.imitation_enabled:
+                    batch["action_targets"] = np.stack(action_targets, axis=0).astype(np.float32)
+                    batch["action_masks"] = np.stack(action_masks, axis=0).astype(np.float32)
+                batches.append(batch)
                 states, targets, masks = [], [], []
+                action_targets, action_masks = [], []
                 if progress_cb:
                     progress_cb(
                         collected_batches=len(batches),
@@ -165,13 +337,17 @@ class Stage1SupervisedPool:
             states_arr = np.stack(states, axis=0).astype(np.float32)
             targets_arr = np.stack(targets, axis=0).astype(np.float32)
             masks_arr = np.stack(masks, axis=0).astype(np.float32)
-            batches.append(
-                {
-                    "states": states_arr[idx],
-                    "targets": targets_arr[idx],
-                    "masks": masks_arr[idx],
-                }
-            )
+            batch = {
+                "states": states_arr[idx],
+                "targets": targets_arr[idx],
+                "masks": masks_arr[idx],
+            }
+            if self.imitation_enabled:
+                action_targets_arr = np.stack(action_targets, axis=0).astype(np.float32)
+                action_masks_arr = np.stack(action_masks, axis=0).astype(np.float32)
+                batch["action_targets"] = action_targets_arr[idx]
+                batch["action_masks"] = action_masks_arr[idx]
+            batches.append(batch)
             if progress_cb:
                 progress_cb(
                     collected_batches=len(batches),
@@ -200,9 +376,127 @@ class Stage1SupervisedPool:
 
         print(
             f"[{session_id}] Stage1 supervised sampled {len(batches)} batches "
-            f"(batch_size={batch_size}, sampled_windows={collect_steps}, pool_candidates={self.candidate_count})"
+            f"(batch_size={batch_size}, sampled_windows={collect_steps}, "
+            f"pool_candidates={self.candidate_count}, event_samples={event_target_samples}, "
+            f"event_candidates={len(self.event_candidate_positions)})"
         )
         return batches
+
+
+def _normalize_stock_code(code: str) -> str:
+    digits = "".join(ch for ch in str(code) if ch.isdigit())
+    return digits[-6:] if len(digits) >= 6 else digits
+
+
+def _rule_signal_to_action(signal_value) -> float:
+    value = getattr(signal_value, "value", signal_value)
+    value = str(value).upper()
+    if value == "BUY":
+        return 1.0
+    if value == "SELL":
+        return -1.0
+    return 0.0
+
+
+def _select_pid_rule_params(stock_code: str, preset_id: str) -> Dict[str, object]:
+    from rule_backtest.strategy_templates import STRATEGY_TEMPLATES
+
+    strategy = STRATEGY_TEMPLATES["pid_ma_control"]
+    params = strategy.get_param_defaults()
+    normalized_code = _normalize_stock_code(stock_code)
+    for preset in getattr(strategy, "param_presets", []):
+        if str(preset.get("id", "")) != str(preset_id):
+            continue
+        preset_stock = _normalize_stock_code(str(preset.get("stock_code", "")))
+        if preset_stock and normalized_code != preset_stock:
+            return params
+        params.update(dict(preset.get("params", {}) or {}))
+        return params
+    return params
+
+
+def _build_rule_imitation_actions(
+    *,
+    df: pd.DataFrame,
+    stock_code: str,
+    preset_id: str,
+    session_id: str,
+) -> Optional[np.ndarray]:
+    """Build no-lookahead action labels for T open from the rule signal at T-1 close."""
+    try:
+        from rule_backtest.strategy_templates import STRATEGY_TEMPLATES
+
+        strategy = STRATEGY_TEMPLATES["pid_ma_control"]
+        params = _select_pid_rule_params(stock_code, preset_id)
+        signals = strategy.generate_signals(df, stock_code, params, start_index=0)
+        actions = np.zeros((len(df),), dtype=np.float32)
+        for idx in range(1, min(len(df), len(signals) + 1)):
+            actions[idx] = np.float32(_rule_signal_to_action(signals[idx - 1].signal))
+        return actions
+    except Exception as exc:
+        print(
+            f"[{session_id}] WARNING: Stage1 rule imitation labels disabled "
+            f"for stock={stock_code}: {exc}"
+        )
+        return None
+
+
+def _simulate_rule_account_path(
+    *,
+    closes: np.ndarray,
+    rule_actions: Optional[np.ndarray],
+    initial_stock_owned: int,
+    initial_balance: float,
+    transaction_fee: float,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Simulate account state before each rule action and mask impossible labels."""
+    if rule_actions is None:
+        return None, None, None, None
+
+    positions = np.zeros((len(closes),), dtype=np.float32)
+    cash_values = np.zeros((len(closes),), dtype=np.float32)
+    avg_costs = np.zeros((len(closes),), dtype=np.float32)
+    action_masks = np.ones((len(closes),), dtype=np.float32)
+
+    shares = max(int(initial_stock_owned), 0)
+    cash = max(float(initial_balance), 0.0)
+    avg_cost = 0.0
+
+    for idx in range(len(closes)):
+        price = float(closes[idx]) if idx < len(closes) else 0.0
+        positions[idx] = float(shares)
+        cash_values[idx] = float(cash)
+        avg_costs[idx] = float(avg_cost if shares > 0 else 0.0)
+
+        action = float(rule_actions[idx]) if idx < len(rule_actions) else 0.0
+        if abs(action) <= 1e-8:
+            continue
+
+        if price <= 0.0:
+            action_masks[idx] = 0.0
+            continue
+
+        if action > 0.0:
+            cost_per_share = price * (1.0 + transaction_fee)
+            buy_shares = int(cash / cost_per_share) if cost_per_share > 0.0 else 0
+            if buy_shares <= 0:
+                action_masks[idx] = 0.0
+                continue
+            old_cost = avg_cost * shares
+            new_cost = buy_shares * cost_per_share
+            shares += buy_shares
+            cash -= new_cost
+            avg_cost = (old_cost + new_cost) / max(shares, 1)
+            continue
+
+        if shares <= 0:
+            action_masks[idx] = 0.0
+            continue
+        cash += shares * price * (1.0 - transaction_fee)
+        shares = 0
+        avg_cost = 0.0
+
+    return action_masks, positions, cash_values, avg_costs
 
 
 def build_stage1_supervised_pool(
@@ -212,7 +506,7 @@ def build_stage1_supervised_pool(
     session_id: str
 ) -> Stage1SupervisedPool:
     """Build reusable Stage1 supervised sample pool from preprocessed stock data."""
-    horizons = tuple(int(h) for h in getattr(return_pred_config, "horizons", ()) if int(h) > 0)
+    horizons = tuple(int(h) for h in getattr(return_pred_config, "horizons", ()) if int(h) != 0)
     if not horizons:
         raise RuntimeError(f"[{session_id}] Stage1 build failed: return prediction horizons are empty")
 
@@ -232,6 +526,13 @@ def build_stage1_supervised_pool(
     stocks: List[_StockCache] = []
     candidate_tuples: List[Tuple[int, int]] = []
     feature_names: Optional[List[str]] = None
+    imitation_enabled = bool(getattr(return_pred_config, "stage1_imitation_enabled", True))
+    rule_preset = str(
+        getattr(return_pred_config, "stage1_rule_preset", "cosco_601919_defensive_trend_plus")
+    )
+    imitation_event_sample_ratio = float(
+        getattr(return_pred_config, "stage1_imitation_event_sample_ratio", 0.25)
+    )
 
     try:
         for code, dataset in stock_list:
@@ -259,6 +560,30 @@ def build_stage1_supervised_pool(
 
             close_col = _resolve_close_col(df.columns)
             closes = df[close_col].to_numpy(dtype=np.float64)
+            rule_actions = None
+            rule_action_masks = None
+            rule_positions = None
+            rule_cash = None
+            rule_avg_costs = None
+            if imitation_enabled:
+                rule_actions = _build_rule_imitation_actions(
+                    df=df,
+                    stock_code=code,
+                    preset_id=rule_preset,
+                    session_id=session_id,
+                )
+                (
+                    rule_action_masks,
+                    rule_positions,
+                    rule_cash,
+                    rule_avg_costs,
+                ) = _simulate_rule_account_path(
+                    closes=closes,
+                    rule_actions=rule_actions,
+                    initial_stock_owned=stock_owned,
+                    initial_balance=balance,
+                    transaction_fee=float(getattr(config.env, "transaction_fee", 0.0)),
+                )
             if len(closes) <= seq_length:
                 print(
                     f"[{session_id}] WARNING: skip stock={code} (rows={len(closes)}) "
@@ -269,19 +594,29 @@ def build_stage1_supervised_pool(
             price_offset = calculate_price_offset(df)
             normalizer.set_price_offset(price_offset)
             norm_features = normalizer.normalize(df).to_numpy(dtype=np.float32)
-            stock_scaled = np.float32(stock_owned * normalizer.scaling.STOCK_SCALE)
-            cash_scaled = np.float32(balance * normalizer.scaling.CASH_SCALE)
-            account_features = np.full((norm_features.shape[0], 2), [stock_scaled, cash_scaled], dtype=np.float32)
             gap_values = np.array(
                 [calculate_gap(df, t, price_offset=price_offset) for t in range(len(df))],
                 dtype=np.float32,
-            ).reshape(-1, 1)
-            states = np.hstack([norm_features, account_features, gap_values]).astype(np.float32, copy=False)
+            )
+            states = norm_features.astype(np.float32, copy=False)
 
             stock_idx = len(stocks)
-            stocks.append(_StockCache(code=code, dataset=dataset, states=states, closes=closes))
+            stocks.append(
+                _StockCache(
+                    code=code,
+                    dataset=dataset,
+                    states=states,
+                    closes=closes,
+                    gaps=gap_values,
+                    rule_actions=rule_actions,
+                    rule_action_masks=rule_action_masks,
+                    rule_positions=rule_positions,
+                    rule_cash=rule_cash,
+                    rule_avg_costs=rule_avg_costs,
+                )
+            )
 
-            max_h = max(horizons)
+            max_h = max(abs(int(h)) for h in horizons)
             for base_idx in range(seq_length, len(closes)):
                 current_close = float(closes[base_idx])
                 if current_close <= 0:
@@ -295,7 +630,7 @@ def build_stage1_supervised_pool(
                 # Tail region: keep sample only when at least one horizon remains valid.
                 valid_h = False
                 for h in horizons:
-                    fut_idx = base_idx + h
+                    fut_idx = base_idx + abs(int(h))
                     if fut_idx < len(closes) and float(closes[fut_idx]) > 0:
                         valid_h = True
                         break
@@ -315,7 +650,9 @@ def build_stage1_supervised_pool(
     candidate_indices = np.asarray(candidate_tuples, dtype=np.int32)
     print(
         f"[{session_id}] Stage1 supervised pool ready: stocks={len(stocks)}, "
-        f"candidates={len(candidate_tuples)}, horizons={horizons}, seq_length={seq_length}"
+        f"candidates={len(candidate_tuples)}, horizons={horizons}, seq_length={seq_length}, "
+        f"imitation_enabled={imitation_enabled}, event_sample_ratio={imitation_event_sample_ratio}, "
+        f"rule_preset={rule_preset}"
     )
     return Stage1SupervisedPool(
         stocks=stocks,
@@ -323,4 +660,12 @@ def build_stage1_supervised_pool(
         seq_length=seq_length,
         horizons=horizons,
         threshold_return=float(getattr(return_pred_config, "threshold_return", 0.05)),
+        target_mode=str(getattr(return_pred_config, "target_mode", "direction_value")),
+        direction_value_scale=float(
+            getattr(return_pred_config, "direction_value_scale", np.log(1.2))
+        ),
+        imitation_enabled=imitation_enabled,
+        imitation_event_sample_ratio=imitation_event_sample_ratio,
+        initial_stock_owned=stock_owned,
+        initial_balance=balance,
     )

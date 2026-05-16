@@ -59,9 +59,13 @@ class BacktestOrchestrator:
 
         # ── 2. 加载数据 ──
         try:
-            df = self.data_loader.load(
+            # Load pre-start history as warmup so technical indicators and
+            # strategy rolling windows can use information available before
+            # the requested backtest period. Trading and reporting still start
+            # at request.start_date below.
+            df_full = self.data_loader.load(
                 stock_code=request.stock_code,
-                start_date=request.start_date,
+                start_date=None,
                 end_date=request.end_date,
             )
         except FileNotFoundError as e:
@@ -79,16 +83,34 @@ class BacktestOrchestrator:
                 warnings=[str(e)],
             )
 
+        start_index = 0
+        if request.start_date:
+            date_series = pd.to_datetime(df_full["日期"], errors="coerce")
+            start_ts = pd.Timestamp(request.start_date)
+            matched = date_series[date_series >= start_ts]
+            if matched.empty:
+                return BacktestResult(
+                    status="error",
+                    stock_code=request.stock_code,
+                    strategy_name=strategy_name,
+                    warnings=[f"日期范围内无数据: {request.start_date} ~ {request.end_date}"],
+                )
+            start_index = int(matched.index[0])
+
+        df = df_full.iloc[start_index:].reset_index(drop=True)
+
         if len(df) < 30:
             warnings.append(f"数据量较少({len(df)}行)，回测结果可能不可靠")
 
         # ── 3. 生成信号 ──
-        signals: List[SignalRecord] = self.signal_engine.generate_all_signals(
-            df=df,
+        all_signals: List[SignalRecord] = self.signal_engine.generate_all_signals(
+            df=df_full,
             stock_code=request.stock_code,
             strategy=strategy,
             params=params,
+            start_index=start_index,
         )
+        signals = all_signals[start_index:]
 
         buy_count = sum(1 for s in signals if s.signal == Signal.BUY)
         sell_count = sum(1 for s in signals if s.signal == Signal.SELL)

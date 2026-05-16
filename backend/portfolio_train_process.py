@@ -12,7 +12,7 @@ import time
 import random
 import argparse
 import numpy as np
-from typing import Optional
+from typing import Any, Dict, Optional
 from datetime import datetime
 from pathlib import Path
 
@@ -37,6 +37,7 @@ from portfolio.state_io import (
 )
 from portfolio.env_portfolio import PortfolioEnv
 from portfolio.networks import PortfolioActorCritic
+from training.normalization import RunningMeanStd, normalize_returns_for_value_loss
 import torch
 import torch.nn.functional as F
 import torch.nn as nn
@@ -61,6 +62,75 @@ def set_seed(seed: int = 42):
     torch.backends.cudnn.benchmark = False
 
 
+def compute_daily_return_stats(portfolio_values):
+    """Compute compact per-step return stats for one episode."""
+    returns = []
+    for prev, curr in zip(portfolio_values[:-1], portfolio_values[1:]):
+        prev = float(prev or 0)
+        curr = float(curr or 0)
+        if prev > 0 and np.isfinite(prev) and np.isfinite(curr):
+            returns.append((curr / prev) - 1.0)
+
+    if not returns:
+        return {
+            'count': 0,
+            'mean': 0.0,
+            'median': 0.0,
+            'std': 0.0,
+            'min': 0.0,
+            'max': 0.0,
+            'win_rate': 0.0,
+            'histogram': {
+                'labels': [],
+                'counts': [],
+                'bin_edges_pct': [],
+                'overflow_low': 0,
+                'overflow_high': 0,
+            },
+        }
+
+    arr = np.asarray(returns, dtype=np.float64)
+    pct = arr * 100.0
+    # Fixed bins make episodes comparable and avoid reward-scale leakage.
+    edges = np.array([-10, -5, -3, -2, -1, -0.5, 0, 0.5, 1, 2, 3, 5, 10], dtype=np.float64)
+    middle_counts, _ = np.histogram(pct, bins=edges)
+    low_count = int(np.sum(pct < edges[0]))
+    high_count = int(np.sum(pct >= edges[-1]))
+    labels = [f"<{edges[0]:.0f}%"]
+    labels.extend([
+        f"{edges[i]:g}%~{edges[i + 1]:g}%"
+        for i in range(len(edges) - 1)
+    ])
+    labels.append(f">={edges[-1]:.0f}%")
+    counts = [low_count] + [int(v) for v in middle_counts.tolist()] + [high_count]
+
+    return {
+        'count': int(arr.size),
+        'mean': float(np.mean(arr)),
+        'median': float(np.median(arr)),
+        'std': float(np.std(arr)),
+        'min': float(np.min(arr)),
+        'max': float(np.max(arr)),
+        'win_rate': float(np.mean(arr > 0)),
+        'histogram': {
+            'labels': labels,
+            'counts': counts,
+            'bin_edges_pct': edges.tolist(),
+            'overflow_low': low_count,
+            'overflow_high': high_count,
+        },
+    }
+
+
+def _portfolio_training_hyperparams(config_dict: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "update_epochs": int(config_dict.get("update_epochs", 10)),
+        "ppo_mini_batch_size": int(config_dict.get("ppo_mini_batch_size", 64)),
+        "dirichlet_conc_start": float(config_dict.get("dirichlet_conc_start", 5.0)),
+        "dirichlet_conc_end": float(config_dict.get("dirichlet_conc_end", 20.0)),
+    }
+
+
 def update_state(session_id: str, state: dict):
     """Update training state file, preserving stop_requested flag.
 
@@ -73,7 +143,11 @@ def update_state(session_id: str, state: dict):
 
     # Preserve stop_requested flag from existing state (metadata-only read)
     existing_state = read_json_with_retry(state_file, retries=2, delay_ms=20, context=session_id)
-    if existing_state and existing_state.get('stop_requested'):
+    if (
+        existing_state
+        and existing_state.get('stop_requested')
+        and state.get('stop_requested') is not False
+    ):
         state['stop_requested'] = True
 
     state['last_updated'] = datetime.now().isoformat()
@@ -110,8 +184,23 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         resume: If True, resume training in same session (append data)
     """
     print(f"[{session_id}] Starting portfolio training process...")
-    # 设置随机种子 (P2-9)
-    seed = config_dict.get('seed', 42)
+    seed = config_dict.get('seed')
+    if seed is None:
+        seed = random.SystemRandom().randint(0, 2**31 - 1)
+    config_dict['seed'] = int(seed)
+    portfolio_defaults = PortfolioConfig()
+    if config_dict.get('weight_differential') is None:
+        config_dict['weight_differential'] = portfolio_defaults.weight_differential
+    if config_dict.get('weight_concentration') is None:
+        config_dict['weight_concentration'] = portfolio_defaults.weight_concentration
+    if config_dict.get('weight_turnover') is None:
+        config_dict['weight_turnover'] = portfolio_defaults.weight_turnover
+    if config_dict.get('turnover_tolerance') is None:
+        config_dict['turnover_tolerance'] = portfolio_defaults.turnover_tolerance
+    if config_dict.get('turnover_penalty_scale') is None:
+        config_dict['turnover_penalty_scale'] = portfolio_defaults.turnover_penalty_scale
+    if config_dict.get('execution_price_type') not in {'next_open', 'next_close'}:
+        config_dict['execution_price_type'] = portfolio_defaults.execution_price_type
     set_seed(seed)
     print(f"[{session_id}] Random seed set to {seed}")
 
@@ -179,9 +268,18 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             int(config_dict.get('max_stocks_upper_bound', 64) or 64),
             len(stock_pool)
         )
-        config.portfolio.initial_cash = config_dict.get('initial_cash', 1000000.0)
+        config.portfolio.initial_cash = config_dict.get('initial_cash', 100000.0)
+        config.portfolio.execution_price_type = config_dict.get('execution_price_type', config.portfolio.execution_price_type)
+        config.portfolio.rebalance_threshold = float(config_dict.get('rebalance_threshold', config.portfolio.rebalance_threshold))
+        config.portfolio.max_rebalance_l1_change = float(config_dict.get('max_rebalance_l1_change', config.portfolio.max_rebalance_l1_change))
+        config.portfolio.cash_buffer = float(config_dict.get('cash_buffer', config.portfolio.cash_buffer))
         config.portfolio.use_curriculum = config_dict.get('use_curriculum', True)
         config.portfolio.variable_context = config_dict.get('variable_context', False)
+        config.portfolio.weight_differential = float(config_dict.get('weight_differential', config.portfolio.weight_differential))
+        config.portfolio.weight_concentration = float(config_dict.get('weight_concentration', config.portfolio.weight_concentration))
+        config.portfolio.weight_turnover = float(config_dict.get('weight_turnover', config.portfolio.weight_turnover))
+        config.portfolio.turnover_tolerance = float(config_dict.get('turnover_tolerance', config.portfolio.turnover_tolerance))
+        config.portfolio.turnover_penalty_scale = float(config_dict.get('turnover_penalty_scale', config.portfolio.turnover_penalty_scale))
         config.portfolio.weight_uncertainty = float(config_dict.get('weight_uncertainty', 0.1))
         config.portfolio.uncertainty_threshold = float(config_dict.get('uncertainty_threshold', 0.5))
         config.model.hidden_dim = config_dict.get('hidden_dim', 256)
@@ -198,9 +296,9 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         # Initialize policy network
         # 维度计算：
         # - _get_num_features() 返回基础特征数（OHLCV + 技术指标）
-        # - env._build_state() 添加 2个账户特征 + 3个预测特征
-        # - 所以总维度 = 基础特征 + 5
-        state_dim = env._get_num_features() + 5
+        # - env._build_state() 添加 2个账户特征
+        # - 所以总维度 = 基础特征 + 2
+        state_dim = env._get_num_features() + 2
         policy = PortfolioActorCritic(
             state_dim=state_dim,
             max_stocks=config.portfolio.max_stocks_upper_bound,
@@ -225,10 +323,20 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
         num_steps_per_episode = config_dict.get('num_steps_per_episode', 1000)
         gamma = 0.99
         gae_lambda = 0.95
-        update_epochs = 10
-        ppo_mini_batch_size = 64  # (P1-3) Mini-batch 大小
-        dirichlet_conc_start = 5.0   # (P0-3) Dirichlet 初始浓度（高探索）
-        dirichlet_conc_end = 20.0    # (P0-3) Dirichlet 终止浓度（低探索）
+        hyperparams = _portfolio_training_hyperparams(config_dict)
+        update_epochs = hyperparams["update_epochs"]
+        ppo_mini_batch_size = hyperparams["ppo_mini_batch_size"]  # (P1-3) Mini-batch 大小
+        dirichlet_conc_start = hyperparams["dirichlet_conc_start"]   # (P0-3) Dirichlet 初始浓度（高探索）
+        dirichlet_conc_end = hyperparams["dirichlet_conc_end"]    # (P0-3) Dirichlet 终止浓度（低探索）
+        normalize_returns = bool(config_dict.get("normalize_returns", False))
+        return_normalization_mode = str(config_dict.get("return_normalization_mode", "std") or "std").lower()
+        return_normalization_clip = float(config_dict.get("return_normalization_clip", 10.0))
+        return_rms = RunningMeanStd()
+        return_rms.load_state_dict(state.get("return_rms_state"))
+        state["return_rms_state"] = return_rms.state_dict()
+        state["return_norm_enabled"] = normalize_returns
+        state["return_normalization_mode"] = return_normalization_mode
+        state["return_normalization_clip"] = return_normalization_clip
 
         print(f"[{session_id}] Training config: episodes={num_episodes}, steps_per_episode={num_steps_per_episode}")
 
@@ -290,17 +398,6 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             start_episode = state.get('episode', 0)
             print(f"[{session_id}] Resuming from episode {start_episode}")
         else:
-            # Load pretrained model if specified (for new training)
-            pretrained_path = config_dict.get('pretrained_model_path')
-            if pretrained_path and os.path.exists(pretrained_path):
-                print(f"[{session_id}] Loading pretrained model from {pretrained_path}")
-                policy.load_pretrained_backbone(pretrained_path)
-                # Freeze backbone for curriculum phase A
-                if config.portfolio.use_curriculum:
-                    policy.freeze_backbone()
-                    state['curriculum_phase'] = 'A'
-                    print(f"[{session_id}] Curriculum Phase A: Backbone frozen")
-
             start_episode = 0
             model_loaded = False
 
@@ -354,18 +451,18 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
 
             # Collect reward components across steps
             episode_reward_components = {
-                'annualized_return': 0.0,
-                'downside_penalty': 0.0,
-                'differential_return': 0.0,
+                'absolute_return': 0.0,
+                'alpha_return': 0.0,
+                'transaction_penalty': 0.0,
                 'drawdown_penalty': 0.0,
-                'uncertainty_penalty': 0.0,
-                'terminal_reward': 0.0,
-                'terminal_diff_reward': 0.0,
             }
             # Track drawdown directly from equity curve to avoid reward-window artifacts.
             episode_peak_value = float(config.portfolio.initial_cash)
             episode_max_drawdown = 0.0
             episode_trade_count = 0  # Count of significant rebalance steps
+            episode_actual_trade_count = 0  # Count of steps with executed share changes
+            episode_turnover_sum = 0.0
+            episode_l1_weight_change_sum = 0.0
 
             # Collect step-by-step holdings for episode details
             episode_steps = []  # List of step-level portfolio details
@@ -386,12 +483,10 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
 
                 # Get action
                 with torch.no_grad():
-                    actor_logits, critic_values, cash_logits, action_std = policy(state_tensor)
+                    weight_logits, critic_values, _, _ = policy(state_tensor)
                     value = critic_values.mean()
 
                 # (P0-2, P0-3) 使用 Dirichlet 分布进行组合权重采样与探索
-                # 将股票 logits 和现金 logit 合并为完整的权重 logits
-                weight_logits = torch.cat([actor_logits, cash_logits], dim=-1)  # (batch, N+1)
                 # Dirichlet 浓度参数 = softmax(logits) * concentration_scale
                 concentration = F.softmax(weight_logits, dim=-1) * dirichlet_concentration
                 concentration = concentration.clamp(min=1e-3)  # 确保 > 0
@@ -409,7 +504,7 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 next_state_env, reward, terminated, truncated, step_info = env.step(action.detach().cpu().numpy()[0])
 
                 rewards.append(reward)
-                reward_vec = step_info.get('reward_vector', np.zeros(5))
+                reward_vec = step_info.get('reward_vector', np.zeros(1))
                 if hasattr(reward_vec, 'cpu'):
                     reward_vec = reward_vec.cpu().numpy()
                 reward_vectors.append(reward_vec)
@@ -417,13 +512,10 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 # Collect reward components
                 reward_components = step_info.get('reward_components', {})
                 if reward_components:
-                    episode_reward_components['annualized_return'] += reward_components.get('annualized_return', 0)
-                    episode_reward_components['downside_penalty'] += reward_components.get('downside_penalty', 0)
-                    episode_reward_components['differential_return'] += reward_components.get('differential_return', 0)
+                    episode_reward_components['absolute_return'] += reward_components.get('absolute_return', 0)
+                    episode_reward_components['alpha_return'] += reward_components.get('alpha_return', 0)
+                    episode_reward_components['transaction_penalty'] += reward_components.get('transaction_penalty', 0)
                     episode_reward_components['drawdown_penalty'] += reward_components.get('drawdown_penalty', 0)
-                    episode_reward_components['uncertainty_penalty'] += reward_components.get('uncertainty_penalty', 0)
-                    episode_reward_components['terminal_reward'] += reward_components.get('terminal_reward', 0)
-                    episode_reward_components['terminal_diff_reward'] += reward_components.get('terminal_diff_reward', 0)
 
                 # ========== Get step-level information early for action parsing ==========
                 current_holdings = step_info.get('positions', {})  # Current stock holdings
@@ -432,6 +524,8 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 weight_delta = step_info.get('weight_delta', {})  # target - prev
                 current_cash = step_info.get('cash', 0)
                 uncertainty_exposure = float(step_info.get('uncertainty_exposure', 0.0))
+                turnover = float(step_info.get('turnover', 0.0))
+                shares_traded = step_info.get('shares_traded', {}) or {}
 
                 # Parse action to human-readable format
                 # action_weights is the target portfolio weights for this step
@@ -448,6 +542,13 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 is_trade_step = l1_weight_change > config.portfolio.rebalance_threshold
                 if is_trade_step:
                     episode_trade_count += 1
+                actual_trade_step = bool(
+                    turnover > 1e-8 or any(abs(float(v)) > 0 for v in shares_traded.values())
+                )
+                if actual_trade_step:
+                    episode_actual_trade_count += 1
+                episode_turnover_sum += turnover
+                episode_l1_weight_change_sum += l1_weight_change
 
                 dones.append(terminated or truncated)
 
@@ -467,6 +568,9 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
 
                 # ========== Step-level real-time information ==========
                 current_step = step_info.get('step', episode_length)
+                current_date = step_info.get('date')
+                trade_date = step_info.get('trade_date')
+                value_date = step_info.get('value_date', current_date)
                 step_reward = reward
 
                 # Print step info for real-time display
@@ -475,13 +579,23 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 # Collect step details for episode_details
                 step_detail = {
                     'step': current_step,
+                    'date': str(current_date) if current_date is not None else None,
+                    'trade_date': str(trade_date) if trade_date is not None else None,
+                    'value_date': str(value_date) if value_date is not None else None,
                     'portfolio_value': float(portfolio_value),
+                    'benchmark_value': float(step_info.get('benchmark_value', 0.0)),
+                    'benchmark_return': float(step_info.get('benchmark_return', 0.0)),
+                    'excess_return': float(step_info.get('excess_return', 0.0)),
                     'cash': float(current_cash),
                     'cash_ratio': float(cash_ratio),
                     'holdings': {k: int(v) for k, v in current_holdings.items()},
                     'weights': {k: float(v) for k, v in current_weights.items()},
                     'target_weights': {k: float(v) for k, v in target_weights.items()},
                     'weight_delta': {k: float(v) for k, v in weight_delta.items()},
+                    'l1_weight_change': float(l1_weight_change),
+                    'turnover': float(turnover),
+                    'actual_trade_step': bool(actual_trade_step),
+                    'shares_traded': {k: int(v) for k, v in shares_traded.items()},
                     'uncertainty_exposure': uncertainty_exposure,
                     'step_drawdown': float(step_drawdown),
                     'is_trade_step': bool(is_trade_step),
@@ -492,6 +606,8 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
 
                 # Update state for real-time display (every step)
                 state['current_step'] = current_step
+                state['current_date'] = str(current_date) if current_date is not None else None
+                state['current_trade_date'] = str(trade_date) if trade_date is not None else None
                 state['portfolio_value'] = float(portfolio_value)
                 state['cash'] = float(current_cash)
                 state['cash_ratio'] = float(cash_ratio)
@@ -502,6 +618,9 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 state['current_target_weights'] = {k: float(v) for k, v in target_weights.items()}
                 state['current_weight_delta'] = {k: float(v) for k, v in weight_delta.items()}
                 state['current_uncertainty_exposure'] = float(uncertainty_exposure)
+                state['current_l1_weight_change'] = float(l1_weight_change)
+                state['current_turnover'] = float(turnover)
+                state['current_actual_trade_step'] = bool(actual_trade_step)
                 state['action_summary'] = action_summary
                 # (P1-5) 每 10 步才更新状态文件，减少 IO 开销
                 if step % 10 == 0:
@@ -530,8 +649,10 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             values_arr = np.array(values)
             dones_arr = np.array(dones)
 
-            # Compute GAE advantages
-            advantages = np.zeros_like(rewards)
+            # Compute GAE advantages.
+            # Keep raw advantages for value targets; only normalize the copy
+            # used by the PPO policy objective.
+            raw_advantages = np.zeros_like(rewards, dtype=np.float32)
             last_advantage = 0
 
             for t in reversed(range(len(rewards))):
@@ -541,14 +662,25 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                     next_value = values_arr[t + 1] if t + 1 < len(values_arr) else 0
 
                 delta = rewards[t] + gamma * next_value - values_arr[t]
-                advantages[t] = delta + gamma * gae_lambda * last_advantage
-                last_advantage = advantages[t]
+                raw_advantages[t] = delta + gamma * gae_lambda * last_advantage
+                last_advantage = raw_advantages[t]
 
-            advantages = torch.FloatTensor(advantages).to(device)
-            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+            raw_advantages_t = torch.FloatTensor(raw_advantages).to(device)
 
             # Compute returns (GAE returns 用于 value loss)
-            returns = advantages + torch.FloatTensor(values_arr).to(device)
+            returns = raw_advantages_t + torch.FloatTensor(values_arr).to(device)
+            value_returns, return_norm_metrics = normalize_returns_for_value_loss(
+                returns,
+                enabled=normalize_returns,
+                rms=return_rms,
+                mode=return_normalization_mode,
+                clip=return_normalization_clip,
+            )
+            state["return_rms_state"] = return_rms.state_dict()
+            state["return_norm_enabled"] = normalize_returns
+
+            advantages = raw_advantages_t
+            advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
 
             # ========== (P0-1, P1-3) Mini-batch PPO 更新（使用 Dirichlet 分布） ==========
             total_loss = 0
@@ -571,14 +703,13 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                     mb_actions = actions[mb_idx]
                     mb_old_log_probs = old_log_probs[mb_idx]
                     mb_advantages = advantages[mb_idx]
-                    mb_returns = returns[mb_idx]
+                    mb_returns = value_returns[mb_idx]
 
                     # 前向传播
-                    actor_logits, critic_values_update, cash_logits_update, _ = policy(mb_states)
+                    weight_logits, critic_values_update, _, _ = policy(mb_states)
                     state_values = critic_values_update.mean(dim=-1)  # (batch,)
 
                     # (P0-2) 使用 Dirichlet 分布计算新策略下的 log_prob
-                    weight_logits = torch.cat([actor_logits, cash_logits_update], dim=-1)  # (batch, N+1)
                     concentration = F.softmax(weight_logits, dim=-1) * dirichlet_concentration
                     concentration = concentration.clamp(min=1e-3)
                     dist = torch.distributions.Dirichlet(concentration)
@@ -628,6 +759,8 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
             state['cash_ratio'] = float(cash_ratio)
             # Clear step info after episode ends
             state.pop('current_step', None)
+            state.pop('current_date', None)
+            state.pop('current_trade_date', None)
             state.pop('step_reward', None)
             state.pop('current_holdings', None)
             state.pop('current_weights', None)
@@ -662,19 +795,23 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 'value_loss': float(np.mean(value_losses)),
                 'entropy': float(np.mean(entropy_losses)),
             }
+            metrics_entry.update(return_norm_metrics)
             state.setdefault('metrics_history', []).append(metrics_entry)
 
             # Save episode history (episode-level statistics)
             # 与单股票训练页对齐：使用 episode 总贡献，不做 step 均值混合口径
             reward_breakdown = {
-                'annualized_return': float(episode_reward_components['annualized_return']),
-                'downside_penalty': float(episode_reward_components['downside_penalty']),
-                'differential_return': float(episode_reward_components['differential_return']),
+                'absolute_return': float(episode_reward_components['absolute_return']),
+                'alpha_return': float(episode_reward_components['alpha_return']),
+                'transaction_penalty': float(episode_reward_components['transaction_penalty']),
                 'drawdown_penalty': float(episode_reward_components['drawdown_penalty']),
-                'uncertainty_penalty': float(episode_reward_components['uncertainty_penalty']),
-                'terminal_reward': float(episode_reward_components['terminal_reward']),
-                'terminal_diff_reward': float(episode_reward_components['terminal_diff_reward']),
             }
+
+            daily_return_stats = compute_daily_return_stats([
+                step_info.get('portfolio_value', 0)
+                for step_info in episode_steps
+                if isinstance(step_info, dict)
+            ])
 
             # Determine if this episode should have details saved (before any processing)
             # Save every 10 episodes OR when episode reward beats current best
@@ -732,11 +869,13 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                         # 轻量级数据: 仅保存 reward 和 portfolio_value 时序
                         'step_rewards': step_rewards,
                         'step_portfolio_values': step_portfolio_values,
-                        # 移除完整数据以节省 99.9% 磁盘空间和内存
+                        'daily_return_stats': daily_return_stats,
+                        # 轻量 steps: 仅用于前端策略行为复盘，不保存 states/actions 原始大张量。
+                        'steps': serializable_steps,
+                        # 移除完整模型训练数据以节省 99%+ 磁盘空间和内存
                         # 'reward_vectors': ...,  # 已移除 (可从 metrics_history 重建)
                         # 'actions': ...,         # 已移除 (通常不需要)
                         # 'states': ...,          # 已移除 (最大内存占用源)
-                        # 'steps': ...,           # 已移除 (太大)
                     }
 
                     with open(details_file, 'w', encoding='utf-8') as f:
@@ -764,6 +903,18 @@ def run_training(session_id: str, config_dict: dict, resume: bool = False):
                 'reward_breakdown_mode': 'episode_sum',
                 'max_drawdown': float(episode_max_drawdown),
                 'trade_frequency': float(np.clip(episode_trade_count / max(episode_length, 1), 0.0, 1.0)),
+                'rebalance_frequency': float(np.clip(episode_trade_count / max(episode_length, 1), 0.0, 1.0)),
+                'actual_trade_frequency': float(np.clip(episode_actual_trade_count / max(episode_length, 1), 0.0, 1.0)),
+                'avg_turnover': float(episode_turnover_sum / max(episode_length, 1)),
+                'avg_l1_weight_change': float(episode_l1_weight_change_sum / max(episode_length, 1)),
+                'daily_return_mean': float(daily_return_stats['mean']),
+                'daily_return_median': float(daily_return_stats['median']),
+                'daily_return_std': float(daily_return_stats['std']),
+                'daily_return_min': float(daily_return_stats['min']),
+                'daily_return_max': float(daily_return_stats['max']),
+                'daily_return_win_rate': float(daily_return_stats['win_rate']),
+                'daily_return_count': int(daily_return_stats['count']),
+                'daily_return_histogram': daily_return_stats['histogram'],
                 'has_details': has_details,
             }
             state.setdefault('episode_history', []).append(episode_stats)

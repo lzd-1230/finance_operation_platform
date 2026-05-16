@@ -4,7 +4,9 @@ Data management API routes.
 
 import os
 import sys
+import json
 import asyncio
+from pathlib import Path
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
@@ -146,67 +148,123 @@ async def list_data_sources():
 
 
 @router.get("/files")
-async def list_downloaded_files():
+async def list_downloaded_files(
+    include_row_counts: bool = Query(True, description="Count CSV rows for each file"),
+    include_names: bool = Query(True, description="Resolve stock/ETF names from data source")
+):
     """List all downloaded stock data files (raw data only)."""
-    import glob
-    from datetime import datetime
+    def _list_files():
+        import glob
+        from datetime import datetime
 
-    config = SystemConfig()
-    files = []
+        config = SystemConfig()
+        files = []
 
-    # Get stock/ETF name lookup from data source cache
-    source = _data_sources[_current_source]
-    name_lookup = {}
+        name_lookup = {}
 
-    # Build name lookup from cached stock list
-    try:
-        stocks = source.list_available_stocks()
-        for s in stocks:
-            name_lookup[s['code']] = s['name']
-    except Exception as e:
-        print(f"[FILES] Failed to load stock names: {e}")
+        if include_names:
+            # Get stock/ETF name lookup from data source cache
+            source = _data_sources[_current_source]
 
-    # Also get ETF names (separate try-except to avoid one failure affecting the other)
-    try:
-        etfs = source.list_available_etfs()
-        for e in etfs:
-            name_lookup[e['code']] = e['name']
-    except Exception as ex:
-        print(f"[FILES] Failed to load ETF names: {ex}")
-
-    # Scan raw data directory
-    raw_path = config.paths.stock_data_path
-
-    if os.path.exists(raw_path):
-        csv_files = glob.glob(os.path.join(raw_path, "*.csv"))
-        for file_path in csv_files:
-            code = os.path.splitext(os.path.basename(file_path))[0]
-            stat = os.stat(file_path)
-
-            # Get row count
+            # Build name lookup from cached stock list
             try:
-                import pandas as pd
-                df = pd.read_csv(file_path, encoding='utf-8-sig')
-                row_count = len(df)
-            except:
-                row_count = 0
+                stocks = source.list_available_stocks()
+                for s in stocks:
+                    name_lookup[s['code']] = s['name']
+            except Exception as e:
+                print(f"[FILES] Failed to load stock names: {e}")
 
-            # Get name from lookup
-            name = name_lookup.get(code, "")
+            # Also get ETF names (separate try-except to avoid one failure affecting the other)
+            try:
+                etfs = source.list_available_etfs()
+                for e in etfs:
+                    name_lookup[e['code']] = e['name']
+            except Exception as ex:
+                print(f"[FILES] Failed to load ETF names: {ex}")
 
-            files.append({
-                "code": code,
-                "name": name,
-                "file_path": file_path,
-                "size_kb": round(stat.st_size / 1024, 2),
-                "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
-                "row_count": row_count,
-                "dataset": "raw"  # 统一标记为 raw
-            })
+        # Scan raw data directory
+        raw_path = config.paths.stock_data_path
 
-    # Sort by modified time, newest first
-    files.sort(key=lambda x: x["modified_at"], reverse=True)
-    return {"files": files}
+        if os.path.exists(raw_path):
+            csv_files = glob.glob(os.path.join(raw_path, "*.csv"))
+            for file_path in csv_files:
+                code = os.path.splitext(os.path.basename(file_path))[0]
+                stat = os.stat(file_path)
+
+                row_count = None
+                if include_row_counts:
+                    try:
+                        with open(file_path, "r", encoding="utf-8-sig", errors="ignore") as f:
+                            row_count = max(sum(1 for _ in f) - 1, 0)
+                    except Exception:
+                        row_count = 0
+
+                # Get name from lookup
+                name = name_lookup.get(code, "")
+                asset_type = "etf" if _is_etf_code(code) else "stock"
+
+                files.append({
+                    "code": code,
+                    "name": name,
+                    "asset_type": asset_type,
+                    "asset_type_label": "ETF" if asset_type == "etf" else "股票",
+                    "file_path": file_path,
+                    "size_kb": round(stat.st_size / 1024, 2),
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                    "row_count": row_count,
+                    "dataset": "raw"  # 统一标记为 raw
+                })
+
+        # Sort by modified time, newest first
+        files.sort(key=lambda x: x["modified_at"], reverse=True)
+        return {"files": files}
+
+    return await asyncio.to_thread(_list_files)
+
+
+@router.get("/names")
+async def resolve_security_names(
+    codes: List[str] = Query(default=[], description="Stock/ETF codes to resolve")
+):
+    """Resolve stock/ETF names from local cache without scanning data files."""
+    normalized_codes = sorted({
+        str(code).strip()
+        for code in codes
+        if str(code).strip()
+    })
+
+    def _load_name_cache():
+        config = SystemConfig()
+        data_root = Path(config.paths.stock_data_path).parent
+        name_lookup = {}
+
+        for filename in ("stocks_cache.json", "etfs_cache.json"):
+            cache_path = data_root / filename
+            if not cache_path.exists():
+                continue
+            try:
+                with cache_path.open("r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                items = payload.get("items", []) if isinstance(payload, dict) else payload
+                for item in items:
+                    code = str(item.get("code", "")).strip()
+                    name = str(item.get("name", "")).strip()
+                    if code and name:
+                        name_lookup[code] = name
+            except Exception as e:
+                print(f"[NAMES] Failed to read {cache_path}: {e}")
+
+        if not normalized_codes:
+            return {"names": name_lookup}
+
+        return {
+            "names": {
+                code: name_lookup.get(code, "")
+                for code in normalized_codes
+            }
+        }
+
+    return await asyncio.to_thread(_load_name_cache)
 
 
 @router.post("/sources/{source_id}/switch")

@@ -1,7 +1,8 @@
 """
 测试简化后的Portfolio奖励函数
 
-验证移除换手率和集中度惩罚后的正确性
+验证组合奖励函数的核心口径：
+absolute_return + alpha_return_vs_equal_weight_BH - transaction_cost_penalty - drawdown_increment_penalty。
 """
 
 import pytest
@@ -21,7 +22,6 @@ class TestPortfolioRewardSimplified:
             weight_return=1.0,
             weight_downside=0.5,
             weight_differential=2.0,
-            # 确认已移除 weight_turnover 和 weight_concentration
         )
 
     @pytest.fixture
@@ -30,17 +30,16 @@ class TestPortfolioRewardSimplified:
         return PortfolioReward(config)
 
     def test_init_simplified(self, reward_fn):
-        """测试初始化是否正确移除了w4和w5"""
+        """测试初始化是否只保留收益和alpha权重"""
         assert hasattr(reward_fn, 'w1')
-        assert hasattr(reward_fn, 'w2')
         assert hasattr(reward_fn, 'w3')
-        # 验证不再有 w4 和 w5
+        # 验证不再有 downside / rolling-risk / MHV trick 权重
+        assert not hasattr(reward_fn, 'w2')
         assert not hasattr(reward_fn, 'w4')
         assert not hasattr(reward_fn, 'w5')
 
     def test_calculate_signature(self, reward_fn):
-        """测试calculate方法的新签名（移除weights和turnover参数）"""
-        # 不再需要 weights 和 turnover 参数
+        """测试calculate方法保留交易成本输入，但不需要权重/MHV目标"""
         portfolio_return = 0.01
         benchmark_return = 0.005
         total_value = 1050000.0
@@ -51,6 +50,7 @@ class TestPortfolioRewardSimplified:
             benchmark_return=benchmark_return,
             total_value=total_value,
             initial_value=initial_value,
+            transaction_cost=120.0,
             terminated=False
         )
 
@@ -60,35 +60,56 @@ class TestPortfolioRewardSimplified:
         assert isinstance(vector, np.ndarray)
 
     def test_reward_components_simplified(self, reward_fn):
-        """测试reward_components字典移除了相关字段"""
+        """reward只保留四个核心组件，其他复杂项只允许以raw字段记录"""
         portfolio_return = 0.01
         benchmark_return = 0.005
         total_value = 1050000.0
         initial_value = 1000000.0
 
-        _, components, _ = reward_fn.calculate(
-            portfolio_return, benchmark_return, total_value, initial_value, False
+        _, components, vector = reward_fn.calculate(
+            portfolio_return, benchmark_return, total_value, initial_value,
+            transaction_cost=500.0,
+            terminated=False
         )
 
-        # 验证保留的字段
-        assert 'annualized_return' in components
-        assert 'downside_penalty' in components
-        assert 'differential_return' in components
+        # 验证保留的四个训练组件
+        assert 'absolute_return' in components
+        assert 'alpha_return' in components
+        assert 'transaction_penalty' in components
         assert 'drawdown_penalty' in components
-        assert 'terminal_reward' in components
-        assert 'terminal_diff_reward' in components
+
+        # 验证不再作为reward组件输出的复杂项
+        removed = {
+            'annualized_return',
+            'downside_penalty',
+            'differential_return',
+            'concentration_penalty',
+            'uncertainty_penalty',
+            'turnover_penalty',
+            'terminal_reward',
+            'terminal_diff_reward',
+            'rolling_excess_return',
+        }
+        assert removed.isdisjoint(components.keys())
+
+        # 原始值仍可用于可视化/诊断
         assert 'raw_portfolio_return' in components
         assert 'raw_benchmark_return' in components
         assert 'excess_return' in components
 
-        # 验证移除的字段
-        assert 'turnover_penalty' not in components
-        assert 'concentration_penalty' not in components
-        assert 'hhi' not in components
-        assert 'turnover' not in components
+        assert components['transaction_penalty'] < 0
+        assert vector.shape == (1,)
+        assert vector[0] == pytest.approx(sum(
+            components[k] for k in (
+                'absolute_return',
+                'alpha_return',
+                'transaction_penalty',
+                'drawdown_penalty',
+            )
+        ))
 
     def test_mhv_vector_simplified(self, reward_fn):
-        """测试MHV向量Head 4改为占位符"""
+        """reward_vector不再是5维MHV目标，只保留单标量兼容字段"""
         portfolio_return = 0.01
         benchmark_return = 0.005
         total_value = 1050000.0
@@ -98,24 +119,9 @@ class TestPortfolioRewardSimplified:
             portfolio_return, benchmark_return, total_value, initial_value, False
         )
 
-        # 验证向量维度
-        assert vector.shape == (5,)
+        assert vector.shape == (1,)
         assert vector.dtype == np.float32
-
-        # Head 0: Return (非零)
         assert vector[0] != 0.0
-
-        # Head 1: Risk (负数或零)
-        assert vector[1] <= 0.0
-
-        # Head 2: Alpha (非零，因为有超额收益)
-        assert vector[2] != 0.0
-
-        # Head 3: Efficiency (占位符，应为0)
-        assert vector[3] == 0.0
-
-        # Head 4: Cost (占位符，应为0，不再有turnover/concentration惩罚)
-        assert vector[4] == 0.0
 
     def test_reward_calculation_logic(self, reward_fn):
         """测试奖励计算逻辑（简化公式）"""
@@ -128,20 +134,20 @@ class TestPortfolioRewardSimplified:
             portfolio_return, benchmark_return, total_value, initial_value, False
         )
 
-        # 验证奖励由以下组件构成
-        # reward = w1 * normalized_return - w2 * downside_risk + w3 * differential_return - drawdown_penalty
+        # 验证奖励由以下组件构成：
+        # reward = absolute_return + alpha_return - transaction_penalty - drawdown_increment_penalty
 
         # 正收益应该贡献正奖励
-        assert components['annualized_return'] > 0
+        assert components['absolute_return'] > 0
 
         # 超额收益应该贡献正奖励
-        assert components['differential_return'] > 0
+        assert components['alpha_return'] > 0
 
         # 无回撤，回撤惩罚应为0
         assert components['drawdown_penalty'] == 0
 
-    def test_terminal_reward(self, reward_fn):
-        """测试终端奖励计算"""
+    def test_no_terminal_reward(self, reward_fn):
+        """终端状态不再添加Sharpe/终端alpha奖励"""
         portfolio_return = 0.01
         benchmark_return = 0.005
         total_value = 1100000.0  # 10% total return
@@ -157,16 +163,10 @@ class TestPortfolioRewardSimplified:
             portfolio_return, benchmark_return, total_value, initial_value, True
         )
 
-        # 终端奖励应该非零
-        assert comp_terminal['terminal_reward'] != 0
-        assert comp_terminal['terminal_diff_reward'] != 0
-
-        # 非终端奖励应该为0
-        assert comp_non_terminal['terminal_reward'] == 0
-        assert comp_non_terminal['terminal_diff_reward'] == 0
-
-        # 终端奖励应该更大
-        assert reward_terminal > reward_non_terminal
+        assert 'terminal_reward' not in comp_terminal
+        assert 'terminal_diff_reward' not in comp_terminal
+        assert comp_terminal == comp_non_terminal
+        assert reward_terminal == pytest.approx(reward_non_terminal)
 
     def test_drawdown_penalty(self, reward_fn):
         """测试回撤惩罚逻辑"""
@@ -174,19 +174,27 @@ class TestPortfolioRewardSimplified:
         benchmark_return = 0.0
         initial_value = 1000000.0
 
-        # 无回撤（总资产 > 初始值的80%）
+        # 第一次低于初始峰值会产生新增最大回撤惩罚。
         total_value_no_drawdown = 850000.0  # 85%
         _, comp_no_dd, _ = reward_fn.calculate(
             portfolio_return, benchmark_return, total_value_no_drawdown, initial_value, False
         )
-        assert comp_no_dd['drawdown_penalty'] == 0
+        assert comp_no_dd['drawdown_penalty'] < 0
 
-        # 有回撤（总资产 < 初始值的80%）
-        total_value_drawdown = 750000.0  # 75%
+        reward_fn.reset()
+
+        # 只惩罚“新增”的最大回撤；第一次跌破峰值产生惩罚。
+        total_value_drawdown = 750000.0
         _, comp_dd, _ = reward_fn.calculate(
             portfolio_return, benchmark_return, total_value_drawdown, initial_value, False
         )
         assert comp_dd['drawdown_penalty'] < 0  # 回撤惩罚为负
+
+        # 相同回撤未继续扩大，不重复惩罚。
+        _, comp_same_dd, _ = reward_fn.calculate(
+            0.0, 0.0, total_value_drawdown, initial_value, False
+        )
+        assert comp_same_dd['drawdown_penalty'] == 0
 
     def test_reset(self, reward_fn):
         """测试reset方法"""

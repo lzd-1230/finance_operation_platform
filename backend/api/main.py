@@ -14,7 +14,7 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning, sse_test, health, benchmark, rule_backtest
+from api.routes import data, training, backtest, models, validation, llm_config, portfolio, prompt_tuning, sse_test, health, benchmark, rule_backtest, strategy_radar
 from backtest.manager import get_process_manager
 from prompt_tuning.session_manager import get_tuning_session_manager
 
@@ -42,6 +42,33 @@ async def lifespan(app: FastAPI):
             print(f"[API] Restored {len(recovered)} running prompt tuning sessions")
     except Exception as e:
         print(f"[API] Warning: Failed to restore prompt tuning sessions: {e}")
+
+    # Restore long-running training managers. These managers attach to state
+    # files/PIDs on construction and must be initialized even before a user
+    # opens the corresponding page after an API restart.
+    try:
+        from training.trainer import get_training_manager
+        training_manager = get_training_manager()
+        running = [
+            s for s in training_manager.list_sessions(refresh=True, limit=None)
+            if s.get("status") == "running"
+        ]
+        if running:
+            print(f"[API] Restored {len(running)} running single-stock training sessions")
+    except Exception as e:
+        print(f"[API] Warning: Failed to restore training sessions: {e}")
+
+    try:
+        from portfolio.trainer import get_portfolio_training_manager
+        portfolio_manager = get_portfolio_training_manager()
+        running = [
+            s for s in portfolio_manager.list_sessions(limit=None)
+            if s.get("status") == "running"
+        ]
+        if running:
+            print(f"[API] Restored {len(running)} running portfolio training sessions")
+    except Exception as e:
+        print(f"[API] Warning: Failed to restore portfolio training sessions: {e}")
 
     yield
 
@@ -95,6 +122,7 @@ def create_app() -> FastAPI:
     app.include_router(prompt_tuning.router, prefix="/api/tuning", tags=["Prompt Tuning"])
     app.include_router(benchmark.router, prefix="/api/benchmark", tags=["Benchmark"])
     app.include_router(rule_backtest.router, prefix="/api/rule-backtest", tags=["Rule Backtest"])
+    app.include_router(strategy_radar.router, prefix="/api/strategy-radar", tags=["Strategy Radar"])
     app.include_router(sse_test.router, prefix="/api/sse", tags=["SSE Test"])
     app.include_router(health.router, tags=["Health Check"])
 

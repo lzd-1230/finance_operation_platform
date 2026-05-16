@@ -6,7 +6,7 @@
   "model": "Qwen3-Coder-Next",
   "temperature": 0.2,
   "include_history_days": 30,
-  "api_key": "Token-123!!",
+  "api_key": "",
   "max_tokens": 262144,
   "use_function_call": true,
   "max_tool_iterations": 10,

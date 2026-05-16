@@ -926,6 +926,25 @@ body {
   }
 }
 
+.el-select__wrapper {
+  background-color: $bg-dark !important;
+  box-shadow: 0 0 0 1px $border-color inset !important;
+
+  &.is-focused,
+  &:hover {
+    box-shadow: 0 0 0 1px $primary inset !important;
+  }
+
+  .el-select__placeholder,
+  .el-select__selected-item {
+    color: $text-primary !important;
+  }
+
+  .el-select__caret {
+    color: $text-secondary !important;
+  }
+}
+
 // Select dark theme
 .el-select-dropdown {
   background-color: $bg-card !important;

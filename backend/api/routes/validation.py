@@ -871,6 +871,8 @@ def start_validation_process(session_id: str, config_dict: dict) -> bool:
         kwargs = {}
         if sys.platform == 'win32':
             kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        else:
+            kwargs['start_new_session'] = True
 
         # Create log file for subprocess output
         from core.config import SystemConfig
