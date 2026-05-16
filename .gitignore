@@ -40,17 +40,25 @@ __pycache__/
 log/
 logs/
 backend/logs/
+frontend/logs/
 results/
 training_state/
 backend/benchmark_state/
 backend/llm_backtest_data/
 backend/model/
+model/
+frontend/model/
 backend/rule_backtest_state/
 backend/training_state/
 backend/tuning_state/
+backend/agents/logs/
+backend/agents/model/
+backend/charts/
 
 # Local data and secrets
+database/
 database/stockData/
+frontend/database/
 backend/config/llm_profiles/*.json
 backend/config/system_prompt.json
 backend/scripts/iteration_history.json
@@ -73,3 +81,6 @@ backend/rule_backtest/experiments/**/summary.md
 
 # OS/browser sidecar files
 *:Zone.Identifier
+
+# Generated presentation/export artifacts
+ppt/

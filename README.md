@@ -43,11 +43,16 @@
 │   │   ├── api/                # API 封装
 │   │   └── assets/             # 静态资源
 │   └── package.json
-├── database/                   # 数据存储
-├── model/                      # 模型存储
-├── log/                        # 日志目录
+├── backend/database/stockData/ # 本地行情 CSV 缓存（运行产物，不提交）
+├── backend/model/              # 本地模型权重（运行产物，不提交）
+├── backend/*_state/            # 训练、回测、调优状态（运行产物，不提交）
+├── backend/logs/               # 后端运行日志（运行产物，不提交）
 └── requirements.txt            # Python 依赖
 ```
+
+根目录不再保留 `database/`、`log/`、`logs/`、`model/`、`results/`、
+`training_state/` 这类历史运行目录。新代码应把后端数据和状态写入
+`backend/` 下对应目录，并让这些运行产物保持在 `.gitignore` 中。
 
 ## 🛠️ 安装
 
