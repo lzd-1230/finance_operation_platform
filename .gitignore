@@ -84,3 +84,46 @@ backend/rule_backtest/experiments/**/summary.md
 
 # Generated presentation/export artifacts
 ppt/
+
+# ─── Data files (never commit market data) ───
+*.csv
+*.parquet
+*.feather
+*.hdf5
+*.sqlite
+*.db
+backend/database/
+backend/data/
+backend/data_cache/
+database/
+
+# ─── Backtest state & experiment results ───
+backend/backtest_state/
+backend/experiments/
+backend/rule_backtest/experiments/results/
+backend/rule_backtest/experiments/**/charts/
+
+# ─── Node / Frontend ───
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.env
+.env.*
+!.env.example
+
+# ─── IDE / Editor ───
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ─── Virtual envs ───
+venv/
+.venv/
+env/
+.env/
+
+# ─── OS files ───
+.DS_Store
+Thumbs.db
