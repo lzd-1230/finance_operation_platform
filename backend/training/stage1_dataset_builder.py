@@ -8,6 +8,7 @@ without calling agent.select_action() / env.step().
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -16,11 +17,42 @@ import pandas as pd
 from core.config import ReturnPredictionConfig, SystemConfig
 from core.gap_utils import calculate_gap
 from core.price_offset_cache import calculate_price_offset
+from core.return_targets import compute_pivot_event_triclass_series
 from core.state_space import get_state_normalizer
-from data_sources.preprocessor import load_stock_data
+from data_sources.preprocessor import (
+    DataPreprocessor,
+    NON_NUMERIC_COLUMNS,
+    TRAINING_INDICATORS,
+    load_stock_data,
+    read_stock_csv,
+    repair_market_data_quality,
+)
 
 
 _CLOSE_COL_CANDIDATES: Tuple[str, ...] = ("close", "收盘")
+_DATE_COL_CANDIDATES: Tuple[str, ...] = ("date", "日期")
+_RAW_STAGE1_COL_CANDIDATES: Tuple[str, ...] = (
+    "date",
+    "日期",
+    "code",
+    "股票代码",
+    "open",
+    "开盘",
+    "close",
+    "收盘",
+    "high",
+    "最高",
+    "low",
+    "最低",
+    "volume",
+    "成交量",
+    "amount",
+    "成交额",
+    "振幅",
+    "涨跌幅",
+    "涨跌额",
+    "换手率",
+)
 
 
 def _resolve_close_col(columns: Sequence[str]) -> str:
@@ -33,6 +65,13 @@ def _resolve_close_col(columns: Sequence[str]) -> str:
     )
 
 
+def _resolve_date_col(columns: Sequence[str]) -> Optional[str]:
+    for col in _DATE_COL_CANDIDATES:
+        if col in columns:
+            return col
+    return None
+
+
 def _resolve_stock_list(config: SystemConfig) -> List[Tuple[str, str]]:
     stock_list = list(getattr(config.env, "stock_list", []) or [])
     if stock_list:
@@ -41,6 +80,111 @@ def _resolve_stock_list(config: SystemConfig) -> List[Tuple[str, str]]:
     dataset = "train" if bool(getattr(config, "train_mode", True)) else "test"
     fallback_code = str(getattr(config.env, "code", "600019"))
     return [(fallback_code, dataset)]
+
+
+def _stage1_adjacent_dataset_paths(stock_data_path: str, stock_code: str) -> List[Path]:
+    stock_dir = Path(stock_data_path)
+    parent = stock_dir.parent
+    return [
+        parent / "trainDataset" / f"{stock_code}.csv",
+        parent / "testDataset" / f"{stock_code}.csv",
+        stock_dir / f"{stock_code}.csv",
+    ]
+
+
+def _extract_raw_stage1_columns(df: pd.DataFrame) -> pd.DataFrame:
+    cols = [c for c in _RAW_STAGE1_COL_CANDIDATES if c in df.columns]
+    if not cols:
+        return df.copy()
+    return df.loc[:, cols].copy()
+
+
+def _load_stage1_stock_data(
+    *,
+    stock_code: str,
+    dataset: str,
+    stock_data_path: str,
+    feature_names: Optional[List[str]],
+    session_id: str,
+) -> Tuple[pd.DataFrame, int]:
+    """Load Stage1 data, using longer adjacent raw history for raw datasets.
+
+    The regular environment/backtest loader stays unchanged. Stage1 can use the
+    older trainDataset/testDataset CSVs as raw OHLCV history, then recompute the
+    canonical indicators once so feature semantics stay aligned.
+    """
+    if str(dataset).lower() != "raw":
+        return load_stock_data(
+            stock_code=stock_code,
+            dataset=dataset,
+            stock_data_path=stock_data_path,
+            feature_names=feature_names,
+            train_ratio=0.8,
+            return_dates=False,
+        )
+
+    source_frames: List[pd.DataFrame] = []
+    used_paths: List[str] = []
+    for path in _stage1_adjacent_dataset_paths(stock_data_path, stock_code):
+        if not path.exists():
+            continue
+        try:
+            raw_df = read_stock_csv(str(path))
+            raw_df = repair_market_data_quality(raw_df, stock_code=stock_code)
+            raw_df = _extract_raw_stage1_columns(raw_df)
+            _resolve_close_col(raw_df.columns)
+            source_frames.append(raw_df)
+            used_paths.append(str(path))
+        except Exception as exc:
+            print(f"[{session_id}] WARNING: skip Stage1 source {path}: {exc}")
+
+    if not source_frames:
+        return load_stock_data(
+            stock_code=stock_code,
+            dataset=dataset,
+            stock_data_path=stock_data_path,
+            feature_names=feature_names,
+            train_ratio=0.8,
+            return_dates=False,
+        )
+
+    combined = pd.concat(source_frames, ignore_index=True, sort=False)
+    date_col = _resolve_date_col(combined.columns)
+    if date_col:
+        combined["_stage1_date_key"] = pd.to_datetime(combined[date_col], errors="coerce")
+        valid_dates = combined["_stage1_date_key"].notna()
+        if bool(valid_dates.any()):
+            combined = combined.loc[valid_dates].copy()
+            combined = combined.sort_values("_stage1_date_key")
+            combined = combined.drop_duplicates(subset=[date_col], keep="last")
+        combined = combined.drop(columns=["_stage1_date_key"], errors="ignore")
+
+    close_col = _resolve_close_col(combined.columns)
+    close_values = pd.to_numeric(combined[close_col], errors="coerce")
+    combined = combined.loc[close_values > 0.0].copy()
+    initial_rows = len(combined)
+    preprocessor = DataPreprocessor()
+    combined = preprocessor.add_technical_indicators(combined, TRAINING_INDICATORS)
+    combined = combined.dropna().reset_index(drop=True)
+    dropped_rows = initial_rows - len(combined)
+
+    for col in NON_NUMERIC_COLUMNS:
+        if col in combined.columns:
+            combined = combined.drop(columns=[col])
+
+    if feature_names:
+        available_cols = [c for c in feature_names if c in combined.columns]
+        missing_cols = [c for c in feature_names if c not in combined.columns]
+        if missing_cols:
+            print(f"[{session_id}] Stage1 warning: missing columns after long-history load: {missing_cols}")
+        combined = combined[available_cols]
+
+    print(
+        f"[{session_id}] Stage1 raw history sources for {stock_code}: "
+        f"files={len(used_paths)}, rows_before_indicators={initial_rows}, "
+        f"rows_after_dropna={len(combined)}, dropped={dropped_rows}"
+    )
+    return combined, dropped_rows
 
 
 @dataclass
@@ -70,6 +214,10 @@ class Stage1SupervisedPool:
         threshold_return: float,
         target_mode: str = "direction_value",
         direction_value_scale: float = float(np.log(1.2)),
+        pivot_event_tolerance: float = 0.03,
+        pivot_event_radius: int = 3,
+        pivot_event_merge_gap: Optional[int] = None,
+        pivot_event_lookback: Optional[int] = None,
         imitation_enabled: bool = False,
         imitation_event_sample_ratio: float = 0.0,
         initial_stock_owned: int = 0,
@@ -81,6 +229,14 @@ class Stage1SupervisedPool:
         self.horizons = tuple(int(h) for h in horizons if int(h) != 0)
         self.target_mode = str(target_mode or "threshold_binary").lower()
         self.direction_value_scale = max(float(direction_value_scale), 1e-6)
+        self.pivot_event_tolerance = float(pivot_event_tolerance)
+        self.pivot_event_radius = int(pivot_event_radius)
+        self.pivot_event_merge_gap = (
+            None if pivot_event_merge_gap is None else int(pivot_event_merge_gap)
+        )
+        self.pivot_event_lookback = (
+            None if pivot_event_lookback is None else int(pivot_event_lookback)
+        )
         threshold = min(max(float(threshold_return), 0.0), 0.95)
         self.log_up_threshold = float(np.log(1.0 + threshold))
         self.log_down_threshold = float(np.log(1.0 - threshold))
@@ -94,6 +250,7 @@ class Stage1SupervisedPool:
         self.stock_scale = float(scaling.STOCK_SCALE)
         self.cash_scale = float(scaling.CASH_SCALE)
         self.event_candidate_positions = self._find_event_candidate_positions()
+        self._pivot_target_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
     def _find_event_candidate_positions(self) -> np.ndarray:
         if not self.imitation_enabled:
@@ -182,6 +339,48 @@ class Stage1SupervisedPool:
 
     def _compute_targets_masks(self, closes: np.ndarray, base_idx: int) -> Tuple[np.ndarray, np.ndarray]:
         current_close = float(closes[base_idx])
+        if self.target_mode == "pivot_event_triclass":
+            cache_key = id(closes)
+            if cache_key not in self._pivot_target_cache:
+                self._pivot_target_cache[cache_key] = compute_pivot_event_triclass_series(
+                    closes,
+                    self.horizons,
+                    threshold_return=1.0 - float(np.exp(self.log_down_threshold)),
+                    pivot_tolerance=self.pivot_event_tolerance,
+                    event_radius=self.pivot_event_radius,
+                    event_merge_gap=self.pivot_event_merge_gap,
+                    lookback=self.pivot_event_lookback,
+                )
+            targets_series, masks_series = self._pivot_target_cache[cache_key]
+            if base_idx < 0 or base_idx >= len(targets_series):
+                return np.zeros((3,), dtype=np.float32), np.zeros((3,), dtype=np.float32)
+            return targets_series[base_idx].copy(), masks_series[base_idx].copy()
+
+        if self.target_mode in {"event_triclass", "threshold_triclass"}:
+            targets = np.zeros((3,), dtype=np.float32)
+            masks = np.zeros((3,), dtype=np.float32)
+            if current_close <= 0.0 or not self.horizons:
+                return targets, masks
+
+            positive_horizons = [int(h) for h in self.horizons if int(h) > 0]
+            horizon = positive_horizons[0] if positive_horizons else abs(int(self.horizons[0]))
+            future_idx = base_idx + horizon
+            if horizon <= 0 or future_idx >= len(closes):
+                return targets, masks
+            future_close = float(closes[future_idx])
+            if future_close <= 0.0:
+                return targets, masks
+
+            log_return = np.log(future_close / current_close)
+            if log_return <= self.log_down_threshold:
+                targets[0] = 1.0
+            elif log_return >= self.log_up_threshold:
+                targets[2] = 1.0
+            else:
+                targets[1] = 1.0
+            masks[:] = 1.0
+            return targets, masks
+
         if self.target_mode in {"direction_value", "large_trend_binary"}:
             targets = np.zeros((1,), dtype=np.float32)
             masks = np.zeros((1,), dtype=np.float32)
@@ -242,6 +441,7 @@ class Stage1SupervisedPool:
         num_batches: int,
         batch_size: int,
         session_id: str,
+        imitation_event_sample_ratio: Optional[float] = None,
         progress_cb: Optional[Callable] = None
     ) -> List[Dict[str, np.ndarray]]:
         num_batches = max(1, int(num_batches))
@@ -253,12 +453,17 @@ class Stage1SupervisedPool:
         target_samples = num_batches * batch_size
         rng = np.random.default_rng()
         event_target_samples = 0
+        effective_event_sample_ratio = (
+            self.imitation_event_sample_ratio
+            if imitation_event_sample_ratio is None
+            else min(max(float(imitation_event_sample_ratio), 0.0), 1.0)
+        )
         if (
             self.imitation_enabled
-            and self.imitation_event_sample_ratio > 0.0
+            and effective_event_sample_ratio > 0.0
             and len(self.event_candidate_positions) > 0
         ):
-            event_target_samples = int(round(target_samples * self.imitation_event_sample_ratio))
+            event_target_samples = int(round(target_samples * effective_event_sample_ratio))
             event_chosen = rng.choice(
                 self.event_candidate_positions,
                 size=event_target_samples,
@@ -378,7 +583,8 @@ class Stage1SupervisedPool:
             f"[{session_id}] Stage1 supervised sampled {len(batches)} batches "
             f"(batch_size={batch_size}, sampled_windows={collect_steps}, "
             f"pool_candidates={self.candidate_count}, event_samples={event_target_samples}, "
-            f"event_candidates={len(self.event_candidate_positions)})"
+            f"event_candidates={len(self.event_candidate_positions)}, "
+            f"imitation_event_sample_ratio={effective_event_sample_ratio:.3f})"
         )
         return batches
 
@@ -398,21 +604,47 @@ def _rule_signal_to_action(signal_value) -> float:
     return 0.0
 
 
-def _select_pid_rule_params(stock_code: str, preset_id: str) -> Dict[str, object]:
+def _select_rule_params(
+    stock_code: str, preset_id: str
+) -> Tuple[Optional[object], Optional[Dict[str, object]]]:
+    """Find the strategy class and resolved params for ``preset_id``.
+
+    Scans every strategy in ``STRATEGY_TEMPLATES`` (not just PID) so that
+    presets belonging to other strategies (e.g. ``general_moderate`` on
+    TrendTrackerStrategy) resolve correctly.
+
+    Stock-code aware matching:
+      * preset ``stock_code`` empty/blank  -> generic preset, matches any stock
+      * preset ``stock_code`` == stock      -> dedicated preset, returns immediately
+      * preset ``stock_code`` != stock      -> skipped, keep searching
+
+    Returns ``(strategy, params)`` where ``strategy`` is the resolved strategy
+    instance and ``params`` is the default params merged with the preset. If no
+    matching preset is found across all strategies, returns ``(None, None)`` and
+    the caller is responsible for emitting a warning.
+    """
     from rule_backtest.strategy_templates import STRATEGY_TEMPLATES
 
-    strategy = STRATEGY_TEMPLATES["pid_ma_control"]
-    params = strategy.get_param_defaults()
     normalized_code = _normalize_stock_code(stock_code)
-    for preset in getattr(strategy, "param_presets", []):
-        if str(preset.get("id", "")) != str(preset_id):
-            continue
-        preset_stock = _normalize_stock_code(str(preset.get("stock_code", "")))
-        if preset_stock and normalized_code != preset_stock:
-            return params
-        params.update(dict(preset.get("params", {}) or {}))
-        return params
-    return params
+
+    for _, strategy in STRATEGY_TEMPLATES.items():
+        for preset in getattr(strategy, "param_presets", []) or []:
+            if str(preset.get("id", "")) != str(preset_id):
+                continue
+            preset_stock = _normalize_stock_code(str(preset.get("stock_code", "")))
+            if preset_stock:
+                # Dedicated preset: must match current stock exactly.
+                if normalized_code != preset_stock:
+                    continue
+                params = strategy.get_param_defaults()
+                params.update(dict(preset.get("params", {}) or {}))
+                return strategy, params
+            # Generic preset (stock_code empty): matches any stock.
+            params = strategy.get_param_defaults()
+            params.update(dict(preset.get("params", {}) or {}))
+            return strategy, params
+
+    return None, None
 
 
 def _build_rule_imitation_actions(
@@ -424,10 +656,13 @@ def _build_rule_imitation_actions(
 ) -> Optional[np.ndarray]:
     """Build no-lookahead action labels for T open from the rule signal at T-1 close."""
     try:
-        from rule_backtest.strategy_templates import STRATEGY_TEMPLATES
-
-        strategy = STRATEGY_TEMPLATES["pid_ma_control"]
-        params = _select_pid_rule_params(stock_code, preset_id)
+        strategy, params = _select_rule_params(stock_code, preset_id)
+        if strategy is None:
+            print(
+                f"[{session_id}] WARNING: Stage1 rule preset '{preset_id}' not "
+                f"found in any strategy, skipping imitation"
+            )
+            return None
         signals = strategy.generate_signals(df, stock_code, params, start_index=0)
         actions = np.zeros((len(df),), dtype=np.float32)
         for idx in range(1, min(len(df), len(signals) + 1)):
@@ -536,13 +771,12 @@ def build_stage1_supervised_pool(
 
     try:
         for code, dataset in stock_list:
-            df, _ = load_stock_data(
+            df, _ = _load_stage1_stock_data(
                 stock_code=code,
                 dataset=dataset,
                 stock_data_path=stock_data_path,
                 feature_names=feature_names,
-                train_ratio=0.8,
-                return_dates=False,
+                session_id=session_id,
             )
             if df.empty:
                 print(f"[{session_id}] WARNING: skip empty Stage1 source for stock={code}, dataset={dataset}")
@@ -664,6 +898,12 @@ def build_stage1_supervised_pool(
         direction_value_scale=float(
             getattr(return_pred_config, "direction_value_scale", np.log(1.2))
         ),
+        pivot_event_tolerance=float(
+            getattr(return_pred_config, "pivot_event_tolerance", 0.03)
+        ),
+        pivot_event_radius=int(getattr(return_pred_config, "pivot_event_radius", 3)),
+        pivot_event_merge_gap=getattr(return_pred_config, "pivot_event_merge_gap", None),
+        pivot_event_lookback=getattr(return_pred_config, "pivot_event_lookback", None),
         imitation_enabled=imitation_enabled,
         imitation_event_sample_ratio=imitation_event_sample_ratio,
         initial_stock_owned=stock_owned,
