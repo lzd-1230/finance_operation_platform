@@ -663,7 +663,22 @@ def _build_rule_imitation_actions(
                 f"found in any strategy, skipping imitation"
             )
             return None
-        signals = strategy.generate_signals(df, stock_code, params, start_index=0)
+        # Use SignalEngine as the unified entry point: it transparently
+        # dispatches to strategy.generate_signals (vectorised) when present
+        # (e.g. PIDMovingAverageControlStrategy) and otherwise falls back to
+        # looping strategy.generate_signal via StrategyContext (e.g.
+        # TrendTrackerStrategy). Calling strategy.generate_signals directly
+        # raised AttributeError for strategies without that method, which the
+        # outer try/except silently swallowed and disabled imitation learning.
+        from rule_backtest.signal_engine import SignalEngine
+
+        signals = SignalEngine().generate_all_signals(
+            df=df,
+            stock_code=stock_code,
+            strategy=strategy,
+            params=params,
+            start_index=0,
+        )
         actions = np.zeros((len(df),), dtype=np.float32)
         for idx in range(1, min(len(df), len(signals) + 1)):
             actions[idx] = np.float32(_rule_signal_to_action(signals[idx - 1].signal))
