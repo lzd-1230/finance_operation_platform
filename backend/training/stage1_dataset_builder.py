@@ -106,6 +106,7 @@ def _load_stage1_stock_data(
     stock_data_path: str,
     feature_names: Optional[List[str]],
     session_id: str,
+    use_multi_timeframe: bool = False,
 ) -> Tuple[pd.DataFrame, int]:
     """Load Stage1 data, using longer adjacent raw history for raw datasets.
 
@@ -165,6 +166,9 @@ def _load_stage1_stock_data(
     initial_rows = len(combined)
     preprocessor = DataPreprocessor()
     combined = preprocessor.add_technical_indicators(combined, TRAINING_INDICATORS)
+    if use_multi_timeframe:
+        from data_sources.preprocessor import compute_multi_timeframe_features
+        combined = compute_multi_timeframe_features(combined, use_multi_timeframe=True)
     combined = combined.dropna().reset_index(drop=True)
     dropped_rows = initial_rows - len(combined)
 
@@ -792,6 +796,7 @@ def build_stage1_supervised_pool(
                 stock_data_path=stock_data_path,
                 feature_names=feature_names,
                 session_id=session_id,
+                use_multi_timeframe=bool(getattr(config.env, 'use_multi_timeframe', False)),
             )
             if df.empty:
                 print(f"[{session_id}] WARNING: skip empty Stage1 source for stock={code}, dataset={dataset}")

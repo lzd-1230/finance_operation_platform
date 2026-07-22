@@ -654,24 +654,57 @@ def run_training(
         return_pred_config_dict = config_dict.get("return_prediction", {})
         if not isinstance(return_pred_config_dict, dict):
             return_pred_config_dict = {}
+        return_pred_target_mode = str(
+            return_pred_config_dict.get("target_mode", "direction_value")
+        ).lower()
+        return_pred_is_triclass = return_pred_target_mode in {
+            "event_triclass",
+            "threshold_triclass",
+            "pivot_event_triclass",
+        }
         return_pred_config = ReturnPredictionConfig(
             enabled=return_pred_config_dict.get("enabled", False),
             horizons=tuple(return_pred_config_dict.get("horizons", [20, -20])),
             horizon_weights=tuple(
                 return_pred_config_dict.get("horizon_weights", [1.0, 1.0])
             ),
-            loss_weight_initial=return_pred_config_dict.get("loss_weight_initial", 0.005),
-            loss_weight_final=return_pred_config_dict.get("loss_weight_final", 0.001),
-            aux_weight_min=return_pred_config_dict.get("aux_weight_min", 0.001),
+            loss_weight_initial=return_pred_config_dict.get(
+                "loss_weight_initial", 0.05 if return_pred_is_triclass else 0.005
+            ),
+            loss_weight_final=return_pred_config_dict.get(
+                "loss_weight_final", 0.02 if return_pred_is_triclass else 0.001
+            ),
+            aux_weight_min=return_pred_config_dict.get(
+                "aux_weight_min", 0.01 if return_pred_is_triclass else 0.001
+            ),
             stage2_aux_decay_steps=return_pred_config_dict.get(
                 "stage2_aux_decay_steps", 100000
+            ),
+            stage2_aux_update_mode=return_pred_config_dict.get(
+                "stage2_aux_update_mode", "auto"
+            ),
+            stage2_aux_max_policy_ratio=return_pred_config_dict.get(
+                "stage2_aux_max_policy_ratio", 0.10
+            ),
+            stage2_aux_policy_ratio_floor=return_pred_config_dict.get(
+                "stage2_aux_policy_ratio_floor", 1e-4
             ),
             stage2_aux_backbone_grad=return_pred_config_dict.get(
                 "stage2_aux_backbone_grad", False
             ),
             apply_to=return_pred_config_dict.get("apply_to", "actor"),
             threshold_return=return_pred_config_dict.get("threshold_return", 0.20),
-            target_mode=return_pred_config_dict.get("target_mode", "direction_value"),
+            pivot_event_tolerance=return_pred_config_dict.get(
+                "pivot_event_tolerance", 0.03
+            ),
+            pivot_event_radius=return_pred_config_dict.get("pivot_event_radius", 3),
+            pivot_event_merge_gap=return_pred_config_dict.get(
+                "pivot_event_merge_gap", None
+            ),
+            pivot_event_lookback=return_pred_config_dict.get(
+                "pivot_event_lookback", None
+            ),
+            target_mode=return_pred_target_mode,
             direction_value_scale=return_pred_config_dict.get(
                 "direction_value_scale", float(np.log(1.2))
             ),
@@ -701,7 +734,8 @@ def run_training(
                 "stage1_imitation_weight", 0.35
             ),
             stage1_imitation_event_sample_ratio=return_pred_config_dict.get(
-                "stage1_imitation_event_sample_ratio", 0.25
+                "stage1_imitation_event_sample_ratio",
+                0.0 if return_pred_is_triclass else 0.25,
             ),
             stage1_rule_preset=return_pred_config_dict.get(
                 "stage1_rule_preset", "cosco_601919_defensive_trend_plus"
@@ -718,17 +752,41 @@ def run_training(
             stage2_imitation_decay_steps=return_pred_config_dict.get(
                 "stage2_imitation_decay_steps", 80000
             ),
-            aux_loss_type=return_pred_config_dict.get("aux_loss_type", "smooth_l1"),
+            aux_loss_type=return_pred_config_dict.get(
+                "aux_loss_type", "focal" if return_pred_is_triclass else "smooth_l1"
+            ),
             focal_gamma=return_pred_config_dict.get("focal_gamma", 2.0),
             focal_alpha_mode=return_pred_config_dict.get("focal_alpha_mode", "auto"),
             focal_alpha=return_pred_config_dict.get("focal_alpha", 0.25),
+            triclass_class_weight_mode=return_pred_config_dict.get(
+                "triclass_class_weight_mode", "balanced"
+            ),
+            triclass_class_weights=tuple(
+                return_pred_config_dict.get(
+                    "triclass_class_weights", [3.0, 1.0, 3.0]
+                )
+            ),
+            triclass_max_class_weight=return_pred_config_dict.get(
+                "triclass_max_class_weight", 8.0
+            ),
+            triclass_neutral_false_positive_weight=return_pred_config_dict.get(
+                "triclass_neutral_false_positive_weight", 0.75
+            ),
         )
         print(
             f"[{session_id}] Return Prediction config: enabled={return_pred_config.enabled}, "
             f"horizons={return_pred_config.horizons}, threshold={return_pred_config.threshold_return}, "
             f"target_mode={return_pred_config.target_mode}, stage={return_pred_config.training_stage}, "
+            f"pivot_event=(tol={return_pred_config.pivot_event_tolerance}, "
+            f"radius={return_pred_config.pivot_event_radius}, "
+            f"merge_gap={return_pred_config.pivot_event_merge_gap}, "
+            f"lookback={return_pred_config.pivot_event_lookback}), "
             f"loss={return_pred_config.aux_loss_type}, "
+            f"triclass_weight_mode={return_pred_config.triclass_class_weight_mode}, "
+            f"triclass_neutral_fp_weight={return_pred_config.triclass_neutral_false_positive_weight}, "
             f"stage2_weight={return_pred_config.loss_weight_initial}->{return_pred_config.loss_weight_final}, "
+            f"stage2_update_mode={return_pred_config.stage2_aux_update_mode}, "
+            f"stage2_max_policy_ratio={return_pred_config.stage2_aux_max_policy_ratio}, "
             f"stage2_backbone_grad={return_pred_config.stage2_aux_backbone_grad}, "
             f"stage1_imitation={getattr(return_pred_config, 'stage1_imitation_enabled', True)}, "
             f"stage2_imitation={getattr(return_pred_config, 'stage2_imitation_enabled', True)}, "
@@ -862,6 +920,7 @@ def run_training(
                 initial_balance=config_dict.get("initial_balance", 100000),
                 initial_stock_owned=config_dict.get("initial_stock_owned", 0),
                 random_initial_position=config_dict.get("random_initial_position", False),
+                use_multi_timeframe=config_dict.get("use_multi_timeframe", False),
             ),
             reward=RewardConfig(
                 reward_mode=config_dict.get("reward_mode", "default"),
@@ -1194,6 +1253,7 @@ def run_training(
                     num_batches=stage1_val_dataset_batches,
                     batch_size=stage1_batch_size,
                     session_id=session_id,
+                    imitation_event_sample_ratio=0.0,
                     progress_cb=val_progress_cb,
                 )
                 state["stage1_val_dataset_meta"] = {
@@ -1425,45 +1485,50 @@ def run_training(
         end_episode = start_episode + episode_num  # Train additional episodes
 
         # === Log_std Annealing Configuration ===
-        # Gradually reduce exploration noise after the first 20% of training
-        # This helps bridge the gap between stochastic training and deterministic inference
-        annealing_start_ratio = 0.2  # Start annealing at 20% of training
-        min_log_std = -2.0  # Final log_std value (std ≈ 0.14)
+        # Soft annealing: gently push log_std toward target, but never override
+        # what the optimizer has learned via entropy gradient.
+        annealing_start_ratio = 0.3  # Start annealing at 30% of training
+        annealing_end_ratio = 0.9    # Full anneal by 90%
+        # Target is slightly lower than initial to encourage exploitation late
         initial_log_std = getattr(
             config.model, "init_log_std", -2.0
-        )  # Initial log_std (std ≈ 0.14)
+        )
+        target_log_std = initial_log_std - 0.5  # Gentle 0.5 reduction, not a hard clamp
 
         for episode in range(start_episode, end_episode):
-            # === Log_std Annealing Logic ===
-            # Only apply to continuous action space agents
+            # === Log_std Soft Annealing (continuous only) ===
             if getattr(agent, "continuous", False):
                 progress = (episode - start_episode) / max(
                     1, end_episode - start_episode - 1
                 )
 
-                if progress >= annealing_start_ratio:
-                    # Linear annealing: from initial_log_std to min_log_std
+                if annealing_start_ratio <= progress <= annealing_end_ratio:
+                    # Compute anneal fraction 0->1
                     anneal_progress = (progress - annealing_start_ratio) / (
-                        1.0 - annealing_start_ratio
+                        annealing_end_ratio - annealing_start_ratio
                     )
-                    target_log_std = initial_log_std + anneal_progress * (
-                        min_log_std - initial_log_std
+                    # Interpolate target
+                    desired_log_std = initial_log_std + anneal_progress * (
+                        target_log_std - initial_log_std
                     )
-
-                    # Update log_std parameter
+                    # SOFT: blend current optimizer value with target (alpha=0.05)
+                    # This nudges log_std without destroying learned values
                     if hasattr(agent.policy, "log_std"):
                         with torch.no_grad():
-                            agent.policy.log_std.fill_(target_log_std)
+                            current_log_std = agent.policy.log_std.item()
+                            blended = 0.95 * current_log_std + 0.05 * desired_log_std
+                            agent.policy.log_std.fill_(blended)
                             if hasattr(agent, "policy_old") and hasattr(
                                 agent.policy_old, "log_std"
                             ):
-                                agent.policy_old.log_std.fill_(target_log_std)
+                                agent.policy_old.log_std.fill_(blended)
 
-                        # Log every 10 episodes
-                        if episode % 10 == 0:
-                            print(
-                                f"[{session_id}] Episode {episode} - Annealing log_std to {target_log_std:.3f} (std={np.exp(target_log_std):.3f})"
-                            )
+                    # Log every 10 episodes
+                    if episode % 10 == 0:
+                        print(
+                            f"[{session_id}] Episode {episode} - Soft anneal log_std: "
+                            f"current={agent.policy.log_std.item():.3f}, target={desired_log_std:.3f}"
+                        )
 
             obs, info = env.reset()
             episode_reward = 0
@@ -1592,11 +1657,15 @@ def run_training(
                                 obs_tensor = obs_tensor.unsqueeze(0)
                             pred_logits = agent.policy.predict_returns(obs_tensor)
                             if pred_logits is not None:
-                                pred_probs = (
-                                    pred_logits
-                                    if str(getattr(return_pred_config, "target_mode", "")).lower() == "direction_value"
-                                    else torch.sigmoid(pred_logits)
-                                )
+                                target_mode = str(
+                                    getattr(return_pred_config, "target_mode", "")
+                                ).lower()
+                                if target_mode == "direction_value":
+                                    pred_probs = pred_logits
+                                elif target_mode in {"event_triclass", "threshold_triclass", "pivot_event_triclass"}:
+                                    pred_probs = torch.softmax(pred_logits, dim=-1)
+                                else:
+                                    pred_probs = torch.sigmoid(pred_logits)
                                 pred_prob_list = (
                                     pred_probs.squeeze(0)
                                     .detach()
