@@ -39,6 +39,14 @@ TRAINING_INDICATORS = [
     'obv',            # On Balance Volume
 ]
 
+# =============================================================================
+# 多时间帧指标 (Multi-Timeframe Indicators)
+# =============================================================================
+# 周线指标：用于周K特征（13列：macd=3, boll=3, rsi_14=1, rsi_30=1, kdj=3, ma10=1, ma20=1）
+WEEKLY_INDICATORS = ['macd', 'rsi_14', 'rsi_30', 'boll', 'kdj', 'ma10', 'ma20']
+# 月线指标：用于月K特征（10列：macd=3, boll=3, rsi_14=1, rsi_30=1, ma10=1, ma20=1）
+MONTHLY_INDICATORS = ['macd', 'rsi_14', 'rsi_30', 'boll', 'ma10', 'ma20']
+
 # 非数值列（需要在训练/预测时删除）
 NON_NUMERIC_COLUMNS = ['\u65e5\u671f', '\u80a1\u7968\u4ee3\u7801', 'date', 'code']
 
@@ -65,6 +73,8 @@ _EXPECTED_PRICE_COLS = {
     'date', 'open', 'close', 'high', 'low', 'volume', 'amount'
 }
 
+ETF_PREFIXES = ("51", "52", "15", "16", "11", "56")
+
 
 def _normalize_stock_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize stock CSV column names (strip + mojibake fix)."""
@@ -78,6 +88,63 @@ def _normalize_stock_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 def _has_expected_columns(columns: List[str]) -> bool:
     return any(c in _EXPECTED_PRICE_COLS for c in columns)
+
+
+def _pick_col(df: pd.DataFrame, candidates: Tuple[str, ...]) -> Optional[str]:
+    for col in candidates:
+        if col in df.columns:
+            return col
+    return None
+
+
+def _is_etf_code(stock_code: Optional[str]) -> bool:
+    code = str(stock_code or "").strip()
+    return len(code) == 6 and code.startswith(ETF_PREFIXES)
+
+
+def repair_market_data_quality(df: pd.DataFrame, stock_code: Optional[str] = None) -> pd.DataFrame:
+    """Repair deterministic OHLCV quality defects before feature engineering.
+
+    ETF fallback data can contain valid OHLC/volume but zero-dominated amount.
+    A zero amount column is worse than an approximation because it creates a
+    symbol-specific constant feature and breaks amount-derived scale checks.
+    """
+    if df is None or df.empty:
+        return df
+
+    result = df.copy()
+    close_col = _pick_col(result, ("收盘", "close", "Close"))
+    volume_col = _pick_col(result, ("成交量", "volume", "Volume", "vol"))
+    amount_col = _pick_col(result, ("成交额", "amount", "Amount"))
+
+    if close_col is None or volume_col is None or amount_col is None:
+        return result
+
+    close = pd.to_numeric(result[close_col], errors="coerce")
+    volume = pd.to_numeric(result[volume_col], errors="coerce")
+    amount = pd.to_numeric(result[amount_col], errors="coerce")
+    valid_estimate = (close > 0) & (volume > 0)
+    zero_or_missing = amount.isna() | (amount.abs() <= 1e-12)
+
+    if len(result) == 0:
+        return result
+
+    zero_ratio = float(zero_or_missing.mean())
+    should_repair = zero_ratio >= 0.95 and bool(valid_estimate.any())
+    if not should_repair:
+        return result
+
+    # Restrict the automatic repair to ETFs by default; allow non-ETF repair
+    # only when amount is entirely absent/zero, which is also unambiguously bad.
+    if not _is_etf_code(stock_code) and zero_ratio < 0.999:
+        return result
+
+    repaired = amount.copy()
+    repaired.loc[zero_or_missing & valid_estimate] = (
+        volume.loc[zero_or_missing & valid_estimate] * close.loc[zero_or_missing & valid_estimate]
+    )
+    result[amount_col] = repaired
+    return result
 
 
 def read_stock_csv(path: str) -> pd.DataFrame:
@@ -113,6 +180,195 @@ def read_stock_csv(path: str) -> pd.DataFrame:
     if last_err:
         raise last_err
     raise FileNotFoundError(f"Failed to read CSV: {path}")
+
+
+# =============================================================================
+# 多时间帧 (Multi-Timeframe) 功能
+# =============================================================================
+
+def _get_date_column(df: pd.DataFrame) -> Optional[str]:
+    """Return the name of the date column in the DataFrame."""
+    for col in ['日期', 'date']:
+        if col in df.columns:
+            return col
+    return None
+
+
+def resample_to_weekly(daily_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    将日K数据重采样为周K线（以周一为锚点）。
+
+    聚合规则：
+        open  → first
+        close → last
+        high  → max
+        low   → min
+        volume/amount → sum
+
+    Args:
+        daily_df: 日K DataFrame，需包含日期列('日期'或'date')和OHLCV列
+
+    Returns:
+        周 K DataFrame，DatetimeIndex，行数约为日线/5
+    """
+    if daily_df is None or len(daily_df) == 0:
+        return daily_df.copy() if daily_df is not None else pd.DataFrame()
+
+    df = daily_df.copy()
+    date_col = _get_date_column(df)
+    if date_col is None:
+        raise ValueError("DataFrame must have a date column ('日期' or 'date')")
+
+    df[date_col] = pd.to_datetime(df[date_col])
+    df = df.set_index(date_col).sort_index()
+
+    # Define aggregation rules for known OHLCV columns
+    agg_rules = {}
+    ohlcv_map = {
+        '开盘': 'first', 'open': 'first',
+        '收盘': 'last', 'close': 'last',
+        '最高': 'max', 'high': 'max',
+        '最低': 'min', 'low': 'min',
+        '成交量': 'sum', 'volume': 'sum',
+        '成交额': 'sum', 'amount': 'sum',
+    }
+    for col in df.columns:
+        agg_rules[col] = ohlcv_map.get(col, 'last')
+
+    weekly = df.resample('W-MON').agg(agg_rules)
+    weekly = weekly.dropna(how='all')
+    return weekly
+
+
+def resample_to_monthly(daily_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    将日K数据重采样为月K线（以自然月为周期）。
+
+    聚合规则同 resample_to_weekly。
+
+    Args:
+        daily_df: 日K DataFrame
+
+    Returns:
+        月 K DataFrame，DatetimeIndex，行数约为日线/21
+    """
+    if daily_df is None or len(daily_df) == 0:
+        return daily_df.copy() if daily_df is not None else pd.DataFrame()
+
+    df = daily_df.copy()
+    date_col = _get_date_column(df)
+    if date_col is None:
+        raise ValueError("DataFrame must have a date column ('日期' or 'date')")
+
+    df[date_col] = pd.to_datetime(df[date_col])
+    df = df.set_index(date_col).sort_index()
+
+    agg_rules = {}
+    ohlcv_map = {
+        '开盘': 'first', 'open': 'first',
+        '收盘': 'last', 'close': 'last',
+        '最高': 'max', 'high': 'max',
+        '最低': 'min', 'low': 'min',
+        '成交量': 'sum', 'volume': 'sum',
+        '成交额': 'sum', 'amount': 'sum',
+    }
+    for col in df.columns:
+        agg_rules[col] = ohlcv_map.get(col, 'last')
+
+    monthly = df.resample('ME').agg(agg_rules)
+    monthly = monthly.dropna(how='all')
+    return monthly
+
+
+def compute_multi_timeframe_features(
+    daily_df: pd.DataFrame,
+    use_multi_timeframe: bool = False
+) -> pd.DataFrame:
+    """
+    计算多时间帧（周线/月线）技术指标并拼接到日K DataFrame。
+
+    当 use_multi_timeframe=False 时，直接返回原 DataFrame 的拷贝（零开销）。
+    当 use_multi_timeframe=True 时：
+        1. 将日K重采样为周K/月K
+        2. 在周K/月K上计算技术指标
+        3. 用 ffill 对齐回日K每一行
+        4. 拼接为 fused DataFrame（原列 + 13周线 + 10月线 = +23列）
+
+    Args:
+        daily_df: 日K DataFrame（从 read_stock_csv 获取）
+        use_multi_timeframe: 是否启用多时间帧特征
+
+    Returns:
+        拼接后的 DataFrame
+    """
+    if not use_multi_timeframe:
+        return daily_df.copy()
+
+    result = daily_df.copy()
+    date_col = _get_date_column(daily_df)
+    if date_col is None:
+        return result
+
+    # Daily dates as datetime for alignment
+    daily_dates = pd.to_datetime(daily_df[date_col])
+    original_cols = set(daily_df.columns)
+    preprocessor = DataPreprocessor()
+
+    # ---- Weekly features ----
+    weekly_bars = resample_to_weekly(daily_df)
+    if len(weekly_bars) > 0:
+        weekly_bars = weekly_bars.reset_index()
+        # The index column gets renamed to the date_col name by reset_index
+        if 'index' in weekly_bars.columns and date_col not in weekly_bars.columns:
+            weekly_bars = weekly_bars.rename(columns={'index': date_col})
+
+        # Compute indicators on weekly bars
+        weekly_bars = preprocessor.add_technical_indicators(weekly_bars, WEEKLY_INDICATORS)
+
+        # Identify indicator columns (not in original OHLCV set)
+        indicator_cols = [c for c in weekly_bars.columns
+                         if c not in original_cols and c not in NON_NUMERIC_COLUMNS
+                         and c != date_col]
+
+        # Rename with weekly_ prefix
+        rename_map = {c: f'weekly_{c}' for c in indicator_cols}
+        weekly_features = weekly_bars[indicator_cols].rename(columns=rename_map)
+
+        # Align to daily dates using ffill
+        weekly_features.index = pd.to_datetime(weekly_bars[date_col])
+        # First ffill within weekly data to fill indicator warmup NaNs,
+        # then reindex to daily dates (filling gaps between weekly bars)
+        weekly_features = weekly_features.ffill()
+        weekly_features = weekly_features.reindex(daily_dates.values, method='ffill')
+        weekly_features = weekly_features.reset_index(drop=True)
+
+        result = pd.concat([result, weekly_features], axis=1)
+
+    # ---- Monthly features ----
+    monthly_bars = resample_to_monthly(daily_df)
+    if len(monthly_bars) > 0:
+        monthly_bars = monthly_bars.reset_index()
+        if 'index' in monthly_bars.columns and date_col not in monthly_bars.columns:
+            monthly_bars = monthly_bars.rename(columns={'index': date_col})
+
+        monthly_bars = preprocessor.add_technical_indicators(monthly_bars, MONTHLY_INDICATORS)
+
+        indicator_cols = [c for c in monthly_bars.columns
+                         if c not in original_cols and c not in NON_NUMERIC_COLUMNS
+                         and c != date_col]
+
+        rename_map = {c: f'monthly_{c}' for c in indicator_cols}
+        monthly_features = monthly_bars[indicator_cols].rename(columns=rename_map)
+
+        monthly_features.index = pd.to_datetime(monthly_bars[date_col])
+        # First ffill within monthly data to fill indicator warmup NaNs
+        monthly_features = monthly_features.ffill()
+        monthly_features = monthly_features.reindex(daily_dates.values, method='ffill')
+        monthly_features = monthly_features.reset_index(drop=True)
+
+        result = pd.concat([result, monthly_features], axis=1)
+
+    return result
 
 
 def load_stock_data(
@@ -154,6 +410,7 @@ def load_stock_data(
         raise FileNotFoundError(f"Raw stock data not found: {raw_path}")
 
     df = read_stock_csv(raw_path)
+    df = repair_market_data_quality(df, stock_code=stock_code)
 
     # 2. 提取日期列
     dates = []
@@ -238,7 +495,7 @@ def prepare_data_for_prediction(
         >>> processed_df, dropped = prepare_data_for_prediction(df, feature_names)
         >>> state = processed_df.iloc[-seq_length:].values
     """
-    result_df = df.copy()
+    result_df = repair_market_data_quality(df)
 
     # 添加技术指标
     if add_indicators:
