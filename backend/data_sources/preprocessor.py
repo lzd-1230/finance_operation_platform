@@ -311,7 +311,9 @@ def compute_multi_timeframe_features(
 
     # Daily dates as datetime for alignment
     daily_dates = pd.to_datetime(daily_df[date_col])
-    original_cols = set(daily_df.columns)
+    # Only exclude raw OHLCV columns from "original" — indicator columns
+    # may overlap in name between daily and weekly/monthly
+    raw_cols = set(_EXPECTED_PRICE_COLS) | set(NON_NUMERIC_COLUMNS)
     preprocessor = DataPreprocessor()
 
     # ---- Weekly features ----
@@ -322,13 +324,15 @@ def compute_multi_timeframe_features(
         if 'index' in weekly_bars.columns and date_col not in weekly_bars.columns:
             weekly_bars = weekly_bars.rename(columns={'index': date_col})
 
-        # Compute indicators on weekly bars
+        # Compute indicators on weekly bars (fresh — only raw OHLCV columns present)
         weekly_bars = preprocessor.add_technical_indicators(weekly_bars, WEEKLY_INDICATORS)
 
-        # Identify indicator columns (not in original OHLCV set)
-        indicator_cols = [c for c in weekly_bars.columns
-                         if c not in original_cols and c not in NON_NUMERIC_COLUMNS
-                         and c != date_col]
+        # Identify indicator columns (those computed by add_technical_indicators)
+        weekly_indicator_names = ['macd', 'macd_signal', 'macd_hist',
+                                  'boll_ub', 'boll_lb', 'boll_mb',
+                                  'rsi_30', 'rsi_14', 'kdj_k', 'kdj_d', 'kdj_j',
+                                  'ma10', 'ma20']
+        indicator_cols = [c for c in weekly_indicator_names if c in weekly_bars.columns]
 
         # Rename with weekly_ prefix
         rename_map = {c: f'weekly_{c}' for c in indicator_cols}
@@ -353,9 +357,11 @@ def compute_multi_timeframe_features(
 
         monthly_bars = preprocessor.add_technical_indicators(monthly_bars, MONTHLY_INDICATORS)
 
-        indicator_cols = [c for c in monthly_bars.columns
-                         if c not in original_cols and c not in NON_NUMERIC_COLUMNS
-                         and c != date_col]
+        # Identify indicator columns (those computed by add_technical_indicators)
+        monthly_indicator_names = ['macd', 'macd_signal', 'macd_hist',
+                                   'boll_ub', 'boll_lb', 'boll_mb',
+                                   'rsi_30', 'rsi_14', 'ma10', 'ma20']
+        indicator_cols = [c for c in monthly_indicator_names if c in monthly_bars.columns]
 
         rename_map = {c: f'monthly_{c}' for c in indicator_cols}
         monthly_features = monthly_bars[indicator_cols].rename(columns=rename_map)
@@ -377,7 +383,8 @@ def load_stock_data(
     stock_data_path: str,
     feature_names: List[str] = None,
     train_ratio: float = 0.8,
-    return_dates: bool = False
+    return_dates: bool = False,
+    use_multi_timeframe: bool = False
 ) -> Tuple[pd.DataFrame, int] | Tuple[pd.DataFrame, List[str], int]:
     """
     统一的股票数据加载函数，用于训练和回测。
@@ -421,9 +428,11 @@ def load_stock_data(
     else:
         dates = [f"Step-{i}" for i in range(len(df))]
 
-    # 3. 动态添加技术指标
+    # 3. 动态添加技术指标（含可选多时间帧）
     preprocessor = DataPreprocessor()
     df = preprocessor.add_technical_indicators(df, TRAINING_INDICATORS)
+    if use_multi_timeframe:
+        df = compute_multi_timeframe_features(df, use_multi_timeframe=True)
 
     # 4. 删除NaN行（warmup期）
     initial_rows = len(df)
@@ -472,7 +481,8 @@ def load_stock_data(
 def prepare_data_for_prediction(
     df: pd.DataFrame,
     feature_names: List[str] = None,
-    add_indicators: bool = True
+    add_indicators: bool = True,
+    use_multi_timeframe: bool = False
 ) -> Tuple[pd.DataFrame, int]:
     """
     为预测/回测准备数据。
@@ -501,6 +511,8 @@ def prepare_data_for_prediction(
     if add_indicators:
         preprocessor = DataPreprocessor()
         result_df = preprocessor.add_technical_indicators(result_df, TRAINING_INDICATORS)
+        if use_multi_timeframe:
+            result_df = compute_multi_timeframe_features(result_df, use_multi_timeframe=True)
 
     # 记录初始行数
     initial_rows = len(result_df)

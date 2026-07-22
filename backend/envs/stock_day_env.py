@@ -21,6 +21,7 @@ from core.state_space import StateNormalizer, get_state_normalizer, ActionSpaceC
 from core.price_offset_cache import get_price_offset_cache, calculate_price_offset
 from core.uncertainty import UncertaintyConfig, UncertaintyEstimator
 from core.gap_utils import calculate_gap
+from core.return_targets import compute_pivot_event_triclass_series
 from data_sources.preprocessor import DataPreprocessor, TRAINING_INDICATORS, NON_NUMERIC_COLUMNS, read_stock_csv
 
 
@@ -62,11 +63,27 @@ class SingleStockDayEnv:
                 float(getattr(return_pred_config, 'direction_value_scale', np.log(1.2))),
                 1e-6,
             )
+            self.return_pred_pivot_event_tolerance = float(
+                getattr(return_pred_config, 'pivot_event_tolerance', 0.03)
+            )
+            self.return_pred_pivot_event_radius = int(
+                getattr(return_pred_config, 'pivot_event_radius', 3)
+            )
+            self.return_pred_pivot_event_merge_gap = getattr(
+                return_pred_config, 'pivot_event_merge_gap', None
+            )
+            self.return_pred_pivot_event_lookback = getattr(
+                return_pred_config, 'pivot_event_lookback', None
+            )
         else:
             self.return_pred_horizons = ()  # Empty tuple = disabled
             self.return_pred_threshold = 0.05
             self.return_pred_target_mode = 'threshold_binary'
             self.return_pred_direction_value_scale = float(np.log(1.2))
+            self.return_pred_pivot_event_tolerance = 0.03
+            self.return_pred_pivot_event_radius = 3
+            self.return_pred_pivot_event_merge_gap = None
+            self.return_pred_pivot_event_lookback = None
 
         # 调试日志：确认环境接收到的 Return Prediction 配置
         # 注意：此日志在子进程中输出，可通过终端或训练状态查看
@@ -322,6 +339,12 @@ class SingleStockDayEnv:
                     # Always add technical indicators dynamically
                     print(f"[Env] Adding technical indicators to {code}...")
                     df = preprocessor.add_technical_indicators(df, TRAINING_INDICATORS)
+
+                    # Multi-timeframe feature fusion (weekly/monthly indicators)
+                    if getattr(self.env_config, 'use_multi_timeframe', False):
+                        print(f"[Env] Computing multi-timeframe features for {code}...")
+                        from data_sources.preprocessor import compute_multi_timeframe_features
+                        df = compute_multi_timeframe_features(df, use_multi_timeframe=True)
 
                     # Drop rows with NaN (warmup period for indicators)
                     initial_rows = len(df)
@@ -1676,6 +1699,74 @@ class SingleStockDayEnv:
             price_idx = self.date - 1 if self.date > 0 else 0
         current_close = self._get_price_value(price_idx, "close")
 
+        threshold = min(max(float(self.return_pred_threshold), 0.0), 0.95)
+
+        if self.return_pred_target_mode == "pivot_event_triclass":
+            cache_key = (
+                id(self.df),
+                len(self.df),
+                tuple(int(h) for h in self.return_pred_horizons),
+                threshold,
+                self.return_pred_pivot_event_tolerance,
+                self.return_pred_pivot_event_radius,
+                self.return_pred_pivot_event_merge_gap,
+                self.return_pred_pivot_event_lookback,
+            )
+            cache = getattr(self, "_return_pred_pivot_cache", None)
+            if not cache or cache.get("key") != cache_key:
+                close_col_idx = self.price_col_map.get("close")
+                if close_col_idx is None:
+                    return np.zeros((3,), dtype=np.float32), np.zeros((3,), dtype=np.float32)
+                closes = pd.to_numeric(
+                    self.df.iloc[:, close_col_idx],
+                    errors="coerce",
+                ).to_numpy(dtype=np.float64)
+                if self.current_price_offset > 0:
+                    closes = closes + float(self.current_price_offset)
+                targets_series, masks_series = compute_pivot_event_triclass_series(
+                    closes,
+                    self.return_pred_horizons,
+                    threshold_return=threshold,
+                    pivot_tolerance=self.return_pred_pivot_event_tolerance,
+                    event_radius=self.return_pred_pivot_event_radius,
+                    event_merge_gap=self.return_pred_pivot_event_merge_gap,
+                    lookback=self.return_pred_pivot_event_lookback,
+                )
+                cache = {
+                    "key": cache_key,
+                    "targets": targets_series,
+                    "masks": masks_series,
+                }
+                self._return_pred_pivot_cache = cache
+            if price_idx < 0 or price_idx >= len(cache["targets"]):
+                return np.zeros((3,), dtype=np.float32), np.zeros((3,), dtype=np.float32)
+            return cache["targets"][price_idx].copy(), cache["masks"][price_idx].copy()
+
+        if self.return_pred_target_mode in {"event_triclass", "threshold_triclass"}:
+            targets = np.zeros((3,), dtype=np.float32)
+            masks = np.zeros((3,), dtype=np.float32)
+            if current_close <= 0.0:
+                return targets, masks
+            positive_horizons = [int(h) for h in self.return_pred_horizons if int(h) > 0]
+            horizon = positive_horizons[0] if positive_horizons else (
+                abs(int(self.return_pred_horizons[0])) if self.return_pred_horizons else 0
+            )
+            future_idx = price_idx + horizon
+            if horizon > 0 and future_idx < len(self.df):
+                future_close = self._get_price_value(future_idx, "close")
+                if future_close > 0:
+                    log_return = np.log(future_close / current_close)
+                    log_up_threshold = np.log(1.0 + threshold)
+                    log_down_threshold = np.log(1.0 - threshold)
+                    if log_return <= log_down_threshold:
+                        targets[0] = 1.0
+                    elif log_return >= log_up_threshold:
+                        targets[2] = 1.0
+                    else:
+                        targets[1] = 1.0
+                    masks[:] = 1.0
+            return targets, masks
+
         if self.return_pred_target_mode == "direction_value":
             targets = np.zeros((1,), dtype=np.float32)
             masks = np.zeros((1,), dtype=np.float32)
@@ -1691,9 +1782,30 @@ class SingleStockDayEnv:
                     masks[0] = 1.0
             return targets, masks
 
+        if self.return_pred_target_mode == "large_trend_binary":
+            targets = np.zeros((1,), dtype=np.float32)
+            masks = np.zeros((1,), dtype=np.float32)
+            if current_close <= 0.0:
+                return targets, masks
+            positive_horizons = [int(h) for h in self.return_pred_horizons if int(h) > 0]
+            horizon = positive_horizons[0] if positive_horizons else (
+                abs(int(self.return_pred_horizons[0])) if self.return_pred_horizons else 0
+            )
+            future_idx = price_idx + horizon
+            if horizon > 0 and future_idx < len(self.df):
+                future_close = self._get_price_value(future_idx, "close")
+                if future_close > 0:
+                    log_return = np.log(future_close / current_close)
+                    if log_return >= np.log(1.0 + threshold):
+                        targets[0] = 1.0
+                        masks[0] = 1.0
+                    elif log_return <= np.log(1.0 - threshold):
+                        targets[0] = 0.0
+                        masks[0] = 1.0
+            return targets, masks
+
         targets = []
         masks = []
-        threshold = min(max(float(self.return_pred_threshold), 0.0), 0.95)
         log_up_threshold = np.log(1.0 + threshold)
         log_down_threshold = np.log(1.0 - threshold)
 

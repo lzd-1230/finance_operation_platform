@@ -133,6 +133,9 @@ class EnvConfig:
     uncertainty_shrink_factor: float = 1.5     # Shrink factor: adjusted = action * (1 - factor * uncertainty)
     uncertainty_num_perturbations: int = 10    # Number of perturbed states to generate
 
+    # Multi-timeframe feature fusion settings
+    use_multi_timeframe: bool = False          # Enable weekly/monthly indicator fusion (adds ~23 feature columns)
+
 
 @dataclass
 class LLMConfig:
@@ -353,15 +356,22 @@ class ReturnPredictionConfig:
     # one-month trend channels: >= +20% and <= -20%.
     horizons: Tuple[int, ...] = (20, -20)          # 预测周期（交易日），20约等于1个月
     horizon_weights: Tuple[float, ...] = (1.0, 1.0)  # 各趋势通道的损失权重
-    target_mode: str = "direction_value"           # "direction_value" | "large_trend_binary" | "threshold_binary"
+    target_mode: str = "direction_value"           # "direction_value" | "large_trend_binary" | "threshold_binary" | "event_triclass" | "pivot_event_triclass"
     direction_value_scale: float = math.log(1.2)   # tanh(log_return / scale)，约以20%涨幅为参考尺度
     loss_weight_initial: float = 0.005             # Stage2 辅助任务初始权重，Stage1 仍使用未缩放监督损失
     loss_weight_final: float = 0.001               # Stage2 辅助任务最终权重
     aux_weight_min: float = 0.001                  # Stage2 辅助损失最小权重下限
     stage2_aux_decay_steps: int = 100000           # Stage2 内分类权重线性衰减步数
+    stage2_aux_update_mode: str = "auto"           # "auto" | "online" | "frozen"; auto 下三分类 Stage2 默认冻结方向头
+    stage2_aux_max_policy_ratio: float = 0.10      # Stage2 在线微调时辅助损失相对 policy loss 的最大比例，<=0 表示不限制
+    stage2_aux_policy_ratio_floor: float = 1e-4    # 计算比例时 policy loss 的最小分母，避免 near-zero policy loss 放大噪声
     stage2_aux_backbone_grad: bool = False         # Stage2 是否允许分类损失反传到 actor backbone
     apply_to: str = "actor"                        # 应用到哪个网络: "actor" | "critic" | "both"
     threshold_return: float = 0.20                 # 简单收益率阈值 (如 0.20 表示20%)
+    pivot_event_tolerance: float = 0.03            # pivot_event_triclass: 距局部高/低点的容忍比例
+    pivot_event_radius: int = 3                    # pivot_event_triclass: 每个拐点中心左右标注半径
+    pivot_event_merge_gap: Optional[int] = None    # pivot_event_triclass: 相邻候选事件合并间隔，None=按horizon/3
+    pivot_event_lookback: Optional[int] = None     # pivot_event_triclass: 判断局部高/低点的回看窗口，None=min(40,horizon)
     # 两阶段训练: "joint" | "two_stage"
     training_stage: str = "two_stage"
     stage1_steps: int = 20000
@@ -380,11 +390,17 @@ class ReturnPredictionConfig:
     stage2_imitation_weight_initial: float = 0.08  # Stage2 行为锚点初始权重
     stage2_imitation_weight_final: float = 0.01    # Stage2 行为锚点最终权重
     stage2_imitation_decay_steps: int = 80000      # Stage2 行为锚点线性衰减步数
-    # 分类/回归损失: direction_value 固定使用 smooth_l1；threshold_binary 支持 "bce" | "focal"
+    # 分类/回归损失: direction_value 固定使用 smooth_l1；
+    # event_triclass / pivot_event_triclass 支持 "cross_entropy" | "focal" 并默认使用类均衡；
+    # threshold_binary 支持 "bce" | "focal"
     aux_loss_type: str = "smooth_l1"
     focal_gamma: float = 2.0
     focal_alpha_mode: str = "auto"                 # "auto" | "fixed"
     focal_alpha: float = 0.25
+    triclass_class_weight_mode: str = "balanced"   # "fixed" | "balanced"; balanced 按当前batch类别频率动态放大拐点类
+    triclass_class_weights: Tuple[float, float, float] = (3.0, 1.0, 3.0)  # fixed 模式下 down/neutral/up 权重
+    triclass_max_class_weight: float = 8.0          # balanced 模式下单类最大权重，避免极端batch爆炸
+    triclass_neutral_false_positive_weight: float = 0.75  # true neutral 上额外惩罚 down/up 概率，减少无意义极端预警
 
 
 @dataclass

@@ -25,11 +25,11 @@ class ScalingConfig:
     # Price-related columns: scale to ~0.01-0.1 range for typical stock prices
     PRICE_SCALE: float = 2 ** -6       # 1/64 ≈ 0.015625
 
-    # Volume columns: typically large numbers
-    VOLUME_SCALE: float = 2 ** -6      # 1/64
+    # Volume columns: use signed log1p compression, then scale to a small range.
+    VOLUME_SCALE: float = 0.1
 
-    # Amount (成交额): very large numbers
-    AMOUNT_SCALE: float = 2 ** -12     # 1/4096 ≈ 0.000244
+    # Amount (成交额): use signed log1p compression, then scale to a small range.
+    AMOUNT_SCALE: float = 0.1
 
     # MACD: typically small values around 0
     MACD_SCALE: float = 2 ** -2        # 1/4 = 0.25
@@ -47,8 +47,8 @@ class ScalingConfig:
     # ATR: typical range 0-10
     ATR_SCALE: float = 0.1
 
-    # OBV: large cumulative values
-    OBV_SCALE: float = 1e-6
+    # OBV: use signed log1p compression because cumulative volume can be huge.
+    OBV_SCALE: float = 0.1
 
     # Gap (开盘缺口): tanh归一化后范围约[-0.1, 0.1]
     GAP_SCALE: float = 1.0  # Gap已经过tanh归一化，直接使用
@@ -74,6 +74,11 @@ class ColumnCategories:
         # Simple Moving Averages
         'close_30_sma', 'close_60_sma', 'close_120_sma',
         'ma5', 'ma10', 'ma20',
+        # Multi-timeframe BOLL + SMA (price-range indicators)
+        'weekly_boll_ub', 'weekly_boll_lb', 'weekly_boll_mb',
+        'weekly_ma10', 'weekly_ma20',
+        'monthly_boll_ub', 'monthly_boll_lb', 'monthly_boll_mb',
+        'monthly_ma10', 'monthly_ma20',
     ])
 
     # Volume columns
@@ -88,12 +93,18 @@ class ColumnCategories:
 
     # MACD-related columns
     MACD_COLS: List[str] = field(default_factory=lambda: [
-        'macd', 'macd_signal', 'macd_hist'
+        'macd', 'macd_signal', 'macd_hist',
+        # Multi-timeframe MACD
+        'weekly_macd', 'weekly_macd_signal', 'weekly_macd_hist',
+        'monthly_macd', 'monthly_macd_signal', 'monthly_macd_hist',
     ])
 
     # Percentage-based indicators (0-100 range)
     PERCENT_COLS: List[str] = field(default_factory=lambda: [
-        'rsi_30', 'rsi_14', 'rsi', 'mfi', 'dx_30', 'wr'
+        'rsi_30', 'rsi_14', 'rsi', 'mfi', 'dx_30', 'wr',
+        # Multi-timeframe RSI
+        'weekly_rsi_30', 'weekly_rsi_14',
+        'monthly_rsi_30', 'monthly_rsi_14',
     ])
 
     # CCI columns (-200 to +200 range)
@@ -108,7 +119,9 @@ class ColumnCategories:
 
     # KDJ columns (0-100 range)
     KDJ_COLS: List[str] = field(default_factory=lambda: [
-        'kdj_k', 'kdj_d', 'kdj_j'
+        'kdj_k', 'kdj_d', 'kdj_j',
+        # Multi-timeframe KDJ (weekly only, monthly too noisy)
+        'weekly_kdj_k', 'weekly_kdj_d', 'weekly_kdj_j',
     ])
 
     # OBV columns (large cumulative values)
@@ -195,6 +208,11 @@ class StateNormalizer:
             # Unknown columns: no scaling (return 1.0)
             return 1.0
 
+    @staticmethod
+    def _signed_log1p_scale(values: pd.Series, scale: float) -> pd.Series:
+        numeric = pd.to_numeric(values, errors="coerce").fillna(0.0)
+        return np.sign(numeric) * np.log1p(np.abs(numeric)) * scale
+
     def normalize(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Normalize a DataFrame using the configured scaling.
@@ -215,6 +233,12 @@ class StateNormalizer:
             if col in self.columns.PRICE_COLS and self.price_offset > 0:
                 # Apply offset to price columns before scaling
                 result[col] = (result[col] + self.price_offset) * scale
+            elif col in self.columns.VOLUME_COLS:
+                result[col] = self._signed_log1p_scale(result[col], self.scaling.VOLUME_SCALE)
+            elif col in self.columns.AMOUNT_COLS:
+                result[col] = self._signed_log1p_scale(result[col], self.scaling.AMOUNT_SCALE)
+            elif col in self.columns.OBV_COLS:
+                result[col] = self._signed_log1p_scale(result[col], self.scaling.OBV_SCALE)
             elif scale != 1.0:
                 result[col] = result[col] * scale
 
