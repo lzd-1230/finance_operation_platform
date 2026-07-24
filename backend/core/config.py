@@ -514,6 +514,17 @@ class RewardConfig:
     default_flat_noop_penalty_scale: float = 0.03
     default_flat_noop_penalty_cap: float = 1.5
 
+    # --- Default mode: turnover/frequency penalty (low-frequency swing bias) ---
+    default_turnover_penalty_enabled: bool = True
+    default_turnover_window: int = 20           # Rolling window (steps) to count trades
+    default_turnover_threshold: int = 3         # Max trades per window before penalty
+    default_turnover_penalty_scale: float = 0.3 # Penalty per excess trade
+    default_turnover_penalty_cap: float = 1.5   # Max turnover penalty per step
+
+    # --- Default mode: minimum holding period ---
+    default_min_hold_steps: int = 5             # Min steps before penalty-free sell
+    default_early_exit_penalty_scale: float = 0.4 # Max penalty for selling immediately
+
     # --- Default mode: alpha lock bonus (卖出盈利锁定奖励) ---
     default_alpha_lock_bonus: float = 0.5         # 卖出盈利时的一次性锁定奖励幅度
     default_alpha_lock_min_pnl: float = 3.0       # 触发锁定奖励的最小浮盈百分比

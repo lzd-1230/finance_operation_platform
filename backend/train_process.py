@@ -948,6 +948,27 @@ def run_training(
                 default_flat_noop_penalty_cap=float(
                     config_dict.get("default_flat_noop_penalty_cap", 1.5)
                 ),
+                default_turnover_penalty_enabled=bool(
+                    config_dict.get("default_turnover_penalty_enabled", True)
+                ),
+                default_turnover_window=int(
+                    config_dict.get("default_turnover_window", 20)
+                ),
+                default_turnover_threshold=int(
+                    config_dict.get("default_turnover_threshold", 3)
+                ),
+                default_turnover_penalty_scale=float(
+                    config_dict.get("default_turnover_penalty_scale", 0.3)
+                ),
+                default_turnover_penalty_cap=float(
+                    config_dict.get("default_turnover_penalty_cap", 1.5)
+                ),
+                default_min_hold_steps=int(
+                    config_dict.get("default_min_hold_steps", 5)
+                ),
+                default_early_exit_penalty_scale=float(
+                    config_dict.get("default_early_exit_penalty_scale", 0.4)
+                ),
             ),
             return_prediction=return_pred_config,  # Pass Return Prediction config
             train_mode=True,

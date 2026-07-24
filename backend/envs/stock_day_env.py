@@ -6,6 +6,7 @@ import os
 import sys
 import math
 from typing import Tuple, Dict, Any, Optional, List
+from collections import deque
 import numpy as np
 import pandas as pd
 # Fixed scaling constants (replacing MinMaxScaler)
@@ -141,6 +142,10 @@ class SingleStockDayEnv:
         # Trading frequency tracking (for frequency penalty)
         self.recent_trades = []  # Track last 20 days of trading activity
         self._last_executed_continuous_action = 0.0  # Anti-churn anchor for continuous mode
+
+        # Turnover tracking for default mode frequency penalty
+        self._trade_history = deque(maxlen=120)  # Track step indices where trades occurred
+        self._position_entry_step = -1  # Step index when current long position was opened
 
         # ========== Reward calculation history (for paper-compliant implementation) ==========
         self.portfolio_returns_history = []  # Track portfolio daily returns
@@ -620,6 +625,10 @@ class SingleStockDayEnv:
         self.recent_trades = []
         self._last_executed_continuous_action = 0.0
 
+        # Reset turnover tracking for default mode frequency penalty
+        self._trade_history.clear()
+        self._position_entry_step = -1
+
         # Reset reward history for new episode
         self.portfolio_returns_history = []
         self.market_returns_history = []
@@ -1013,6 +1022,52 @@ class SingleStockDayEnv:
                 - flat_noop_penalty
             )
 
+            # 5. Turnover/frequency penalty (low-frequency swing bias).
+            # Penalizes excessive trading within a rolling window and
+            # selling too quickly after opening a position.
+            turnover_penalty = 0.0
+            early_exit_penalty = 0.0
+
+            if getattr(rc, "default_turnover_penalty_enabled", True) and action_taken:
+                # Track this trade
+                self._trade_history.append(self.date)
+
+                # Rolling window frequency check
+                window = int(getattr(rc, "default_turnover_window", 20))
+                threshold = int(getattr(rc, "default_turnover_threshold", 3))
+                cutoff = self.date - window
+                recent_trades = sum(1 for t in self._trade_history if t > cutoff)
+
+                if recent_trades > threshold:
+                    excess = recent_trades - threshold
+                    scale = float(getattr(rc, "default_turnover_penalty_scale", 0.3))
+                    cap = float(getattr(rc, "default_turnover_penalty_cap", 1.5))
+                    turnover_penalty = min(excess * scale, cap)
+
+                # Minimum holding period check
+                min_hold = int(getattr(rc, "default_min_hold_steps", 5))
+                if prev_stock > 0 and self.stock_owned < prev_stock:
+                    # Selling — check if held long enough
+                    if self._position_entry_step >= 0:
+                        hold_duration = self.date - self._position_entry_step
+                        if hold_duration < min_hold:
+                            ratio = 1.0 - (hold_duration / min_hold)
+                            early_exit_scale = float(
+                                getattr(rc, "default_early_exit_penalty_scale", 0.4)
+                            )
+                            early_exit_penalty = early_exit_scale * ratio
+
+                # Update position entry tracking
+                if self.stock_owned > 0 and prev_stock == 0:
+                    # New position opened
+                    self._position_entry_step = self.date
+                elif self.stock_owned == 0:
+                    # Position fully closed
+                    self._position_entry_step = -1
+
+            reward -= turnover_penalty
+            reward -= early_exit_penalty
+
             # Compatibility/debug placeholders. They are not part of baseline reward.
             downside_penalty = 0.0
             treynor_component = 0.0
@@ -1065,6 +1120,8 @@ class SingleStockDayEnv:
                 "drawdown_penalty": -drawdown_penalty,
                 "invalid_penalty": -invalid_penalty,
                 "flat_noop_penalty": -flat_noop_penalty,
+                "turnover_penalty": -turnover_penalty,
+                "early_exit_penalty": -early_exit_penalty,
             }
         
         info = {
