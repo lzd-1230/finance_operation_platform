@@ -27,6 +27,7 @@ class ReturnPredictionHead(nn.Module):
     - direction_value: tanh 标量，-1=偏跌，0=中性，+1=偏涨
     - large_trend_binary: 单 logit，sigmoid 后表示中期大上涨概率
     - threshold_binary: 未来收益率是否超过阈值的分类 logits
+    - event_triclass/pivot_event_triclass: 互斥事件分类 logits，顺序为 down / neutral / up
     """
 
     def __init__(
@@ -43,12 +44,17 @@ class ReturnPredictionHead(nn.Module):
             hidden_dim: 输入特征维度（来自backbone）
             horizons: 预测周期元组，如 (1, 5, 10) 天
             dropout: Dropout比率
-            target_mode: direction_value、large_trend_binary 或 threshold_binary
+            target_mode: direction_value、large_trend_binary、threshold_binary 或三分类事件模式
         """
         super().__init__()
         self.horizons = horizons
         self.target_mode = str(target_mode or "threshold_binary").lower()
-        self.num_horizons = 1 if self.target_mode in {"direction_value", "large_trend_binary"} else len(horizons)
+        if self.target_mode in {"direction_value", "large_trend_binary"}:
+            self.num_horizons = 1
+        elif self.target_mode in {"event_triclass", "threshold_triclass", "pivot_event_triclass"}:
+            self.num_horizons = 3
+        else:
+            self.num_horizons = len(horizons)
         # 预测网络：MLP with hidden layer
         self.predictor = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),

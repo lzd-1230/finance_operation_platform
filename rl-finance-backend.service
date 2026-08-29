@@ -1,0 +1,19 @@
+[Unit]
+Description=RL Finance Backend (FastAPI on :8000)
+After=network.target
+
+[Service]
+Type=simple
+User=lzd-wsl
+Group=lzd-wsl
+WorkingDirectory=/home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend
+ExecStart=/usr/bin/python3 /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/backend/run.py
+Restart=on-failure
+RestartSec=5
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rl-finance-backend
+
+[Install]
+WantedBy=multi-user.target

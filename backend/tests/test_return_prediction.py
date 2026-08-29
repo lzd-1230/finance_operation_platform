@@ -86,6 +86,19 @@ class TestReturnPredictionHead(unittest.TestCase):
         self.assertEqual(output.shape, (8, 1))
         self.assertTrue(torch.all(output > 1.0))
 
+    def test_event_triclass_outputs_down_neutral_up_logits(self):
+        """事件三分类模式输出 down/neutral/up 三个互斥类别 logits"""
+        from models.aux_heads import ReturnPredictionHead
+        head = ReturnPredictionHead(
+            hidden_dim=self.hidden_dim,
+            horizons=(20, -20),
+            dropout=0.0,
+            target_mode="event_triclass",
+        )
+        features = torch.randn(8, self.hidden_dim)
+        output = head(features)
+        self.assertEqual(output.shape, (8, 3))
+
 
 class TestReturnPredictionLoss(unittest.TestCase):
     """测试 ReturnPredictionLoss 模块"""
@@ -143,6 +156,117 @@ class TestReturnPredictionLoss(unittest.TestCase):
         )
         self.assertTrue(torch.allclose(loss, expected))
 
+    def test_event_triclass_loss_uses_one_hot_event_classes(self):
+        """事件三分类损失按 down/neutral/up one-hot 标签计算互斥 CE"""
+        from models.losses import ReturnPredictionTriClassLoss
+        loss_fn = ReturnPredictionTriClassLoss()
+        logits = torch.tensor([
+            [4.0, 0.0, -4.0],
+            [0.0, 4.0, -4.0],
+            [-4.0, 0.0, 4.0],
+        ], dtype=torch.float32)
+        targets = torch.tensor([
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=torch.float32)
+        masks = torch.ones_like(targets)
+        loss = loss_fn(logits, targets, masks)
+        self.assertLess(loss.item(), 0.05)
+
+    def test_event_triclass_loss_can_upweight_rare_extreme_classes(self):
+        """三分类损失应能放大 down/up 少数类，避免 neutral 多数类吞掉监督信号"""
+        from models.losses import ReturnPredictionTriClassLoss
+
+        logits = torch.tensor([
+            [0.0, 4.0, 0.0],  # wrong: down sample predicted as neutral
+            [0.0, 4.0, 0.0],
+            [0.0, 4.0, 0.0],
+            [0.0, 4.0, 0.0],
+        ], dtype=torch.float32)
+        targets = torch.tensor([
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ], dtype=torch.float32)
+        masks = torch.ones_like(targets)
+
+        plain_loss = ReturnPredictionTriClassLoss(
+            class_weights=(1.0, 1.0, 1.0),
+            class_weight_mode="fixed",
+        )(logits, targets, masks)
+        balanced_loss = ReturnPredictionTriClassLoss(
+            class_weight_mode="balanced",
+            max_class_weight=8.0,
+        )(logits, targets, masks)
+
+        self.assertGreater(balanced_loss.item(), plain_loss.item())
+
+    def test_event_triclass_loss_supports_focal_mode(self):
+        """focal 三分类应更关注难样本，降低已正确 neutral 样本主导程度"""
+        from models.losses import ReturnPredictionTriClassLoss
+
+        logits = torch.tensor([
+            [0.0, 4.0, 0.0],  # wrong hard down sample
+            [0.0, 4.0, 0.0],  # easy neutral sample
+        ], dtype=torch.float32)
+        targets = torch.tensor([
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ], dtype=torch.float32)
+        masks = torch.ones_like(targets)
+
+        ce_loss = ReturnPredictionTriClassLoss(
+            class_weights=(1.0, 1.0, 1.0),
+            class_weight_mode="fixed",
+            focal_gamma=0.0,
+        )(logits, targets, masks)
+        focal_loss = ReturnPredictionTriClassLoss(
+            class_weights=(1.0, 1.0, 1.0),
+            class_weight_mode="fixed",
+            focal_gamma=2.0,
+        )(logits, targets, masks)
+
+        self.assertLess(focal_loss.item(), ce_loss.item())
+        self.assertGreater(focal_loss.item(), 0.0)
+
+    def test_event_triclass_loss_penalizes_neutral_false_alert_probability(self):
+        """true neutral 上的 down/up 概率应有额外惩罚，符合大多数时间沉默的语义"""
+        from models.losses import ReturnPredictionTriClassLoss
+
+        targets = torch.tensor([
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ], dtype=torch.float32)
+        masks = torch.ones_like(targets)
+        event_biased_logits = torch.tensor([
+            [2.0, 2.0, -8.0],
+            [-8.0, 2.0, 2.0],
+        ], dtype=torch.float32)
+        neutral_biased_logits = torch.tensor([
+            [-8.0, 2.0, 2.0],
+            [2.0, 2.0, -8.0],
+        ], dtype=torch.float32)
+
+        base_loss_fn = ReturnPredictionTriClassLoss(
+            class_weights=(1.0, 1.0, 1.0),
+            class_weight_mode="fixed",
+            neutral_false_positive_weight=0.0,
+        )
+        alert_penalty_loss_fn = ReturnPredictionTriClassLoss(
+            class_weights=(1.0, 1.0, 1.0),
+            class_weight_mode="fixed",
+            neutral_false_positive_weight=1.0,
+        )
+
+        base_event_loss = base_loss_fn(event_biased_logits, targets, masks)
+        base_neutral_loss = base_loss_fn(neutral_biased_logits, targets, masks)
+        penalized_event_loss = alert_penalty_loss_fn(event_biased_logits, targets, masks)
+
+        self.assertTrue(torch.allclose(base_event_loss, base_neutral_loss))
+        self.assertGreater(penalized_event_loss.item(), base_event_loss.item())
+
 
 class TestReturnPredictionConfig(unittest.TestCase):
     """测试 ReturnPredictionConfig 配置"""
@@ -157,10 +281,145 @@ class TestReturnPredictionConfig(unittest.TestCase):
         self.assertEqual(config.threshold_return, 0.20)
         self.assertEqual(config.target_mode, "direction_value")
         self.assertAlmostEqual(config.direction_value_scale, np.log(1.2))
+        self.assertAlmostEqual(config.pivot_event_tolerance, 0.03)
+        self.assertEqual(config.pivot_event_radius, 3)
+        self.assertIsNone(config.pivot_event_merge_gap)
+        self.assertIsNone(config.pivot_event_lookback)
         self.assertTrue(config.stage2_imitation_enabled)
         self.assertEqual(config.stage2_imitation_weight_initial, 0.08)
         self.assertEqual(config.stage2_imitation_weight_final, 0.01)
         self.assertEqual(config.stage2_imitation_decay_steps, 80000)
+        self.assertEqual(config.stage2_aux_update_mode, "auto")
+        self.assertAlmostEqual(config.stage2_aux_max_policy_ratio, 0.10)
+        self.assertEqual(config.triclass_class_weight_mode, "balanced")
+        self.assertEqual(config.triclass_class_weights, (3.0, 1.0, 3.0))
+        self.assertEqual(config.triclass_max_class_weight, 8.0)
+        self.assertGreater(config.triclass_neutral_false_positive_weight, 0.0)
+
+    def test_ppo_event_triclass_uses_configured_balanced_focal_loss(self):
+        """event_triclass 不应无条件退回普通 CE，应尊重 focal/类权重配置"""
+        from agents.ppo import PPOAgent
+        from core.config import ModelConfig, ReturnPredictionConfig, TrainingConfig
+        from models.losses import ReturnPredictionTriClassLoss
+
+        config = ReturnPredictionConfig(
+            enabled=True,
+            target_mode="event_triclass",
+            aux_loss_type="focal",
+            focal_gamma=1.5,
+            triclass_class_weight_mode="balanced",
+            triclass_max_class_weight=6.0,
+        )
+        agent = PPOAgent(
+            state_dim=4,
+            action_dim=1,
+            training_config=TrainingConfig(),
+            model_config=ModelConfig(hidden_dim=16, residual_num_lstm=1, residual_num_fc=1),
+            device=torch.device("cpu"),
+            continuous=True,
+            return_prediction_config=config,
+        )
+
+        self.assertIsInstance(agent.return_pred_loss_fn, ReturnPredictionTriClassLoss)
+        self.assertEqual(agent.return_pred_aux_loss_type, "focal")
+        self.assertEqual(agent.return_pred_loss_fn.class_weight_mode, "balanced")
+        self.assertAlmostEqual(agent.return_pred_loss_fn.focal_gamma, 1.5)
+        self.assertAlmostEqual(agent.return_pred_loss_fn.max_class_weight, 6.0)
+
+    def test_stage2_event_triclass_defaults_to_frozen_aux_updates(self):
+        """Stage2 默认冻结三分类方向头，避免在线 rollout 不均衡 batch 拉塌事件分类"""
+        from agents.ppo import PPOAgent
+        from core.config import ModelConfig, ReturnPredictionConfig, TrainingConfig
+
+        config = ReturnPredictionConfig(
+            enabled=True,
+            target_mode="event_triclass",
+            training_stage="two_stage",
+            stage1_steps=10,
+        )
+        agent = PPOAgent(
+            state_dim=4,
+            action_dim=1,
+            training_config=TrainingConfig(),
+            model_config=ModelConfig(hidden_dim=16, residual_num_lstm=1, residual_num_fc=1),
+            device=torch.device("cpu"),
+            continuous=True,
+            return_prediction_config=config,
+        )
+        agent.total_steps = 11
+
+        self.assertFalse(agent._is_stage1_active())
+        self.assertEqual(agent.return_pred_stage2_aux_update_mode, "frozen")
+        self.assertEqual(agent._get_return_pred_aux_weight(False), 0.0)
+
+    def test_stage2_pivot_event_triclass_auto_uses_head_only_online_calibration(self):
+        """pivot_event_triclass 进入 Stage2 后需要用真实 rollout 轻量校准方向头"""
+        from agents.ppo import PPOAgent
+        from core.config import ModelConfig, ReturnPredictionConfig, TrainingConfig
+
+        config = ReturnPredictionConfig(
+            enabled=True,
+            target_mode="pivot_event_triclass",
+            training_stage="two_stage",
+            stage1_steps=10,
+            loss_weight_initial=0.02,
+            loss_weight_final=0.02,
+            aux_weight_min=0.0,
+            stage2_aux_update_mode="auto",
+            stage2_aux_backbone_grad=False,
+        )
+        agent = PPOAgent(
+            state_dim=4,
+            action_dim=1,
+            training_config=TrainingConfig(),
+            model_config=ModelConfig(hidden_dim=16, residual_num_lstm=1, residual_num_fc=1),
+            device=torch.device("cpu"),
+            continuous=True,
+            return_prediction_config=config,
+        )
+        agent.total_steps = 11
+
+        self.assertFalse(agent._is_stage1_active())
+        self.assertEqual(agent.return_pred_stage2_aux_update_mode, "online")
+        self.assertGreater(agent._get_return_pred_aux_weight(False), 0.0)
+        self.assertTrue(agent._return_pred_detach_backbone(False))
+
+    def test_stage2_online_aux_weight_is_capped_by_policy_ratio(self):
+        """显式在线微调时，方向头辅助损失不能相对 PPO policy loss 失控"""
+        from agents.ppo import PPOAgent
+        from core.config import ModelConfig, ReturnPredictionConfig, TrainingConfig
+
+        config = ReturnPredictionConfig(
+            enabled=True,
+            target_mode="event_triclass",
+            training_stage="two_stage",
+            stage1_steps=10,
+            loss_weight_initial=0.05,
+            loss_weight_final=0.05,
+            aux_weight_min=0.0,
+            stage2_aux_update_mode="online",
+            stage2_aux_max_policy_ratio=0.10,
+        )
+        agent = PPOAgent(
+            state_dim=4,
+            action_dim=1,
+            training_config=TrainingConfig(),
+            model_config=ModelConfig(hidden_dim=16, residual_num_lstm=1, residual_num_fc=1),
+            device=torch.device("cpu"),
+            continuous=True,
+            return_prediction_config=config,
+        )
+        agent.total_steps = 11
+
+        effective = agent._cap_stage2_aux_weight_by_policy_ratio(
+            scheduled_weight=0.05,
+            raw_aux_loss=2.0,
+            policy_loss_value=0.001,
+            stage1_active=False,
+        )
+
+        self.assertLess(effective, 0.05)
+        self.assertAlmostEqual(effective * 2.0 / 0.001, 0.10, places=5)
 
     def test_config_in_system_config(self):
         """测试配置集成到 SystemConfig"""
@@ -197,6 +456,42 @@ class TestLargeTrendMetrics(unittest.TestCase):
         self.assertIn("return_pred_large_trend_prob_std", metrics)
 
 
+class TestEventTriClassMetrics(unittest.TestCase):
+    """测试事件三分类方向头指标"""
+
+    def test_event_triclass_metrics_report_class_rates_and_accuracy(self):
+        from agents.ppo import PPOAgent
+
+        agent = object.__new__(PPOAgent)
+        agent.return_pred_target_mode = "event_triclass"
+        agent.return_pred_horizons = (20, -20)
+
+        logits = torch.tensor([
+            [4.0, 0.0, -4.0],
+            [0.0, 4.0, -4.0],
+            [-4.0, 0.0, 4.0],
+            [4.0, 0.0, -4.0],
+        ], dtype=torch.float32)
+        targets = torch.tensor([
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=torch.float32)
+        masks = torch.ones_like(targets)
+
+        metrics = agent._compute_return_prediction_stats(logits, targets, masks)
+
+        self.assertEqual(metrics["return_pred_event_triclass_valid_count"], 4.0)
+        self.assertAlmostEqual(metrics["return_pred_event_triclass_acc"], 0.75)
+        self.assertAlmostEqual(metrics["return_pred_event_triclass_down_rate"], 0.25)
+        self.assertAlmostEqual(metrics["return_pred_event_triclass_neutral_rate"], 0.25)
+        self.assertAlmostEqual(metrics["return_pred_event_triclass_up_rate"], 0.5)
+        self.assertAlmostEqual(metrics["return_pred_event_triclass_alert_rate"], 0.75)
+        self.assertAlmostEqual(metrics["return_pred_event_triclass_neutral_false_positive_rate"], 0.0)
+        self.assertIn("return_pred_event_triclass_up_f1", metrics)
+
+
 class TestBacktestReturnPredictionFormatting(unittest.TestCase):
     """测试回测输出的收益方向头语义"""
 
@@ -223,6 +518,20 @@ class TestBacktestReturnPredictionFormatting(unittest.TestCase):
         output = _format_return_prediction_outputs(logits, config)
 
         self.assertEqual(output, [0.5])
+
+    def test_event_triclass_backtest_output_uses_softmax_probabilities(self):
+        """三分类模式输出 down/neutral/up softmax 概率"""
+        from api.routes.backtest import _format_return_prediction_outputs
+        from core.config import ReturnPredictionConfig
+
+        config = ReturnPredictionConfig(enabled=True, target_mode="event_triclass")
+        logits = torch.tensor([[0.0, 2.0, 0.0]], dtype=torch.float32)
+
+        output = _format_return_prediction_outputs(logits, config)
+
+        self.assertEqual(len(output), 3)
+        self.assertGreater(output[1], output[0])
+        self.assertAlmostEqual(sum(output), 1.0, places=5)
 
 
 class TestTrainingSessionMode(unittest.TestCase):

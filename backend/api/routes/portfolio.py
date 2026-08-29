@@ -11,6 +11,7 @@ import sys
 import traceback
 import json
 import asyncio
+import math
 from typing import List, Dict, Optional
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Request, Query
@@ -347,16 +348,11 @@ async def get_training_status(session_id: str):
     """
     获取训练状态
     """
-    from portfolio.state_io import load_state, read_metrics_jsonl, STATE_DIR as PORT_STATE_DIR
-
     manager = get_portfolio_training_manager()
     status = manager.get_session_status(session_id)
 
     if status is None:
         raise HTTPException(status_code=404, detail="Training session not found")
-
-    # Load episode_history from JSONL sidecar (fast, avoids loading all metrics)
-    status["episode_history"] = read_metrics_jsonl(PORT_STATE_DIR, session_id, "episode_history")
 
     # Convert field names to match TrainingStatusResponse
     status["session_id"] = status.pop("id")
@@ -656,8 +652,38 @@ Traceback:
         raise HTTPException(status_code=500, detail=f"回测启动失败: {str(e)}")
 
 
+def _sample_history_points(entries: list, max_points: Optional[int]) -> list:
+    """Return at most max_points entries while preserving recent trend shape."""
+    if max_points is None or max_points <= 0 or len(entries) <= max_points:
+        return entries
+
+    stride = max(1, math.ceil(len(entries) / max_points))
+    sampled = entries[::stride]
+    if sampled and sampled[-1] is not entries[-1]:
+        sampled.append(entries[-1])
+    return sampled[-max_points:]
+
+
 @router.get("/training/{session_id}/metrics")
-async def get_training_metrics(session_id: str):
+async def get_training_metrics(
+    session_id: str,
+    limit: Optional[int] = Query(
+        None,
+        ge=1,
+        le=100000,
+        description="Return only the latest N history rows before optional sampling.",
+    ),
+    max_points: Optional[int] = Query(
+        None,
+        ge=1,
+        le=20000,
+        description="Downsample returned history rows to at most this many points.",
+    ),
+    include_details: bool = Query(
+        True,
+        description="Check detail file existence and fill has_details for returned episodes.",
+    ),
+):
     """
     获取训练指标历史（包含 episode_history 和 metrics_history）
     """
@@ -669,9 +695,15 @@ async def get_training_metrics(session_id: str):
 
     # Read metrics from JSONL sidecars and metadata from main file
     def _load_metrics():
+        metrics = read_metrics_jsonl(
+            PORT_STATE_DIR, session_id, "metrics_history", limit=limit
+        )
+        episodes = read_metrics_jsonl(
+            PORT_STATE_DIR, session_id, "episode_history", limit=limit
+        )
         return {
-            "metrics_history": read_metrics_jsonl(PORT_STATE_DIR, session_id, "metrics_history"),
-            "episode_history": read_metrics_jsonl(PORT_STATE_DIR, session_id, "episode_history"),
+            "metrics_history": _sample_history_points(metrics, max_points),
+            "episode_history": _sample_history_points(episodes, max_points),
         }
 
     sidecar_metrics = await asyncio.to_thread(_load_metrics)
@@ -683,14 +715,14 @@ async def get_training_metrics(session_id: str):
     metrics_history = sidecar_metrics["metrics_history"]
     episode_history = sidecar_metrics["episode_history"]
 
-    # 动态检查详情文件是否存在，更新has_details标志
-    details_dir = get_state_dir() / "details" / session_id
-    for ep in episode_history:
-        if "has_details" not in ep or ep["has_details"] is None:
-            # 检查详情文件是否存在
-            episode_num = ep.get("episode", 0)
-            detail_file = details_dir / f"ep_{episode_num}.json"
-            ep["has_details"] = detail_file.exists()
+    # 动态检查详情文件是否存在，更新has_details标志；只检查已返回的抽样窗口。
+    if include_details:
+        details_dir = get_state_dir() / "details" / session_id
+        for ep in episode_history:
+            if "has_details" not in ep or ep["has_details"] is None:
+                episode_num = ep.get("episode", 0)
+                detail_file = details_dir / f"ep_{episode_num}.json"
+                ep["has_details"] = detail_file.exists()
 
     return {
         "session_id": session_id,
@@ -698,6 +730,9 @@ async def get_training_metrics(session_id: str):
         "metrics": metrics_history,
         "episode_history": episode_history,
         "episode_count": len(episode_history),
+        "history_limit": limit,
+        "history_max_points": max_points,
+        "history_truncated": bool(limit or max_points),
         "current_episode": state.get("episode", 0),
         "total_episodes": state.get("total_episodes", 0),
         "best_reward": state.get("best_reward", 0),

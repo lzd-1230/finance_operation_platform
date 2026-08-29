@@ -501,7 +501,7 @@ class TestGetMetricsEndpoint:
         session_id = "test_metrics_session"
 
         # 创建状态文件
-        from portfolio.state_io import save_state
+        from portfolio.state_io import STATE_DIR, delete_state, save_state, write_metrics_jsonl
         state = {
             'session_id': session_id,
             'episode': 10,
@@ -511,29 +511,42 @@ class TestGetMetricsEndpoint:
             'portfolio_value': 120000.0,
             'portfolio_return': 0.2,
             'cash_ratio': 0.05,
-            'metrics_history': [
-                {'episode': 1, 'reward': 0.1, 'value': 101000},
-                {'episode': 2, 'reward': 0.2, 'value': 102000},
-                {'episode': 3, 'reward': 0.15, 'value': 101500}
-            ],
-            'episode_history': [
-                {'episode': 1, 'total_reward': 0.1},
-                {'episode': 2, 'total_reward': 0.2}
-            ]
         }
-        save_state(session_id, state)
+        try:
+            save_state(session_id, state)
+            write_metrics_jsonl(
+                STATE_DIR,
+                session_id,
+                "metrics_history",
+                [
+                    {'episode': 1, 'reward': 0.1, 'value': 101000},
+                    {'episode': 2, 'reward': 0.2, 'value': 102000},
+                    {'episode': 3, 'reward': 0.15, 'value': 101500}
+                ],
+            )
+            write_metrics_jsonl(
+                STATE_DIR,
+                session_id,
+                "episode_history",
+                [
+                    {'episode': 1, 'total_reward': 0.1},
+                    {'episode': 2, 'total_reward': 0.2}
+                ],
+            )
 
-        response = client.get(f"/api/portfolio/training/{session_id}/metrics")
+            response = client.get(f"/api/portfolio/training/{session_id}/metrics")
 
-        # 验证响应
-        assert response.status_code == 200
-        data = response.json()
-        assert data['session_id'] == session_id
-        assert data['metrics_count'] == 3
-        assert len(data['metrics']) == 3
-        assert data['episode_count'] == 2
-        assert data['current_episode'] == 10
-        assert data['best_reward'] == 1.5
+            # 验证响应
+            assert response.status_code == 200
+            data = response.json()
+            assert data['session_id'] == session_id
+            assert data['metrics_count'] == 3
+            assert len(data['metrics']) == 3
+            assert data['episode_count'] == 2
+            assert data['current_episode'] == 10
+            assert data['best_reward'] == 1.5
+        finally:
+            delete_state(session_id)
 
     def test_get_metrics_session_not_found(self, client):
         """测试获取不存在的会话指标"""
@@ -541,6 +554,72 @@ class TestGetMetricsEndpoint:
 
         assert response.status_code == 404
         assert "not found" in response.json()["detail"].lower()
+
+    def test_get_metrics_limit_and_downsample(self, client):
+        """测试大历史可按最近窗口抽样，避免前端一次加载全量 JSON。"""
+        session_id = "test_metrics_limited_session"
+
+        from portfolio.state_io import (
+            STATE_DIR,
+            delete_state,
+            save_state,
+            write_metrics_jsonl,
+        )
+
+        details_dir = STATE_DIR / "details" / session_id
+        try:
+            save_state(
+                session_id,
+                {
+                    "session_id": session_id,
+                    "episode": 9,
+                    "total_episodes": 10,
+                    "best_reward": 9.0,
+                    "curriculum_phase": "B",
+                    "portfolio_value": 109000.0,
+                    "portfolio_return": 0.09,
+                    "cash_ratio": 0.2,
+                },
+            )
+            write_metrics_jsonl(
+                STATE_DIR,
+                session_id,
+                "metrics_history",
+                [
+                    {"episode": i, "reward": float(i), "portfolio_value": 100000 + i}
+                    for i in range(10)
+                ],
+            )
+            write_metrics_jsonl(
+                STATE_DIR,
+                session_id,
+                "episode_history",
+                [
+                    {"episode": i, "total_reward": float(i)}
+                    for i in range(10)
+                ],
+            )
+            details_dir.mkdir(parents=True, exist_ok=True)
+            (details_dir / "ep_9.json").write_text("{}", encoding="utf-8")
+
+            response = client.get(
+                f"/api/portfolio/training/{session_id}/metrics?limit=5&max_points=3"
+            )
+
+            assert response.status_code == 200
+            data = response.json()
+            assert data["history_truncated"] is True
+            assert data["history_limit"] == 5
+            assert data["history_max_points"] == 3
+            assert [row["episode"] for row in data["metrics"]] == [5, 7, 9]
+            assert [row["episode"] for row in data["episode_history"]] == [5, 7, 9]
+            assert data["metrics_count"] == 3
+            assert data["episode_count"] == 3
+            assert data["episode_history"][-1]["has_details"] is True
+        finally:
+            delete_state(session_id)
+            if details_dir.exists():
+                shutil.rmtree(details_dir, ignore_errors=True)
 
 
 class TestGetDetailEndpoint:

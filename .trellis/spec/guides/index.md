@@ -8,6 +8,10 @@
 - 长期流程状态放在 `.trellis/`；本地 agent scratch 文件不要进入仓库。
 - 新增或更新开发流程文档时使用中文。
 
+## 专题指南
+
+- 单股 RL 训练语义与方向头经验：`.trellis/spec/guides/single-stock-rl-training.md`
+
 ## 后端
 
 - 优先沿用现有 FastAPI 路由和服务模式。

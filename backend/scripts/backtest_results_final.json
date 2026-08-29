@@ -1,0 +1,29 @@
+{
+  "A_thr010": {
+    "error": "{\"detail\":\"cuDNN version incompatibility: PyTorch was compiled  against (9, 10, 2) but found runtime version (9, 7, 1). PyTorch already comes bundled with cuDNN. One option to resolving this error is to ensure PyTorch can find the bundled cuDNN. Looks like your LD_LIBRARY_PATH contains incompatible "
+  },
+  "B_multistock": {
+    "session_id": "d792e4a9",
+    "final_value": 110279.61514000001,
+    "total_return": 10.279615139999997,
+    "baseline_return": 0,
+    "excess_return": 0,
+    "max_drawdown": -7.0386444039632785,
+    "n_trades": 0,
+    "buy_count": 0,
+    "sell_count": 0,
+    "trading_days": 172
+  },
+  "C_thr005": {
+    "session_id": "76c75f80",
+    "final_value": 109760.08399000003,
+    "total_return": 9.760083990000034,
+    "baseline_return": 0,
+    "excess_return": 0,
+    "max_drawdown": -6.695377344919379,
+    "n_trades": 0,
+    "buy_count": 0,
+    "sell_count": 0,
+    "trading_days": 744
+  }
+}

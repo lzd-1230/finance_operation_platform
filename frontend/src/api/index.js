@@ -178,6 +178,14 @@ export const backtestApi = {
     getStreamingHistory: (sessionId, params) => api.get(`/backtest/${sessionId}/streaming-history`, { params })
 }
 
+// Benchmark API
+export const benchmarkApi = {
+    getCoscoPreset: () => api.get('/benchmark/presets/cosco-601919-regime-v1'),
+    startRun: (config) => api.post('/benchmark/run', config, { timeout: SHORT_REQUEST_TIMEOUT }),
+    listRuns: (options = {}) => api.get('/benchmark/runs', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
+    getRun: (runId) => api.get(`/benchmark/runs/${runId}`, { timeout: SHORT_REQUEST_TIMEOUT })
+}
+
 // Models API
 export const modelsApi = {
     list: (options = {}) => api.get('/models', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
@@ -250,7 +258,7 @@ export const portfolioApi = {
     resumeTraining: (sessionId, config) => api.post(`/portfolio/training/${sessionId}/resume`, config),
     getTrainingStatus: (sessionId) => api.get(`/portfolio/training/${sessionId}/status`),
     listSessions: (options = {}) => api.get('/portfolio/training/sessions', { timeout: SHORT_REQUEST_TIMEOUT, ...options }),
-    getMetrics: (sessionId) => api.get(`/portfolio/training/${sessionId}/metrics`),
+    getMetrics: (sessionId, options = {}) => api.get(`/portfolio/training/${sessionId}/metrics`, options),
     getEpisode: (sessionId, episodeNum) => api.get(`/portfolio/training/${sessionId}/episode/${episodeNum}`),
     deleteSession: async (sessionId) => {
         const result = await api.delete(`/portfolio/training/${sessionId}`)

@@ -75,9 +75,11 @@ def _format_return_prediction_outputs(pred_logits, return_prediction_config) -> 
     direction_value models already emit a signed tanh score in [-1, 1].
     Binary heads emit logits and need sigmoid conversion to probabilities.
     """
-    target_mode = getattr(return_prediction_config, "target_mode", "threshold_binary")
+    target_mode = str(getattr(return_prediction_config, "target_mode", "threshold_binary")).lower()
     if target_mode == "direction_value":
         values = pred_logits
+    elif target_mode in {"event_triclass", "threshold_triclass", "pivot_event_triclass"}:
+        values = torch.softmax(pred_logits, dim=-1)
     else:
         values = torch.sigmoid(pred_logits)
     return [round(float(x), 6) for x in values.squeeze(0).detach().cpu().numpy().tolist()]

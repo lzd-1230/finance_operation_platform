@@ -18,7 +18,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.config import TrainingConfig, ModelConfig, ReturnPredictionConfig
 from models.networks import ActorCritic, ContinuousActorCritic
 from agents.buffer import RolloutBuffer
-from models.losses import ReturnPredictionLoss, ReturnPredictionFocalLoss, ReturnPredictionValueLoss
+from models.losses import (
+    ReturnPredictionLoss,
+    ReturnPredictionFocalLoss,
+    ReturnPredictionTriClassLoss,
+    ReturnPredictionValueLoss,
+)
 from training.normalization import RunningMeanStd, normalize_returns_for_value_loss
 
 
@@ -102,6 +107,9 @@ class PPOAgent:
                 horizon = positive_horizons[0] if positive_horizons else abs(int(raw_horizons[0]))
                 self.return_pred_horizons = (horizon,)
                 return_pred_loss_weights = (1.0,)
+            elif self.return_pred_target_mode in {'event_triclass', 'threshold_triclass', 'pivot_event_triclass'}:
+                self.return_pred_horizons = raw_horizons
+                return_pred_loss_weights = (1.0, 1.0, 1.0)
             else:
                 self.return_pred_horizons = raw_horizons
                 return_pred_loss_weights = raw_weights
@@ -110,6 +118,37 @@ class PPOAgent:
             if self.return_pred_target_mode == 'direction_value':
                 self.return_pred_loss_fn = ReturnPredictionValueLoss()
                 self.return_pred_aux_loss_type = 'smooth_l1'
+            elif self.return_pred_target_mode in {'event_triclass', 'threshold_triclass', 'pivot_event_triclass'}:
+                if self.return_pred_aux_loss_type not in {'cross_entropy', 'ce', 'focal'}:
+                    self.return_pred_aux_loss_type = 'cross_entropy'
+                focal_gamma = (
+                    getattr(return_prediction_config, 'focal_gamma', 2.0)
+                    if self.return_pred_aux_loss_type == 'focal'
+                    else 0.0
+                )
+                self.return_pred_loss_fn = ReturnPredictionTriClassLoss(
+                    class_weights=getattr(
+                        return_prediction_config,
+                        'triclass_class_weights',
+                        (3.0, 1.0, 3.0),
+                    ),
+                    class_weight_mode=getattr(
+                        return_prediction_config,
+                        'triclass_class_weight_mode',
+                        'balanced',
+                    ),
+                    focal_gamma=focal_gamma,
+                    max_class_weight=getattr(
+                        return_prediction_config,
+                        'triclass_max_class_weight',
+                        8.0,
+                    ),
+                    neutral_false_positive_weight=getattr(
+                        return_prediction_config,
+                        'triclass_neutral_false_positive_weight',
+                        0.75,
+                    ),
+                )
             elif self.return_pred_aux_loss_type == 'focal':
                 self.return_pred_loss_fn = ReturnPredictionFocalLoss(
                     horizons=self.return_pred_horizons,
@@ -133,6 +172,15 @@ class PPOAgent:
             self.return_pred_stage1_policy_coef = float(getattr(return_prediction_config, 'stage1_policy_coef', 0.0))
             self.return_pred_stage1_freeze_critic = bool(getattr(return_prediction_config, 'stage1_freeze_critic', True))
             self.return_pred_stage2_aux_decay_steps = int(getattr(return_prediction_config, 'stage2_aux_decay_steps', 100000))
+            self.return_pred_stage2_aux_update_mode = self._resolve_stage2_aux_update_mode(
+                getattr(return_prediction_config, 'stage2_aux_update_mode', 'auto')
+            )
+            self.return_pred_stage2_aux_max_policy_ratio = float(
+                getattr(return_prediction_config, 'stage2_aux_max_policy_ratio', 0.10)
+            )
+            self.return_pred_stage2_aux_policy_ratio_floor = float(
+                getattr(return_prediction_config, 'stage2_aux_policy_ratio_floor', 1e-4)
+            )
             self.return_pred_stage2_aux_backbone_grad = bool(getattr(return_prediction_config, 'stage2_aux_backbone_grad', False))
             self.stage2_imitation_enabled = bool(getattr(return_prediction_config, 'stage2_imitation_enabled', True))
             self.stage2_imitation_weight_initial = float(getattr(return_prediction_config, 'stage2_imitation_weight_initial', 0.08))
@@ -149,6 +197,9 @@ class PPOAgent:
             self.return_pred_stage1_policy_coef = 1.0
             self.return_pred_stage1_freeze_critic = False
             self.return_pred_stage2_aux_decay_steps = 0
+            self.return_pred_stage2_aux_update_mode = 'online'
+            self.return_pred_stage2_aux_max_policy_ratio = 0.0
+            self.return_pred_stage2_aux_policy_ratio_floor = 1e-4
             self.return_pred_stage2_aux_backbone_grad = False
             self.stage2_imitation_enabled = False
             self.stage2_imitation_weight_initial = 0.0
@@ -543,10 +594,25 @@ class PPOAgent:
         # Default two-stage behavior
         return self.total_steps < max(0, self.return_pred_stage1_steps)
 
+    def _resolve_stage2_aux_update_mode(self, raw_mode: str) -> str:
+        """Resolve Stage2 return-head update mode from config."""
+        mode = str(raw_mode or "auto").lower()
+        if mode == "auto":
+            if self.return_pred_target_mode == "pivot_event_triclass":
+                return "online"
+            if self.return_pred_target_mode in {"event_triclass", "threshold_triclass"}:
+                return "frozen"
+            return "online"
+        if mode not in {"online", "frozen"}:
+            return "frozen"
+        return mode
+
     def _get_return_pred_aux_weight(self, stage1_active: bool) -> float:
         """Return the current classification auxiliary loss weight."""
         if stage1_active:
             return 1.0
+        if getattr(self, "return_pred_stage2_aux_update_mode", "online") == "frozen":
+            return 0.0
 
         decay_steps = max(0, int(getattr(self, "return_pred_stage2_aux_decay_steps", 0)))
         if decay_steps <= 0:
@@ -559,6 +625,25 @@ class PPOAgent:
             ) * progress
 
         return max(weight, float(self.return_pred_aux_weight_min))
+
+    def _cap_stage2_aux_weight_by_policy_ratio(
+        self,
+        scheduled_weight: float,
+        raw_aux_loss: float,
+        policy_loss_value: float,
+        stage1_active: bool,
+    ) -> float:
+        """Limit Stage2 auxiliary-head gradient scale relative to PPO policy loss."""
+        if stage1_active:
+            return float(scheduled_weight)
+        max_ratio = float(getattr(self, "return_pred_stage2_aux_max_policy_ratio", 0.0))
+        if max_ratio <= 0.0 or scheduled_weight <= 0.0 or raw_aux_loss <= 0.0:
+            return float(scheduled_weight)
+
+        denom_floor = max(0.0, float(getattr(self, "return_pred_stage2_aux_policy_ratio_floor", 1e-4)))
+        policy_scale = max(abs(float(policy_loss_value)), denom_floor)
+        max_weight = max_ratio * policy_scale / max(float(raw_aux_loss), 1e-12)
+        return float(min(float(scheduled_weight), max_weight))
 
     def _return_pred_detach_backbone(self, stage1_active: bool) -> bool:
         """Detach classification features from actor backbone during Stage2 by default."""
@@ -732,11 +817,77 @@ class PPOAgent:
             "return_pred_large_trend_prob_std": float(np.std(pv)),
         }
 
+    @staticmethod
+    def _compute_event_triclass_stats(pred_logits: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor):
+        """Compute mutually-exclusive down/neutral/up classification metrics."""
+        empty = {
+            "return_pred_event_triclass_valid_count": 0.0,
+            "return_pred_event_triclass_acc": 0.0,
+            "return_pred_event_triclass_down_rate": 0.0,
+            "return_pred_event_triclass_neutral_rate": 0.0,
+            "return_pred_event_triclass_up_rate": 0.0,
+            "return_pred_event_triclass_pred_down_rate": 0.0,
+            "return_pred_event_triclass_pred_neutral_rate": 0.0,
+            "return_pred_event_triclass_pred_up_rate": 0.0,
+            "return_pred_event_triclass_alert_rate": 0.0,
+            "return_pred_event_triclass_neutral_false_positive_rate": 0.0,
+            "return_pred_event_triclass_neutral_false_alert_prob_mean": 0.0,
+            "return_pred_event_triclass_down_f1": 0.0,
+            "return_pred_event_triclass_neutral_f1": 0.0,
+            "return_pred_event_triclass_up_f1": 0.0,
+        }
+        if pred_logits is None or targets is None or masks is None or pred_logits.numel() == 0:
+            return empty
+        if pred_logits.shape[-1] != 3 or targets.shape[-1] != 3:
+            return empty
+
+        probs = torch.softmax(pred_logits.detach().float(), dim=-1).cpu().numpy().reshape(-1, 3)
+        target_np = targets.detach().float().cpu().numpy().reshape(-1, 3)
+        mask_np = masks.detach().float().cpu().numpy().reshape(-1, 3)
+        valid = mask_np.sum(axis=-1) > 0
+        if not np.any(valid):
+            return empty
+
+        pv = probs[valid]
+        tv = np.argmax(target_np[valid], axis=-1)
+        pred = np.argmax(pv, axis=-1)
+        metrics = dict(empty)
+        metrics["return_pred_event_triclass_valid_count"] = float(len(tv))
+        metrics["return_pred_event_triclass_acc"] = float(np.mean(pred == tv))
+        pred_alert = pred != 1
+        true_neutral = tv == 1
+        metrics["return_pred_event_triclass_alert_rate"] = float(np.mean(pred_alert))
+        if np.any(true_neutral):
+            metrics["return_pred_event_triclass_neutral_false_positive_rate"] = float(
+                np.mean(pred_alert[true_neutral])
+            )
+            metrics["return_pred_event_triclass_neutral_false_alert_prob_mean"] = float(
+                np.mean(pv[true_neutral, 0] + pv[true_neutral, 2])
+            )
+
+        names = ("down", "neutral", "up")
+        for idx, name in enumerate(names):
+            true_cls = tv == idx
+            pred_cls = pred == idx
+            tp = float(np.sum(true_cls & pred_cls))
+            fp = float(np.sum((~true_cls) & pred_cls))
+            fn = float(np.sum(true_cls & (~pred_cls)))
+            precision = tp / (tp + fp + 1e-8)
+            recall = tp / (tp + fn + 1e-8)
+            f1 = 2.0 * precision * recall / (precision + recall + 1e-8)
+            metrics[f"return_pred_event_triclass_{name}_rate"] = float(np.mean(true_cls))
+            metrics[f"return_pred_event_triclass_pred_{name}_rate"] = float(np.mean(pred_cls))
+            metrics[f"return_pred_event_triclass_{name}_f1"] = float(f1)
+            metrics[f"return_pred_event_triclass_{name}_prob_mean"] = float(np.mean(pv[:, idx]))
+        return metrics
+
     def _compute_return_prediction_stats(self, predictions: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor):
         if self.return_pred_target_mode == "direction_value":
             return self._compute_direction_value_stats(predictions, targets, masks)
         if self.return_pred_target_mode == "large_trend_binary":
             return self._compute_large_trend_binary_stats(predictions, targets, masks)
+        if self.return_pred_target_mode in {"event_triclass", "threshold_triclass", "pivot_event_triclass"}:
+            return self._compute_event_triclass_stats(predictions, targets, masks)
         return self._compute_confusion_stats(
             torch.sigmoid(predictions),
             targets,
@@ -943,6 +1094,12 @@ class PPOAgent:
                         pred_logits, return_pred_targets, return_pred_masks
                     )
                     lambda_pred = self._get_return_pred_aux_weight(stage1_active)
+                    lambda_pred = self._cap_stage2_aux_weight_by_policy_ratio(
+                        scheduled_weight=lambda_pred,
+                        raw_aux_loss=aux_loss.item(),
+                        policy_loss_value=policy_loss.mean().item(),
+                        stage1_active=stage1_active,
+                    )
                     return_pred_loss = lambda_pred * aux_loss
                     return_pred_losses.append(return_pred_loss.item())
                     return_pred_raw_losses.append(aux_loss.item())
@@ -973,8 +1130,8 @@ class PPOAgent:
             if stage1_active:
                 actor_loss = self.return_pred_stage1_policy_coef * policy_loss.mean() + return_pred_loss
             else:
-                actor_loss = policy_loss.mean() + return_pred_loss + stage2_imitation_loss
-            critic_loss = value_loss + entropy_loss.mean()
+                actor_loss = policy_loss.mean() + return_pred_loss + stage2_imitation_loss + entropy_loss.mean()
+            critic_loss = value_loss
 
             # 分别更新 actor 和 critic
             if self.continuous:
@@ -1063,6 +1220,9 @@ class PPOAgent:
                 1.0 if self._return_pred_detach_backbone(stage1_active) else 0.0
             )
             metrics['return_pred_stage'] = 1.0 if stage1_active else 2.0
+            metrics['return_pred_stage2_aux_update_enabled'] = (
+                1.0 if stage1_active or getattr(self, "return_pred_stage2_aux_update_mode", "online") == "online" else 0.0
+            )
             metrics.update(return_pred_stats_last)
 
         if stage2_imitation_metrics_accum:
@@ -1668,7 +1828,12 @@ class PPOAgent:
                     # ===== 诊断代码 =====
                     if not hasattr(self, '_return_pred_debug_printed'):
                         self._return_pred_debug_printed = True
-                        pred_probs = pred_logits if self.return_pred_target_mode == "direction_value" else torch.sigmoid(pred_logits)
+                        if self.return_pred_target_mode == "direction_value":
+                            pred_probs = pred_logits
+                        elif self.return_pred_target_mode in {"event_triclass", "threshold_triclass", "pivot_event_triclass"}:
+                            pred_probs = torch.softmax(pred_logits, dim=-1)
+                        else:
+                            pred_probs = torch.sigmoid(pred_logits)
                         print(f"[DEBUG] pred_logits mean: {pred_logits.mean().item():.6f}, std: {pred_logits.std().item():.6f}")
                         print(f"[DEBUG] pred_logits min: {pred_logits.min().item():.6f}, max: {pred_logits.max().item():.6f}")
                         print(f"[DEBUG] pred_values mean: {pred_probs.mean().item():.6f}, std: {pred_probs.std().item():.6f}")
@@ -1683,6 +1848,12 @@ class PPOAgent:
                             pred_logits, batch_return_targets, batch_return_masks
                         )
                         lambda_pred = self._get_return_pred_aux_weight(stage1_active)
+                        lambda_pred = self._cap_stage2_aux_weight_by_policy_ratio(
+                            scheduled_weight=lambda_pred,
+                            raw_aux_loss=aux_loss.item(),
+                            policy_loss_value=policy_loss.item(),
+                            stage1_active=stage1_active,
+                        )
                         return_pred_loss = lambda_pred * aux_loss
                         return_pred_losses.append(return_pred_loss.item())
                         return_pred_raw_losses.append(aux_loss.item())
@@ -1715,8 +1886,8 @@ class PPOAgent:
                 if stage1_active:
                     actor_loss = self.return_pred_stage1_policy_coef * policy_loss + return_pred_loss
                 else:
-                    actor_loss = policy_loss + return_pred_loss + stage2_imitation_loss
-                critic_loss = value_loss + entropy_loss
+                    actor_loss = policy_loss + return_pred_loss + stage2_imitation_loss + entropy_loss
+                critic_loss = value_loss
 
                 # 分别更新 actor 和 critic
                 if self.continuous:
@@ -1807,6 +1978,9 @@ class PPOAgent:
                 1.0 if self._return_pred_detach_backbone(stage1_active) else 0.0
             )
             metrics['return_pred_stage'] = 1.0 if stage1_active else 2.0
+            metrics['return_pred_stage2_aux_update_enabled'] = (
+                1.0 if stage1_active or getattr(self, "return_pred_stage2_aux_update_mode", "online") == "online" else 0.0
+            )
             if return_pred_stats_accum:
                 stat_keys = return_pred_stats_accum[0].keys()
                 for k in stat_keys:

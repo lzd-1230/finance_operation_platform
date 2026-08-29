@@ -14,6 +14,21 @@ from data_sources.preprocessor import read_stock_csv
 
 WIDE_REFRESH_START = "20200101"
 
+# China A-share market holidays (maintain yearly).
+# previous_weekday must skip these in addition to weekends,
+# otherwise a Monday after a Friday holiday (e.g. Dragon Boat
+# 2026-06-19) wrongly treats the holiday as the latest trading day.
+CN_MARKET_HOLIDAYS = {
+    date(2026, 1, 1),
+    date(2026, 1, 26), date(2026, 1, 27), date(2026, 1, 28),
+    date(2026, 1, 29), date(2026, 1, 30), date(2026, 2, 2),
+    date(2026, 4, 6),
+    date(2026, 5, 1),
+    date(2026, 6, 19),
+    date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5),
+    date(2026, 10, 6), date(2026, 10, 7), date(2026, 10, 8),
+}
+
 
 class DataFreshnessError(RuntimeError):
     """Raised when required advice input data cannot reach the target date."""
@@ -44,7 +59,7 @@ class FreshnessReport:
 def previous_weekday(today: date | None = None) -> date:
     today = today or datetime.now().date()
     candidate = today - timedelta(days=1)
-    while candidate.weekday() >= 5:
+    while candidate.weekday() >= 5 or candidate in CN_MARKET_HOLIDAYS:
         candidate -= timedelta(days=1)
     return candidate
 

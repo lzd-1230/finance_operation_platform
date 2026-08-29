@@ -1,0 +1,11 @@
+{
+  "A_thr010": {
+    "error": "expected sequence of length 60 at dim 1 (got 9)"
+  },
+  "B_multistock": {
+    "error": "expected sequence of length 60 at dim 1 (got 9)"
+  },
+  "C_thr005": {
+    "error": "expected sequence of length 60 at dim 1 (got 9)"
+  }
+}

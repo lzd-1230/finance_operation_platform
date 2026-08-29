@@ -353,6 +353,19 @@
             <div class="card" style="margin-top: 20px;">
               <div class="card-header">
                 <h3>训练奖励曲线</h3>
+                <div class="chart-actions">
+                  <el-tooltip content="显示 MA20 移动均线" placement="top">
+                    <el-button
+                      size="small"
+                      :type="showRewardMA ? 'warning' : 'default'"
+                      :plain="!showRewardMA"
+                      class="ma-toggle"
+                      @click="showRewardMA = !showRewardMA"
+                    >
+                      MA20
+                    </el-button>
+                  </el-tooltip>
+                </div>
               </div>
               <div class="chart-container" style="height: 300px;">
                 <v-chart :option="rewardChartOption" autoresize />
@@ -1285,6 +1298,11 @@ const availableStocks = ref([])
 const loadingStocks = ref(false)
 const stocksLoaded = ref(false)
 const stockNameMap = ref({})
+const commonSecurityNames = Object.freeze({
+  '518880': '黄金ETF',
+  '513130': '恒生科技ETF',
+  '601919': '中远海控'
+})
 
 // Training config
 const trainingConfig = ref({
@@ -1308,8 +1326,12 @@ const starting = ref(false)
 const isTraining = ref(false)
 const currentSession = ref(null)
 const rewardHistory = ref([])
+const showRewardMA = ref(false)
+const rewardMAWindow = 20
 const valueHistory = ref([]) // 存储真实净值历史
 const currentWeights = ref({}) // 存储当前持仓权重
+const portfolioMetricsHistoryLimit = 5000
+const portfolioMetricsMaxPoints = 2000
 
 // Episode history data structure for tracking each episode's detailed steps
 // Structure: [{ episode: number, reward: number, steps: [{ step: number, positions: {stock_code: weight}, cash: number, portfolio_value: number }], has_details: boolean }]
@@ -1914,6 +1936,18 @@ const isValidReward = (value) => {
   return value != null && Math.abs(value) < 1e9 && isFinite(value) && !isNaN(value)
 }
 
+const buildMovingAverage = (values, windowSize) => {
+  return values.map((_, index) => {
+    const windowValues = values
+      .slice(Math.max(0, index - windowSize + 1), index + 1)
+      .map(Number)
+      .filter(isValidReward)
+
+    if (windowValues.length < windowSize) return null
+    return windowValues.reduce((sum, value) => sum + value, 0) / windowValues.length
+  })
+}
+
 const normalizeUnitRatio = (value, { abs = false } = {}) => {
   const raw = Number(value)
   if (!Number.isFinite(raw)) return 0
@@ -1984,6 +2018,40 @@ const trainingProgress = computed(() => {
 // Reward chart option
 const rewardChartOption = computed(() => {
   const rewards = rewardHistory.value
+  const rewardMA = buildMovingAverage(rewards, rewardMAWindow)
+  const series = [{
+    name: '奖励',
+    type: 'line',
+    data: rewards,
+    smooth: true,
+    lineStyle: { color: '#6366f1', width: 2 },
+    areaStyle: {
+      color: {
+        type: 'linear',
+        x: 0, y: 0, x2: 0, y2: 1,
+        colorStops: [
+          { offset: 0, color: 'rgba(99, 102, 241, 0.3)' },
+          { offset: 1, color: 'rgba(99, 102, 241, 0.05)' }
+        ]
+      }
+    }
+  }]
+
+  if (showRewardMA.value) {
+    series.push({
+      name: `MA${rewardMAWindow}`,
+      type: 'line',
+      data: rewardMA,
+      smooth: true,
+      showSymbol: false,
+      connectNulls: false,
+      lineStyle: { color: '#f59e0b', width: 2.5 },
+      itemStyle: { color: '#f59e0b' },
+      emphasis: { focus: 'series' },
+      z: 3
+    })
+  }
+
   return {
     backgroundColor: 'transparent',
     title: {
@@ -1993,8 +2061,17 @@ const rewardChartOption = computed(() => {
     tooltip: {
       trigger: 'axis',
       formatter: params => {
-        return `${params[0].axisValue}<br/>${params[0].marker} 奖励: ${params[0].value?.toFixed(2) || 0}`
+        const lines = params
+          .filter(item => isValidReward(item.value))
+          .map(item => `${item.marker} ${item.seriesName}: ${Number(item.value).toFixed(2)}`)
+        return `${params[0]?.axisValue ?? ''}<br/>${lines.join('<br/>')}`
       }
+    },
+    legend: {
+      data: series.map(item => item.name),
+      textStyle: { color: '#94a3b8' },
+      top: 0,
+      right: 0
     },
     grid: { left: '3%', right: '4%', bottom: '15%', containLabel: true },
     xAxis: {
@@ -2020,23 +2097,7 @@ const rewardChartOption = computed(() => {
       },
       { type: 'inside' }
     ],
-    series: [{
-      name: '奖励',
-      type: 'line',
-      data: rewards,
-      smooth: true,
-      lineStyle: { color: '#6366f1', width: 2 },
-      areaStyle: {
-        color: {
-          type: 'linear',
-          x: 0, y: 0, x2: 0, y2: 1,
-          colorStops: [
-            { offset: 0, color: 'rgba(99, 102, 241, 0.3)' },
-            { offset: 1, color: 'rgba(99, 102, 241, 0.05)' }
-          ]
-        }
-      }
-    }]
+    series
   }
 })
 
@@ -2627,7 +2688,8 @@ const ensureStockNames = async (codes = []) => {
 }
 
 const getStockName = (code) => {
-  return stockNameMap.value[String(code)] || ''
+  const normalized = String(code || '')
+  return stockNameMap.value[normalized] || commonSecurityNames[normalized] || ''
 }
 
 const formatAssetLabel = (code, { multiline = false } = {}) => {
@@ -2690,7 +2752,13 @@ const viewSession = async (session) => {
     latestReturnDistributionDetail.value = null
 
     // Load metrics for this session
-    const metricsResult = await portfolioApi.getMetrics(session.session_id)
+    const metricsResult = await portfolioApi.getMetrics(session.session_id, {
+      params: {
+        limit: portfolioMetricsHistoryLimit,
+        max_points: portfolioMetricsMaxPoints,
+        include_details: true
+      }
+    })
 
     // Update reward history from metrics
     // Backend returns 'metrics' array with 'reward' field in each item
@@ -2730,7 +2798,8 @@ const viewSession = async (session) => {
         avg_value_loss: ep.avg_value_loss,
         avg_entropy: ep.avg_entropy
       }))
-      console.log(`[EpisodeHistory] Loaded ${episodeHistory.value.length} episodes from backend`)
+      const truncated = metricsResult.history_truncated ? '，已使用轻量抽样' : ''
+      console.log(`[EpisodeHistory] Loaded ${episodeHistory.value.length} episodes from backend${truncated}`)
       loadLatestReturnDistributionDetail()
     }
 
@@ -3985,6 +4054,18 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+.chart-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ma-toggle {
+  min-width: 58px;
+  font-weight: 700;
+  letter-spacing: 0;
 }
 
 .grid {

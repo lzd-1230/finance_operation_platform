@@ -360,8 +360,8 @@ class ContinuousActorCritic(nn.Module):
 
         # Learnable log standard deviation with bounds to prevent exploration collapse
         self.log_std = nn.Parameter(torch.ones(1) * init_log_std)
-        self.min_log_std = -4.0  # min std = exp(-4) ≈ 0.018
-        self.max_log_std = -1.0  # max std = exp(-1) ≈ 0.368
+        self.min_log_std = -3.0  # min std = exp(-3) ≈ 0.050
+        self.max_log_std = 0.5   # max std = exp(0.5) ≈ 1.65, allow wider exploration
 
         # ==================== Critic (独立 backbone) ====================
         if architecture == "itransformer":

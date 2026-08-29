@@ -12,6 +12,7 @@ import json
 import os
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -291,17 +292,25 @@ def read_metrics_jsonl(
     path = _metrics_file_path(state_dir, session_id, key)
     if not path.exists():
         return []
+    bounded_results = None
+    if limit is not None and limit > 0:
+        bounded_results = deque(maxlen=int(limit))
     results: list = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
             if s:
                 try:
-                    results.append(json.loads(s))
+                    item = json.loads(s)
                 except json.JSONDecodeError:
                     pass
-    if limit is not None and limit > 0 and len(results) > limit:
-        return results[-limit:]
+                else:
+                    if bounded_results is not None:
+                        bounded_results.append(item)
+                    else:
+                        results.append(item)
+    if bounded_results is not None:
+        return list(bounded_results)
     return results
 
 

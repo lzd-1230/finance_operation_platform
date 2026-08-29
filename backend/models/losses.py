@@ -222,6 +222,98 @@ class ReturnPredictionFocalLoss(nn.Module):
         return total_loss / num_valid
 
 
+class ReturnPredictionTriClassLoss(nn.Module):
+    """
+    Cross-entropy loss for mutually-exclusive return event classes.
+
+    Target order is:
+    - 0: down event
+    - 1: neutral / no large event
+    - 2: up event
+
+    Targets are passed as one-hot vectors to keep buffer/detail semantics
+    compatible with other return prediction modes.
+    """
+
+    def __init__(
+        self,
+        class_weights: Tuple[float, float, float] = (3.0, 1.0, 3.0),
+        class_weight_mode: str = "balanced",
+        focal_gamma: float = 0.0,
+        max_class_weight: float = 8.0,
+        neutral_false_positive_weight: float = 0.0,
+    ):
+        super().__init__()
+        weights = torch.tensor(class_weights, dtype=torch.float32)
+        weights = weights / torch.clamp(weights.mean(), min=1e-8)
+        self.register_buffer("class_weights", weights)
+        self.class_weight_mode = str(class_weight_mode).lower()
+        self.focal_gamma = max(0.0, float(focal_gamma))
+        self.max_class_weight = max(1.0, float(max_class_weight))
+        self.neutral_false_positive_weight = max(0.0, float(neutral_false_positive_weight))
+
+    def _weights_for_batch(self, class_indices: torch.Tensor, device: torch.device) -> torch.Tensor:
+        if self.class_weight_mode not in {"balanced", "auto"}:
+            return self.class_weights.to(device)
+
+        counts = torch.bincount(class_indices, minlength=3).float().to(device)
+        present = counts > 0
+        total = counts.sum()
+        weights = torch.ones(3, device=device)
+        if total <= 0:
+            return weights
+
+        # Inverse-frequency weights only for classes present in the current
+        # update batch. Missing classes stay neutral to avoid exploding a batch
+        # that has no supervisory signal for that class.
+        weights[present] = total / (counts[present] * float(present.sum().item()))
+        weights = torch.clamp(weights, min=0.1, max=self.max_class_weight)
+        weights = weights / torch.clamp(weights[present].mean(), min=1e-8)
+        return weights
+
+    def forward(
+        self,
+        predictions: torch.Tensor,
+        targets: torch.Tensor,
+        masks: torch.Tensor
+    ) -> torch.Tensor:
+        if predictions.shape[-1] != 3:
+            raise ValueError(
+                f"event_triclass expects 3 logits (down/neutral/up), got {predictions.shape[-1]}"
+            )
+
+        pred_flat = predictions.reshape(-1, 3)
+        target_flat = targets.reshape(-1, 3)
+        mask_flat = masks.reshape(-1, 3)
+        valid = mask_flat.sum(dim=-1) > 0
+        if not torch.any(valid):
+            return pred_flat.sum() * 0.0
+
+        class_indices = torch.argmax(target_flat[valid], dim=-1).long()
+        valid_logits = pred_flat[valid]
+        weights = self._weights_for_batch(class_indices, predictions.device)
+        ce = nn.functional.cross_entropy(
+            valid_logits,
+            class_indices,
+            weight=weights,
+            reduction="none",
+        )
+        if self.focal_gamma > 0.0:
+            probs = torch.softmax(valid_logits, dim=-1)
+            pt = probs.gather(1, class_indices.unsqueeze(1)).squeeze(1)
+            pt = torch.clamp(pt, 1e-6, 1.0 - 1e-6)
+            ce = torch.pow(1.0 - pt, self.focal_gamma) * ce
+        loss = ce.mean()
+
+        if self.neutral_false_positive_weight > 0.0:
+            neutral = class_indices == 1
+            if torch.any(neutral):
+                probs = torch.softmax(valid_logits[neutral], dim=-1)
+                false_alert_prob = probs[:, 0] + probs[:, 2]
+                loss = loss + self.neutral_false_positive_weight * false_alert_prob.mean()
+        return loss
+
+
 class ReturnPredictionValueLoss(nn.Module):
     """
     SmoothL1 loss for scalar return direction value in [-1, 1].

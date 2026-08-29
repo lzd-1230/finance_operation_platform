@@ -7,6 +7,7 @@
 
     <el-tabs v-model="activeMainTab" class="training-main-tabs">
       <el-tab-pane label="训练控制" name="training" />
+      <el-tab-pane label="Benchmark评测" name="benchmark" />
       <el-tab-pane label="模型诊断" name="diagnostics" />
     </el-tabs>
 
@@ -828,16 +829,16 @@
                 />
               </div>
               <div v-if="episodeReturnPredMetricsRows.length > 0" class="return-pred-metrics">
-                <div class="metrics-caption">方向值统计（仅模型决策日预测；红=偏未来上涨，绿=偏未来下跌，灰=不明确）</div>
+                <div class="metrics-caption">{{ episodeReturnPredMetricsCaption }}</div>
                 <table class="metrics-table">
                   <thead>
                     <tr>
-                      <th>方向阈值</th>
-                      <th>看涨天数</th>
-                      <th>看跌天数</th>
-                      <th>不明确</th>
+                      <th>{{ episodeReturnPredMetricLabels.threshold }}</th>
+                      <th>{{ episodeReturnPredMetricLabels.bullish }}</th>
+                      <th>{{ episodeReturnPredMetricLabels.bearish }}</th>
+                      <th>{{ episodeReturnPredMetricLabels.neutral }}</th>
                       <th>平均分</th>
-                      <th>强信号均值</th>
+                      <th>{{ episodeReturnPredMetricLabels.strongMean }}</th>
                       <th>有效样本</th>
                     </tr>
                   </thead>
@@ -860,7 +861,7 @@
     </el-dialog>
     </template>
 
-    <template v-else>
+    <template v-else-if="activeMainTab === 'diagnostics'">
       <div class="card diagnostics-card">
         <div class="card-header">
           <h3>模型诊断</h3>
@@ -994,6 +995,191 @@
       </div>
     </template>
 
+    <template v-else>
+      <div class="card benchmark-card">
+        <div class="card-header">
+          <h3>单股 RL Benchmark</h3>
+          <span class="data-info">固定多行情场景，综合评估 ckpt 收益、回撤、行为和方向头</span>
+        </div>
+
+        <div class="benchmark-controls">
+          <el-select
+            v-model="benchmarkConfig.model_path"
+            placeholder="选择 PPO checkpoint"
+            filterable
+            clearable
+            :loading="loadingModels"
+            style="min-width: 360px;"
+            @visible-change="handleModelsDropdownVisible"
+          >
+            <el-option
+              v-for="model in availableModels"
+              :key="model.path"
+              :label="model.name"
+              :value="model.path"
+            />
+          </el-select>
+          <el-button :loading="benchmarkPresetLoading" @click="loadCoscoBenchmarkPreset">
+            加载中远海控预设
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="benchmarkStarting"
+            :disabled="!canStartBenchmark"
+            @click="startBenchmarkRun"
+          >
+            开始评测
+          </el-button>
+          <el-button :loading="benchmarkRunsLoading" @click="loadBenchmarkRuns">
+            刷新结果
+          </el-button>
+        </div>
+
+        <div class="benchmark-meta" v-if="benchmarkPreset">
+          <el-tag size="small">{{ benchmarkPreset.stock_code }} {{ benchmarkPreset.stock_name }}</el-tag>
+          <el-tag size="small" type="success">{{ benchmarkPreset.scenarios.length }} 个场景</el-tag>
+          <el-tag size="small" type="info">seq={{ benchmarkConfig.seq_length }}</el-tag>
+          <span class="data-info">{{ benchmarkPreset.description }}</span>
+        </div>
+
+        <div class="benchmark-grid">
+          <div class="benchmark-section">
+            <div class="section-title">评测场景</div>
+            <table class="data-table compact-table">
+              <thead>
+                <tr>
+                  <th>场景</th>
+                  <th>行情</th>
+                  <th>日期</th>
+                  <th>目的</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="scenario in benchmarkScenarios" :key="scenario.name">
+                  <td>{{ scenario.name }}</td>
+                  <td><el-tag size="small">{{ scenario.regime }}</el-tag></td>
+                  <td>{{ scenario.start_date }} ~ {{ scenario.end_date }}</td>
+                  <td>{{ scenario.purpose }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="benchmark-section">
+            <div class="section-title">最近评测</div>
+            <table class="data-table compact-table">
+              <thead>
+                <tr>
+                  <th>Run</th>
+                  <th>状态</th>
+                  <th>进度</th>
+                  <th>平均超额</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="benchmarkRuns.length === 0">
+                  <td colspan="5" class="empty-cell">暂无 benchmark run</td>
+                </tr>
+                <tr v-for="run in benchmarkRuns.slice(0, 8)" :key="run.run_id">
+                  <td>
+                    <div>{{ run.name }}</div>
+                    <div class="muted">{{ run.current_scenario_name || run.run_id }}</div>
+                  </td>
+                  <td>
+                    <span class="status-badge" :class="run.status">{{ statusMap[run.status] || run.status }}</span>
+                  </td>
+                  <td>{{ run.completed_count || 0 }}/{{ run.scenario_count || 0 }}</td>
+                  <td :class="(run.avg_excess_return || 0) >= 0 ? 'text-green' : 'text-red'">
+                    {{ formatSignedPct(run.avg_excess_return) }}
+                  </td>
+                  <td>
+                    <el-button size="small" type="primary" text @click="loadBenchmarkRunDetail(run.run_id)">
+                      查看
+                    </el-button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="selectedBenchmarkRun" class="card benchmark-card" style="margin-top: 20px;">
+        <div class="card-header">
+          <h3>{{ selectedBenchmarkRun.name }}</h3>
+          <div class="benchmark-header-actions">
+            <el-tag size="small" :type="selectedBenchmarkRun.status === 'completed' ? 'success' : 'warning'">
+              {{ selectedBenchmarkRun.status }}
+            </el-tag>
+            <span class="data-info">{{ selectedBenchmarkRun.run_id }}</span>
+          </div>
+        </div>
+
+        <div v-if="selectedBenchmarkRun.aggregated" class="grid grid-4 benchmark-summary">
+          <div class="stat-card">
+            <div class="stat-value">{{ selectedBenchmarkRun.aggregated.completed_count || 0 }}/{{ selectedBenchmarkRun.aggregated.scenario_count || 0 }}</div>
+            <div class="stat-label">完成场景</div>
+          </div>
+          <div class="stat-card" :class="(selectedBenchmarkRun.aggregated.avg_excess_return || 0) >= 0 ? 'positive-card' : 'negative-card'">
+            <div class="stat-value">{{ formatSignedPct(selectedBenchmarkRun.aggregated.avg_excess_return) }}</div>
+            <div class="stat-label">平均超额收益</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">{{ formatDrawdownPct(selectedBenchmarkRun.aggregated.avg_max_drawdown) }}</div>
+            <div class="stat-label">平均最大回撤</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">{{ formatPct(selectedBenchmarkRun.aggregated.avg_invalid_intent_pct) }}</div>
+            <div class="stat-label">平均无效意图</div>
+          </div>
+        </div>
+
+        <div v-if="benchmarkQualityFlags.length > 0" class="benchmark-warnings">
+          <div class="section-title">质量告警</div>
+          <el-alert
+            v-for="flag in benchmarkQualityFlags"
+            :key="flag"
+            :title="flag"
+            type="warning"
+            :closable="false"
+            show-icon
+          />
+        </div>
+
+        <table class="data-table compact-table benchmark-results-table">
+          <thead>
+            <tr>
+              <th>场景</th>
+              <th>行情</th>
+              <th>收益</th>
+              <th>B&H</th>
+              <th>超额</th>
+              <th>回撤</th>
+              <th>BUY/SELL意图</th>
+              <th>成交频率</th>
+              <th>满仓%</th>
+              <th>方向头F1</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in selectedBenchmarkRun.results || []" :key="row.name">
+              <td>{{ row.name }}</td>
+              <td><el-tag size="small">{{ row.regime || '-' }}</el-tag></td>
+              <td :class="(row.total_return || 0) >= 0 ? 'text-green' : 'text-red'">{{ formatSignedPct(row.total_return) }}</td>
+              <td>{{ formatSignedPct(row.baseline_return) }}</td>
+              <td :class="(row.excess_return || 0) >= 0 ? 'text-green' : 'text-red'">{{ formatSignedPct(row.excess_return) }}</td>
+              <td class="text-red">{{ formatDrawdownPct(row.max_drawdown) }}</td>
+              <td>{{ formatPct(row.buy_intent_pct) }} / {{ formatPct(row.sell_intent_pct) }}</td>
+              <td>{{ formatPct((row.trade_frequency || 0) * 100) }}</td>
+              <td>{{ formatPct(row.fullish_pct) }}</td>
+              <td>{{ formatRatio(row.return_pred_f1) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </template>
+
   </div>
 </template>
 
@@ -1002,11 +1188,68 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { View, Delete, VideoPlay, TrendCharts } from '@element-plus/icons-vue'
-import { trainingApi, createTrainingSSE, dataApi, modelsApi } from '../api/index'
+import { trainingApi, createTrainingSSE, dataApi, modelsApi, benchmarkApi } from '../api/index'
 import {
   RETURN_PRED_DIRECTION_THRESHOLD,
   buildReturnPredictionDirectionOverlay
 } from '../utils/returnPredictionOverlay'
+
+const normalizeReturnPredTargetMode = targetMode => String(targetMode || '').toLowerCase()
+const isLargeTrendBinaryMode = targetMode => normalizeReturnPredTargetMode(targetMode) === 'large_trend_binary'
+const isEventTriClassMode = targetMode => {
+  const mode = normalizeReturnPredTargetMode(targetMode)
+  return mode === 'event_triclass' || mode === 'threshold_triclass' || mode === 'pivot_event_triclass'
+}
+
+const getReturnPredPointPresentation = (point, threshold, targetMode) => {
+  const score = Number(point?.score)
+  const largeTrendBinary = isLargeTrendBinaryMode(targetMode)
+  const eventTriClass = isEventTriClassMode(targetMode)
+  if (!Number.isFinite(score)) {
+    return {
+      color: '#94a3b8',
+      text: largeTrendBinary ? '大涨概率缺失' : (eventTriClass ? '事件分类缺失' : '方向不明确'),
+      valueLabel: 'N/A',
+      note: ''
+    }
+  }
+
+  if (largeTrendBinary) {
+    const triggered = score >= threshold
+    return {
+      color: triggered ? '#ef4444' : '#94a3b8',
+      text: triggered ? '触发大涨信号' : '未触发大涨信号',
+      valueLabel: `P(大上涨)=${score.toFixed(3)}`,
+      note: '低概率表示非大涨/低置信，不代表看跌'
+    }
+  }
+
+  if (eventTriClass) {
+    const down = Number(point?.downProbability)
+    const neutral = Number(point?.neutralProbability)
+    const up = Number(point?.upProbability)
+    const eventProbabilityThreshold = Number(point?.eventProbabilityThreshold)
+    const bearish = point?.signalType === 'bearish'
+    const bullish = point?.signalType === 'bullish'
+    return {
+      color: bullish ? '#ef4444' : (bearish ? '#22c55e' : '#94a3b8'),
+      text: bullish ? '大涨事件' : (bearish ? '大跌事件' : '中性/无大事件'),
+      valueLabel: `P跌=${down.toFixed(3)} P中=${neutral.toFixed(3)} P涨=${up.toFixed(3)}`,
+      note: Number.isFinite(eventProbabilityThreshold)
+        ? `高置信事件门控：事件概率>=${eventProbabilityThreshold.toFixed(2)} 且 |P涨-P跌|>=${threshold.toFixed(2)}`
+        : '三分类互斥概率：down / neutral / up'
+    }
+  }
+
+  const bearish = score <= -threshold
+  const bullish = score >= threshold
+  return {
+    color: bullish ? '#ef4444' : (bearish ? '#22c55e' : '#94a3b8'),
+    text: bullish ? '偏未来上涨' : (bearish ? '偏未来下跌' : '方向不明确'),
+    valueLabel: `value=${score.toFixed(3)}`,
+    note: 'value 为模型当日预测方向值：-1=偏跌，0=中性，+1=偏涨'
+  }
+}
 
 const router = useRouter()
 const activeMainTab = ref('training')
@@ -1015,6 +1258,26 @@ const activeMainTab = ref('training')
 const localStocks = ref([])
 const loadingStocks = ref(false)
 const securityNameLookup = ref({})
+
+const benchmarkPreset = ref(null)
+const benchmarkPresetLoading = ref(false)
+const benchmarkStarting = ref(false)
+const benchmarkRunsLoading = ref(false)
+const benchmarkRuns = ref([])
+const selectedBenchmarkRun = ref(null)
+const benchmarkConfig = ref({
+  model_path: '',
+  dataset: 'raw',
+  seq_length: 60,
+  initial_balance: 100000,
+  initial_stock_owned: 0,
+  deterministic: true,
+  uncertainty_enabled: false
+})
+
+const benchmarkScenarios = computed(() => benchmarkPreset.value?.scenarios || [])
+const canStartBenchmark = computed(() => Boolean(benchmarkConfig.value.model_path && benchmarkScenarios.value.length > 0))
+const benchmarkQualityFlags = computed(() => selectedBenchmarkRun.value?.aggregated?.quality_flags || [])
 
 // Available pretrained models
 const availableModels = ref([])
@@ -1085,16 +1348,23 @@ const config = ref({
   // Return Prediction (预测头)
   return_prediction: {
     enabled: true,
-    horizons: [20, -20],
-    horizon_weights: [1.0, 1.0],
-    loss_weight_initial: 0.005,
-    loss_weight_final: 0.001,
-    aux_weight_min: 0.001,
+    horizons: [60, -60],
+    horizon_weights: [1.0, 1.0, 1.0],
+    loss_weight_initial: 0.05,
+    loss_weight_final: 0.02,
+    aux_weight_min: 0.01,
     stage2_aux_decay_steps: 100000,
+    stage2_aux_update_mode: 'auto',
+    stage2_aux_max_policy_ratio: 0.10,
+    stage2_aux_policy_ratio_floor: 0.0001,
     stage2_aux_backbone_grad: false,
     apply_to: 'actor',
     threshold_return: 0.20,
-    target_mode: 'direction_value',
+    pivot_event_tolerance: 0.03,
+    pivot_event_radius: 3,
+    pivot_event_merge_gap: null,
+    pivot_event_lookback: null,
+    target_mode: 'pivot_event_triclass',
     direction_value_scale: Math.log(1.2),
     training_stage: 'two_stage',
     stage1_steps: 10000,
@@ -1105,10 +1375,14 @@ const config = ref({
     stage1_steps_per_round: 64,
     stage1_eval_every_steps: 50,
     stage1_val_dataset_batches: 64,
-    aux_loss_type: 'smooth_l1',
+    aux_loss_type: 'focal',
     focal_gamma: 2.0,
     focal_alpha_mode: 'auto',
-    focal_alpha: 0.25
+    focal_alpha: 0.25,
+    triclass_class_weight_mode: 'balanced',
+    triclass_class_weights: [3.0, 1.0, 3.0],
+    triclass_max_class_weight: 8.0,
+    triclass_neutral_false_positive_weight: 0.75
   }
 })
 
@@ -1118,16 +1392,23 @@ const resumingSessionId = ref(null)
 
 const defaultReturnPredictionConfig = {
   enabled: true,
-  horizons: [20, -20],
-  horizon_weights: [1.0, 1.0],
-  loss_weight_initial: 0.005,
-  loss_weight_final: 0.001,
-  aux_weight_min: 0.001,
+  horizons: [60, -60],
+  horizon_weights: [1.0, 1.0, 1.0],
+  loss_weight_initial: 0.05,
+  loss_weight_final: 0.02,
+  aux_weight_min: 0.01,
   stage2_aux_decay_steps: 100000,
+  stage2_aux_update_mode: 'auto',
+  stage2_aux_max_policy_ratio: 0.10,
+  stage2_aux_policy_ratio_floor: 0.0001,
   stage2_aux_backbone_grad: false,
   apply_to: 'actor',
   threshold_return: 0.20,
-  target_mode: 'direction_value',
+  pivot_event_tolerance: 0.03,
+  pivot_event_radius: 3,
+  pivot_event_merge_gap: null,
+  pivot_event_lookback: null,
+  target_mode: 'pivot_event_triclass',
   direction_value_scale: Math.log(1.2),
   training_stage: 'two_stage',
   stage1_steps: 1000,
@@ -1138,10 +1419,35 @@ const defaultReturnPredictionConfig = {
   stage1_steps_per_round: 64,
   stage1_eval_every_steps: 50,
   stage1_val_dataset_batches: 64,
-  aux_loss_type: 'smooth_l1',
+  aux_loss_type: 'focal',
   focal_gamma: 2.0,
   focal_alpha_mode: 'auto',
-  focal_alpha: 0.25
+  focal_alpha: 0.25,
+  triclass_class_weight_mode: 'balanced',
+  triclass_class_weights: [3.0, 1.0, 3.0],
+  triclass_max_class_weight: 8.0,
+  triclass_neutral_false_positive_weight: 0.75
+}
+
+const eventTriClassReturnPredictionDefaults = {
+  horizons: [60, -60],
+  horizon_weights: [1.0, 1.0, 1.0],
+  loss_weight_initial: 0.05,
+  loss_weight_final: 0.02,
+  aux_weight_min: 0.01,
+  aux_loss_type: 'focal',
+  stage2_aux_update_mode: 'auto',
+  stage2_aux_max_policy_ratio: 0.10,
+  stage2_aux_policy_ratio_floor: 0.0001,
+  stage2_aux_backbone_grad: false,
+  triclass_class_weight_mode: 'balanced',
+  triclass_class_weights: [3.0, 1.0, 3.0],
+  triclass_max_class_weight: 8.0,
+  triclass_neutral_false_positive_weight: 0.75,
+  pivot_event_tolerance: 0.03,
+  pivot_event_radius: 3,
+  pivot_event_merge_gap: null,
+  pivot_event_lookback: null
 }
 
 // Multi-stock selection
@@ -1167,32 +1473,50 @@ const normalizeStockConfigs = (configs) => {
 }
 
 const normalizeReturnPredictionConfig = (rp) => {
+  const targetMode = rp?.target_mode ?? defaultReturnPredictionConfig.target_mode
+  const defaults = isEventTriClassMode(targetMode)
+    ? { ...defaultReturnPredictionConfig, ...eventTriClassReturnPredictionDefaults }
+    : defaultReturnPredictionConfig
   return {
-    enabled: rp?.enabled ?? defaultReturnPredictionConfig.enabled,
-    horizons: rp?.horizons ?? defaultReturnPredictionConfig.horizons,
-    horizon_weights: rp?.horizon_weights ?? defaultReturnPredictionConfig.horizon_weights,
-    loss_weight_initial: rp?.loss_weight_initial ?? defaultReturnPredictionConfig.loss_weight_initial,
-    loss_weight_final: rp?.loss_weight_final ?? defaultReturnPredictionConfig.loss_weight_final,
-    aux_weight_min: rp?.aux_weight_min ?? defaultReturnPredictionConfig.aux_weight_min,
-    stage2_aux_decay_steps: rp?.stage2_aux_decay_steps ?? defaultReturnPredictionConfig.stage2_aux_decay_steps,
-    stage2_aux_backbone_grad: rp?.stage2_aux_backbone_grad ?? defaultReturnPredictionConfig.stage2_aux_backbone_grad,
-    apply_to: rp?.apply_to ?? defaultReturnPredictionConfig.apply_to,
-    threshold_return: rp?.threshold_return ?? defaultReturnPredictionConfig.threshold_return,
-    target_mode: rp?.target_mode ?? defaultReturnPredictionConfig.target_mode,
-    direction_value_scale: rp?.direction_value_scale ?? defaultReturnPredictionConfig.direction_value_scale,
-    training_stage: rp?.training_stage ?? defaultReturnPredictionConfig.training_stage,
-    stage1_steps: rp?.stage1_steps ?? defaultReturnPredictionConfig.stage1_steps,
-    stage1_policy_coef: rp?.stage1_policy_coef ?? defaultReturnPredictionConfig.stage1_policy_coef,
-    stage1_freeze_critic: rp?.stage1_freeze_critic ?? defaultReturnPredictionConfig.stage1_freeze_critic,
-    stage1_batch_size: rp?.stage1_batch_size ?? defaultReturnPredictionConfig.stage1_batch_size,
-    stage1_dataset_batches: rp?.stage1_dataset_batches ?? defaultReturnPredictionConfig.stage1_dataset_batches,
-    stage1_steps_per_round: rp?.stage1_steps_per_round ?? defaultReturnPredictionConfig.stage1_steps_per_round,
-    stage1_eval_every_steps: rp?.stage1_eval_every_steps ?? defaultReturnPredictionConfig.stage1_eval_every_steps,
-    stage1_val_dataset_batches: rp?.stage1_val_dataset_batches ?? defaultReturnPredictionConfig.stage1_val_dataset_batches,
-    aux_loss_type: rp?.aux_loss_type ?? defaultReturnPredictionConfig.aux_loss_type,
-    focal_gamma: rp?.focal_gamma ?? defaultReturnPredictionConfig.focal_gamma,
-    focal_alpha_mode: rp?.focal_alpha_mode ?? defaultReturnPredictionConfig.focal_alpha_mode,
-    focal_alpha: rp?.focal_alpha ?? defaultReturnPredictionConfig.focal_alpha
+    enabled: rp?.enabled ?? defaults.enabled,
+    horizons: rp?.horizons ?? defaults.horizons,
+    horizon_weights: rp?.horizon_weights ?? defaults.horizon_weights,
+    loss_weight_initial: rp?.loss_weight_initial ?? defaults.loss_weight_initial,
+    loss_weight_final: rp?.loss_weight_final ?? defaults.loss_weight_final,
+    aux_weight_min: rp?.aux_weight_min ?? defaults.aux_weight_min,
+    stage2_aux_decay_steps: rp?.stage2_aux_decay_steps ?? defaults.stage2_aux_decay_steps,
+    stage2_aux_update_mode: rp?.stage2_aux_update_mode ?? defaults.stage2_aux_update_mode,
+    stage2_aux_max_policy_ratio: rp?.stage2_aux_max_policy_ratio ?? defaults.stage2_aux_max_policy_ratio,
+    stage2_aux_policy_ratio_floor: rp?.stage2_aux_policy_ratio_floor ?? defaults.stage2_aux_policy_ratio_floor,
+    stage2_aux_backbone_grad: rp?.stage2_aux_backbone_grad ?? defaults.stage2_aux_backbone_grad,
+    apply_to: rp?.apply_to ?? defaults.apply_to,
+    threshold_return: rp?.threshold_return ?? defaults.threshold_return,
+    pivot_event_tolerance: rp?.pivot_event_tolerance ?? defaults.pivot_event_tolerance,
+    pivot_event_radius: rp?.pivot_event_radius ?? defaults.pivot_event_radius,
+    pivot_event_merge_gap: rp?.pivot_event_merge_gap ?? defaults.pivot_event_merge_gap,
+    pivot_event_lookback: rp?.pivot_event_lookback ?? defaults.pivot_event_lookback,
+    target_mode: targetMode,
+    direction_value_scale: rp?.direction_value_scale ?? defaults.direction_value_scale,
+    training_stage: rp?.training_stage ?? defaults.training_stage,
+    stage1_steps: rp?.stage1_steps ?? defaults.stage1_steps,
+    stage1_policy_coef: rp?.stage1_policy_coef ?? defaults.stage1_policy_coef,
+    stage1_freeze_critic: rp?.stage1_freeze_critic ?? defaults.stage1_freeze_critic,
+    stage1_batch_size: rp?.stage1_batch_size ?? defaults.stage1_batch_size,
+    stage1_dataset_batches: rp?.stage1_dataset_batches ?? defaults.stage1_dataset_batches,
+    stage1_steps_per_round: rp?.stage1_steps_per_round ?? defaults.stage1_steps_per_round,
+    stage1_eval_every_steps: rp?.stage1_eval_every_steps ?? defaults.stage1_eval_every_steps,
+    stage1_val_dataset_batches: rp?.stage1_val_dataset_batches ?? defaults.stage1_val_dataset_batches,
+    aux_loss_type: rp?.aux_loss_type ?? defaults.aux_loss_type,
+    focal_gamma: rp?.focal_gamma ?? defaults.focal_gamma,
+    focal_alpha_mode: rp?.focal_alpha_mode ?? defaults.focal_alpha_mode,
+    focal_alpha: rp?.focal_alpha ?? defaults.focal_alpha,
+    triclass_class_weight_mode: rp?.triclass_class_weight_mode ?? defaults.triclass_class_weight_mode,
+    triclass_class_weights: rp?.triclass_class_weights ?? defaults.triclass_class_weights,
+    triclass_max_class_weight: rp?.triclass_max_class_weight ?? defaults.triclass_max_class_weight,
+    triclass_neutral_false_positive_weight: (
+      rp?.triclass_neutral_false_positive_weight ??
+      defaults.triclass_neutral_false_positive_weight
+    )
   }
 }
 
@@ -2305,9 +2629,28 @@ const episodeDetailOption = computed(() => {
     dates,
     priceReturns,
     horizons: returnPredHorizonRaw,
+    targetMode: episodeDetailData.value.return_pred_target_mode,
     threshold: profitPredThreshold
   })
   const profitPredByIndex = profitPredOverlay.scoreByDecisionIndex
+  const detailReturnPredTargetMode = String(episodeDetailData.value.return_pred_target_mode || '').toLowerCase()
+  const detailUsesLargeTrendBinary = isLargeTrendBinaryMode(detailReturnPredTargetMode)
+  const detailUsesEventTriClass = isEventTriClassMode(detailReturnPredTargetMode)
+  const bullishPredArrowName = detailUsesLargeTrendBinary
+    ? '分类头大涨箭头'
+    : (detailUsesEventTriClass ? '分类头大涨箭头' : '分类头看涨箭头')
+  const bearishPredArrowName = detailUsesEventTriClass ? '分类头大跌箭头' : '分类头看跌箭头'
+  const detailLegendData = detailUsesLargeTrendBinary
+    ? ['基准收益 (Price)', '策略收益 (Asset)', '分类头大涨信号段', bullishPredArrowName]
+    : (
+      detailUsesEventTriClass
+        ? ['基准收益 (Price)', '策略收益 (Asset)', '分类头大涨事件段', '分类头大跌事件段', bullishPredArrowName, bearishPredArrowName]
+        : ['基准收益 (Price)', '策略收益 (Asset)', '分类头看涨段', '分类头看跌段', bullishPredArrowName, bearishPredArrowName]
+    )
+  const buildPredictionArrowData = markers => markers.map(marker => ({
+    value: [marker.index, marker.value],
+    prediction: marker
+  }))
 
 
   return {
@@ -2366,10 +2709,11 @@ const episodeDetailOption = computed(() => {
 
         if (profitPredByIndex.has(index)) {
           const point = profitPredByIndex.get(index)
-          const score = Number(point.score)
-          const predColor = score >= profitPredThreshold ? '#ef4444' : (score <= -profitPredThreshold ? '#22c55e' : '#94a3b8')
-          const directionText = score >= profitPredThreshold ? '偏上涨' : (score <= -profitPredThreshold ? '偏下跌' : '不明确')
-          html += `<tr><td style="color:#94a3b8">方向值:</td><td style="color:${predColor}">${directionText} value=${score.toFixed(3)}</td></tr>`
+          const pred = getReturnPredPointPresentation(point, profitPredThreshold, detailReturnPredTargetMode)
+          html += `<tr><td style="color:#94a3b8">${detailUsesLargeTrendBinary ? '大涨概率:' : (detailUsesEventTriClass ? '事件分类:' : '方向值:')}</td><td style="color:${pred.color}">${pred.text} ${pred.valueLabel}</td></tr>`
+          if (detailUsesLargeTrendBinary || detailUsesEventTriClass) {
+            html += `<tr><td style="color:#94a3b8"></td><td style="color:#64748b">${pred.note}</td></tr>`
+          }
         }
         
         if (step.trade_amount > 0) {
@@ -2384,7 +2728,7 @@ const episodeDetailOption = computed(() => {
       }
     },
     legend: {
-      data: ['基准收益 (Price)', '策略收益 (Asset)', '分类头看涨段', '分类头看跌段'],
+      data: detailLegendData,
       top: 30,
       textStyle: { color: '#94a3b8' }
     },
@@ -2431,25 +2775,73 @@ const episodeDetailOption = computed(() => {
         areaStyle: { opacity: 0.1 }
       },
       {
-        name: '分类头看涨段',
+        name: detailUsesLargeTrendBinary
+          ? '分类头大涨信号段'
+          : (detailUsesEventTriClass ? '分类头大涨事件段' : '分类头看涨段'),
         type: 'line',
         data: profitPredOverlay.bullishPriceLine,
         connectNulls: false,
         showSymbol: false,
         smooth: true,
-        lineStyle: { color: '#ef4444', width: 4 },
+        lineStyle: { color: '#991b1b', width: 4 },
         z: 18
       },
-      {
-        name: '分类头看跌段',
+      ...(!detailUsesLargeTrendBinary ? [{
+        name: detailUsesEventTriClass ? '分类头大跌事件段' : '分类头看跌段',
         type: 'line',
         data: profitPredOverlay.bearishPriceLine,
         connectNulls: false,
         showSymbol: false,
         smooth: true,
-        lineStyle: { color: '#22c55e', width: 4 },
+        lineStyle: { color: '#166534', width: 4 },
         z: 18
-      }
+      }] : []),
+      {
+        name: bullishPredArrowName,
+        type: 'scatter',
+        data: buildPredictionArrowData(profitPredOverlay.bullishPriceMarkers),
+        symbol: 'triangle',
+        symbolSize: 11,
+        symbolRotate: 0,
+        itemStyle: {
+          color: '#fb7185',
+          borderColor: '#fecdd3',
+          borderWidth: 1
+        },
+        emphasis: { scale: 1.3 },
+        z: 30,
+        tooltip: {
+          formatter: params => {
+            const point = params?.data?.prediction
+            if (!point) return bullishPredArrowName
+            const pred = getReturnPredPointPresentation(point, profitPredThreshold, detailReturnPredTargetMode)
+            return `${point.date}<br/>${pred.text}: ${pred.valueLabel}`
+          }
+        }
+      },
+      ...(!detailUsesLargeTrendBinary ? [{
+        name: bearishPredArrowName,
+        type: 'scatter',
+        data: buildPredictionArrowData(profitPredOverlay.bearishPriceMarkers),
+        symbol: 'triangle',
+        symbolSize: 11,
+        symbolRotate: 180,
+        itemStyle: {
+          color: '#34d399',
+          borderColor: '#bbf7d0',
+          borderWidth: 1
+        },
+        emphasis: { scale: 1.3 },
+        z: 30,
+        tooltip: {
+          formatter: params => {
+            const point = params?.data?.prediction
+            if (!point) return bearishPredArrowName
+            const pred = getReturnPredPointPresentation(point, profitPredThreshold, detailReturnPredTargetMode)
+            return `${point.date}<br/>${pred.text}: ${pred.valueLabel}`
+          }
+        }
+      }] : [])
     ]
   }
 })
@@ -2542,7 +2934,8 @@ const episodeReturnPredBase = computed(() => {
     dates: steps.map(s => s.date),
     n: steps.length,
     horizons,
-    horizonIndexMap
+    horizonIndexMap,
+    targetMode: String(detail?.return_pred_target_mode || '').toLowerCase()
   }
 })
 
@@ -2555,6 +2948,52 @@ const hasEpisodeReturnPredSeries = computed(() => {
   return Array.isArray(option?.series) && option.series.length > 0
 })
 
+const isEpisodeReturnPredLargeTrendBinary = computed(() => (
+  isLargeTrendBinaryMode(episodeReturnPredBase.value?.targetMode)
+))
+
+const isEpisodeReturnPredEventTriClass = computed(() => (
+  isEventTriClassMode(episodeReturnPredBase.value?.targetMode)
+))
+
+const episodeReturnPredMetricsCaption = computed(() => (
+  isEpisodeReturnPredLargeTrendBinary.value
+    ? '大涨概率统计（仅模型决策日预测；红=触发大涨信号，灰=未触发；低概率不代表看跌）'
+    : (
+      isEpisodeReturnPredEventTriClass.value
+        ? '事件三分类统计（仅模型决策日预测；红=大涨事件，绿=大跌事件，灰=中性/无大事件）'
+        : '方向值统计（仅模型决策日预测；红=偏未来上涨，绿=偏未来下跌，灰=不明确）'
+    )
+))
+
+const episodeReturnPredMetricLabels = computed(() => (
+  isEpisodeReturnPredLargeTrendBinary.value
+    ? {
+        threshold: '信号阈值',
+        bullish: '大涨信号天数',
+        bearish: '看跌输出',
+        neutral: '未触发',
+        strongMean: '信号均值'
+      }
+    : (
+      isEpisodeReturnPredEventTriClass.value
+        ? {
+            threshold: '事件阈值',
+            bullish: '大涨事件天数',
+            bearish: '大跌事件天数',
+            neutral: '中性天数',
+            strongMean: '事件强度均值'
+          }
+        : {
+            threshold: '方向阈值',
+            bullish: '看涨天数',
+            bearish: '看跌天数',
+            neutral: '不明确',
+            strongMean: '强信号均值'
+          }
+    )
+))
+
 const episodeReturnPredMetricsRows = computed(() => {
   const base = episodeReturnPredBase.value
   if (!base) return []
@@ -2564,17 +3003,25 @@ const episodeReturnPredMetricsRows = computed(() => {
     dates: base.dates,
     priceReturns: Array(base.n).fill(0),
     horizons: base.horizons,
+    targetMode: base.targetMode,
     threshold: RETURN_PRED_DIRECTION_THRESHOLD
   })
   const points = overlay.points || []
   if (!points.length) return []
 
   const threshold = Number(overlay.threshold ?? RETURN_PRED_DIRECTION_THRESHOLD)
-  const bullish = points.filter(p => p.score >= threshold).length
-  const bearish = points.filter(p => p.score <= -threshold).length
+  const eventTriClass = isEventTriClassMode(base.targetMode)
+  const bullish = eventTriClass
+    ? points.filter(p => p.signalType === 'bullish').length
+    : points.filter(p => p.score >= threshold).length
+  const bearish = eventTriClass
+    ? points.filter(p => p.signalType === 'bearish').length
+    : points.filter(p => p.score <= -threshold).length
   const neutral = points.length - bullish - bearish
   const meanScore = points.reduce((acc, p) => acc + p.score, 0) / points.length
-  const strongSignals = points.filter(p => Math.abs(p.score) >= threshold)
+  const strongSignals = eventTriClass
+    ? points.filter(p => p.signalType === 'bullish' || p.signalType === 'bearish')
+    : points.filter(p => Math.abs(p.score) >= threshold)
   const meanAbsSignal = strongSignals.length > 0
     ? strongSignals.reduce((acc, p) => acc + Math.abs(p.score), 0) / strongSignals.length
     : 0
@@ -2601,23 +3048,40 @@ const episodeReturnPredOption = computed(() => {
     dates,
     priceReturns: Array(n).fill(0),
     horizons: base.horizons,
+    targetMode: base.targetMode,
     threshold: RETURN_PRED_DIRECTION_THRESHOLD
   })
   if (!overlay.points?.length) return {}
 
   const smoothWindow = Number(returnPredSmoothWindow.value) || 5
+  const largeTrendBinary = isLargeTrendBinaryMode(base.targetMode)
+  const eventTriClass = isEventTriClassMode(base.targetMode)
   const rawScoreLine = overlay.directionScoreLine
   const scoreLine = returnPredSmoothEnabled.value
     ? smoothNullableSeries(rawScoreLine, smoothWindow)
     : rawScoreLine.slice()
   const threshold = Number(overlay.threshold ?? RETURN_PRED_DIRECTION_THRESHOLD)
-  const bullishLine = scoreLine.map(v => (v !== null && v >= threshold ? v : null))
-  const bearishLine = scoreLine.map(v => (v !== null && v <= -threshold ? v : null))
-  const neutralLine = scoreLine.map(v => (v !== null && Math.abs(v) < threshold ? v : null))
+  const bullishLine = eventTriClass
+    ? (returnPredSmoothEnabled.value ? smoothNullableSeries(overlay.bullishScoreLine, smoothWindow) : overlay.bullishScoreLine.slice())
+    : scoreLine.map(v => (v !== null && v >= threshold ? v : null))
+  const bearishLine = eventTriClass
+    ? (returnPredSmoothEnabled.value ? smoothNullableSeries(overlay.bearishScoreLine, smoothWindow) : overlay.bearishScoreLine.slice())
+    : (
+        largeTrendBinary
+          ? Array(scoreLine.length).fill(null)
+          : scoreLine.map(v => (v !== null && v <= -threshold ? v : null))
+      )
+  const neutralLine = eventTriClass
+    ? (returnPredSmoothEnabled.value ? smoothNullableSeries(overlay.neutralScoreLine, smoothWindow) : overlay.neutralScoreLine.slice())
+    : (
+        largeTrendBinary
+          ? scoreLine.map(v => (v !== null && v < threshold ? v : null))
+          : scoreLine.map(v => (v !== null && Math.abs(v) < threshold ? v : null))
+      )
 
   const series = [
     {
-      name: '看涨方向线',
+      name: largeTrendBinary ? '大涨信号' : (eventTriClass ? '大涨事件' : '看涨方向线'),
       type: 'line',
       data: bullishLine,
       connectNulls: false,
@@ -2626,8 +3090,9 @@ const episodeReturnPredOption = computed(() => {
       lineStyle: { color: '#ef4444', width: 3 },
       z: 12
     },
+    ...(largeTrendBinary ? [] : [
     {
-      name: '看跌方向线',
+      name: eventTriClass ? '大跌事件' : '看跌方向线',
       type: 'line',
       data: bearishLine,
       connectNulls: false,
@@ -2635,9 +3100,10 @@ const episodeReturnPredOption = computed(() => {
       smooth: true,
       lineStyle: { color: '#22c55e', width: 3 },
       z: 12
-    },
+    }
+    ]),
     {
-      name: '方向不明确',
+      name: largeTrendBinary ? '未触发大涨信号' : (eventTriClass ? '中性/无大事件' : '方向不明确'),
       type: 'line',
       data: neutralLine,
       connectNulls: false,
@@ -2653,11 +3119,15 @@ const episodeReturnPredOption = computed(() => {
     symbol: 'none',
     label: { color: '#94a3b8', position: 'end' },
     lineStyle: { color: '#64748b', type: 'dashed', width: 1.1 },
-    data: [
-      { yAxis: 0, label: { formatter: '0 中性' } },
-      { yAxis: threshold, label: { formatter: `+${threshold.toFixed(2)} 看涨` } },
-      { yAxis: -threshold, label: { formatter: `-${threshold.toFixed(2)} 看跌` } }
-    ]
+    data: largeTrendBinary
+      ? [
+          { yAxis: threshold, label: { formatter: `P>=${threshold.toFixed(2)} 大涨信号` } }
+        ]
+      : [
+          { yAxis: 0, label: { formatter: '0 中性' } },
+          { yAxis: threshold, label: { formatter: `+${threshold.toFixed(2)} 看涨` } },
+          { yAxis: -threshold, label: { formatter: `-${threshold.toFixed(2)} 看跌` } }
+        ]
   }
 
   const legendData = series.map(s => s.name)
@@ -2670,7 +3140,9 @@ const episodeReturnPredOption = computed(() => {
   return {
     backgroundColor: '#0f172a',
     title: {
-      text: '未来1个月 tanh 方向值线（决策日预测）',
+      text: largeTrendBinary
+        ? '未来1个月 大涨概率信号线（决策日预测）'
+        : (eventTriClass ? '未来1个月 大跌/中性/大涨事件线（决策日预测）' : '未来1个月 tanh 方向值线（决策日预测）'),
       left: 'center',
       textStyle: { color: '#f8fafc', fontSize: 13 }
     },
@@ -2695,11 +3167,9 @@ const episodeReturnPredOption = computed(() => {
         let html = `<div style="font-weight:bold;border-bottom:1px solid #475569;padding-bottom:4px;margin-bottom:4px;">${dates[idx]}</div>`
         const point = overlay.scoreByDecisionIndex.get(idx)
         if (!point) return html
-        const score = Number(point.score)
-        const color = score >= threshold ? '#ef4444' : (score <= -threshold ? '#22c55e' : '#94a3b8')
-        const directionText = score >= threshold ? '偏未来上涨' : (score <= -threshold ? '偏未来下跌' : '方向不明确')
-        html += `<div style="margin-top:6px;color:${color}">${directionText}: value=${score.toFixed(3)}</div>`
-        html += `<div style="margin-top:4px;color:#94a3b8">value 为模型当日预测方向值：-1=偏跌，0=中性，+1=偏涨</div>`
+        const pred = getReturnPredPointPresentation(point, threshold, base.targetMode)
+        html += `<div style="margin-top:6px;color:${pred.color}">${pred.text}: ${pred.valueLabel}</div>`
+        html += `<div style="margin-top:4px;color:#94a3b8">${pred.note}</div>`
         return html
       }
     },
@@ -2712,8 +3182,8 @@ const episodeReturnPredOption = computed(() => {
     },
     yAxis: {
       type: 'value',
-      name: '方向分',
-      min: -1,
+      name: largeTrendBinary ? 'P(大上涨)' : (eventTriClass ? 'P涨-P跌' : '方向分'),
+      min: largeTrendBinary ? 0 : -1,
       max: 1,
       axisLabel: { color: '#94a3b8' },
       splitLine: { lineStyle: { color: '#334155' } }
@@ -3493,6 +3963,132 @@ const handleModelsDropdownVisible = (visible) => {
   }
 }
 
+const normalizeBenchmarkScenario = (scenario, defaults = {}) => ({
+  ...scenario,
+  initial_balance: scenario.initial_balance ?? defaults.initial_balance ?? 100000,
+  initial_stock_owned: scenario.initial_stock_owned ?? defaults.initial_stock_owned ?? 0,
+  dataset: scenario.dataset ?? defaults.dataset ?? 'raw',
+  seq_length: scenario.seq_length ?? defaults.seq_length ?? 60
+})
+
+const pickCoscoModelPath = () => {
+  const models = availableModels.value || []
+  const preferred = models.find(model => /cosco_stalefix2_0f4a0a92_best\.pth$/.test(model.path || ''))
+    || models.find(model => /601919|cosco/i.test(`${model.name || ''} ${model.path || ''}`) && /best\.pth$/.test(model.path || ''))
+    || models.find(model => /601919|cosco/i.test(`${model.name || ''} ${model.path || ''}`))
+  return preferred?.path || ''
+}
+
+const loadCoscoBenchmarkPreset = async () => {
+  benchmarkPresetLoading.value = true
+  try {
+    const preset = await benchmarkApi.getCoscoPreset()
+    benchmarkPreset.value = {
+      ...preset,
+      scenarios: (preset.scenarios || []).map(s => normalizeBenchmarkScenario(s, preset.runtime_defaults || {}))
+    }
+    const defaults = preset.runtime_defaults || {}
+    benchmarkConfig.value = {
+      ...benchmarkConfig.value,
+      dataset: defaults.dataset || 'raw',
+      seq_length: defaults.seq_length || 60,
+      initial_balance: defaults.initial_balance || 100000,
+      initial_stock_owned: defaults.initial_stock_owned || 0,
+      deterministic: defaults.deterministic ?? true,
+      uncertainty_enabled: defaults.uncertainty_enabled ?? false
+    }
+    await loadAvailableModels()
+    if (!benchmarkConfig.value.model_path) {
+      benchmarkConfig.value.model_path = pickCoscoModelPath()
+    }
+    if (!benchmarkConfig.value.model_path) {
+      ElMessage.warning('已加载场景，但未自动找到中远海控 ckpt，请手动选择模型')
+    }
+  } catch (e) {
+    ElMessage.error('加载 Benchmark 预设失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    benchmarkPresetLoading.value = false
+  }
+}
+
+const loadBenchmarkRuns = async () => {
+  benchmarkRunsLoading.value = true
+  try {
+    benchmarkRuns.value = await benchmarkApi.listRuns()
+  } catch (e) {
+    ElMessage.error('加载 Benchmark 结果失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    benchmarkRunsLoading.value = false
+  }
+}
+
+const loadBenchmarkRunDetail = async (runId) => {
+  try {
+    selectedBenchmarkRun.value = await benchmarkApi.getRun(runId)
+  } catch (e) {
+    ElMessage.error('加载 Benchmark 详情失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+const startBenchmarkRun = async () => {
+  if (!canStartBenchmark.value) {
+    ElMessage.warning('请先加载场景并选择 PPO checkpoint')
+    return
+  }
+  benchmarkStarting.value = true
+  try {
+    const payload = {
+      name: `${benchmarkPreset.value?.stock_name || '单股'} PPO Benchmark ${new Date().toLocaleString()}`,
+      description: benchmarkPreset.value?.description || '',
+      agent_type: 'ppo',
+      model_path: benchmarkConfig.value.model_path,
+      dataset: benchmarkConfig.value.dataset,
+      seq_length: benchmarkConfig.value.seq_length,
+      initial_balance: benchmarkConfig.value.initial_balance,
+      initial_stock_owned: benchmarkConfig.value.initial_stock_owned,
+      deterministic: benchmarkConfig.value.deterministic,
+      uncertainty_enabled: benchmarkConfig.value.uncertainty_enabled,
+      scenarios: benchmarkScenarios.value
+    }
+    const result = await benchmarkApi.startRun(payload)
+    ElMessage.success(`Benchmark 已启动: ${result.run_id}`)
+    await loadBenchmarkRuns()
+    selectedBenchmarkRun.value = {
+      run_id: result.run_id,
+      name: payload.name,
+      status: result.status,
+      results: [],
+      aggregated: null
+    }
+  } catch (e) {
+    ElMessage.error('启动 Benchmark 失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    benchmarkStarting.value = false
+  }
+}
+
+const formatPct = (value) => {
+  const num = Number(value)
+  return Number.isFinite(num) ? `${num.toFixed(2)}%` : '-'
+}
+
+const formatSignedPct = (value) => {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '-'
+  return `${num >= 0 ? '+' : ''}${num.toFixed(2)}%`
+}
+
+const formatDrawdownPct = (value) => {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '-'
+  return `-${Math.abs(num).toFixed(2)}%`
+}
+
+const formatRatio = (value) => {
+  const num = Number(value)
+  return Number.isFinite(num) ? num.toFixed(3) : '-'
+}
+
 const viewSession = async (session) => {
   currentSessionId.value = session.id
   currentSession.value = session
@@ -3872,6 +4468,15 @@ const goToBacktest = (session) => {
   })
 }
 
+watch(activeMainTab, (tab) => {
+  if (tab === 'benchmark') {
+    if (!benchmarkPreset.value) {
+      loadCoscoBenchmarkPreset()
+    }
+    loadBenchmarkRuns()
+  }
+})
+
 onMounted(() => {
   loadSessions()
   loadLocalStocks()
@@ -3892,6 +4497,92 @@ onUnmounted(() => {
 
 .diagnostics-card {
   margin-bottom: 24px;
+}
+
+.benchmark-card {
+  margin-bottom: 24px;
+}
+
+.benchmark-controls,
+.benchmark-meta,
+.benchmark-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.benchmark-controls {
+  margin-bottom: 12px;
+}
+
+.benchmark-meta {
+  margin-bottom: 16px;
+}
+
+.benchmark-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 20px;
+}
+
+.benchmark-section {
+  min-width: 0;
+}
+
+.section-title {
+  margin-bottom: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.compact-table {
+  font-size: 12px;
+}
+
+.compact-table th,
+.compact-table td {
+  padding: 8px;
+  vertical-align: top;
+}
+
+.empty-cell {
+  text-align: center;
+  color: #94a3b8;
+}
+
+.muted {
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.benchmark-summary {
+  margin-bottom: 16px;
+}
+
+.benchmark-warnings {
+  display: grid;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.benchmark-results-table {
+  margin-top: 12px;
+}
+
+.positive-card .stat-value {
+  color: #10b981;
+}
+
+.negative-card .stat-value {
+  color: #ef4444;
+}
+
+@media (max-width: 1200px) {
+  .benchmark-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .diagnostics-controls {

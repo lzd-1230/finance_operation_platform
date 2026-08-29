@@ -1,0 +1,92 @@
+{
+  "A_thr010_lr5e4": {
+    "session_id": "abb7ba85",
+    "val": {
+      "steps": 5800,
+      "first_loss": 0.4934927302412689,
+      "last_loss": 0.1948292398825288,
+      "last_acc": 0.92578125,
+      "last_up_f1": 0.9623430911608691,
+      "last_down_f1": 0.7433628270561519,
+      "last_neu_f1": 0.9434523759402902,
+      "last_alert_rate": 0.306640625,
+      "last_imitation_loss": 0.027047615498304367,
+      "last_imitation_valid_ratio": 1.0,
+      "n_points": 29
+    },
+    "train": {
+      "steps": 5900,
+      "first_loss": 0.8363826870918274,
+      "last_loss": 0.27246367931365967,
+      "last_acc": 0.90625,
+      "last_up_f1": 0.8888888832921811,
+      "last_down_f1": 0.7692307633136094,
+      "last_neu_f1": 0.9318181766296488,
+      "last_alert_rate": 0.265625,
+      "last_imitation_loss": 0.04785824567079544,
+      "last_imitation_valid_ratio": 1.0,
+      "n_points": 5900
+    },
+    "timestamp": "2026-07-06T01:32:50"
+  },
+  "B_multistock": {
+    "session_id": "d792e4a9",
+    "val": {
+      "steps": 5800,
+      "first_loss": 0.6696239632670767,
+      "last_loss": 0.2389967734925449,
+      "last_acc": 0.892578125,
+      "last_up_f1": 0.8631578896984918,
+      "last_down_f1": 0.8870967691233093,
+      "last_neu_f1": 0.912423620222083,
+      "last_alert_rate": 0.53515625,
+      "last_imitation_loss": 0.01633227802813053,
+      "last_imitation_valid_ratio": 1.0,
+      "n_points": 29
+    },
+    "train": {
+      "steps": 5800,
+      "first_loss": 0.8623212575912476,
+      "last_loss": 0.0922628864645958,
+      "last_acc": 0.953125,
+      "last_up_f1": 0.9189189134550767,
+      "last_down_f1": 0.9999999943333333,
+      "last_neu_f1": 0.950819666831497,
+      "last_alert_rate": 0.546875,
+      "last_imitation_loss": 0.012718349695205688,
+      "last_imitation_valid_ratio": 1.0,
+      "n_points": 5800
+    },
+    "timestamp": "2026-07-06T01:32:50"
+  },
+  "C_thr005_focal": {
+    "session_id": "76c75f80",
+    "val": {
+      "steps": 5800,
+      "first_loss": 0.506102440226823,
+      "last_loss": 0.2770304572186433,
+      "last_acc": 0.828125,
+      "last_up_f1": 0.9483282624329042,
+      "last_down_f1": 0.7360594748475008,
+      "last_neu_f1": 0.7934272252230599,
+      "last_alert_rate": 0.498046875,
+      "last_imitation_loss": 0.029074266785755754,
+      "last_imitation_valid_ratio": 1.0,
+      "n_points": 29
+    },
+    "train": {
+      "steps": 5888,
+      "first_loss": 0.991473376750946,
+      "last_loss": 0.38894718885421753,
+      "last_acc": 0.8125,
+      "last_up_f1": 0.9199999946640001,
+      "last_down_f1": 0.6923076872485207,
+      "last_neu_f1": 0.7692307642011835,
+      "last_alert_rate": 0.5,
+      "last_imitation_loss": 0.05172184854745865,
+      "last_imitation_valid_ratio": 1.0,
+      "n_points": 5888
+    },
+    "timestamp": "2026-07-06T01:32:50"
+  }
+}

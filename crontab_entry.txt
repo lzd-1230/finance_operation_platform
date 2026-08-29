@@ -1,0 +1,6 @@
+# 每日交易任务 - 交易日早上8点和中午12点运行
+0 8 * * 1-5 /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/daily_trading_cron.sh
+0 12 * * 1-5 /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/daily_trading_cron.sh
+
+# 每天晚上检查任务状态
+30 23 * * * /home/lzd-wsl/Reinforcement-Learning-in-Finance_Minimal-implementation/check_task_status.sh

@@ -135,7 +135,7 @@ class AKShareDataSource(DataSourceBase):
                     '最高': round(high_val, 4),
                     '最低': round(low_val, 4),
                     '成交量': round(volume_val, 0),
-                    '成交额': 0,
+                    '成交额': round(volume_val * close_val, 2),
                     '振幅': round(abs(pct_change), 4),
                     '涨跌幅': round(pct_change, 4),
                     '涨跌额': round(change, 4),
@@ -865,4 +865,3 @@ if __name__ == "__main__":
     print("\n--- Testing search_stocks ---")
     results = source.search_stocks("宝钢")
     print(f"Search results for '宝钢': {results[:5]}")
-
